@@ -37,7 +37,7 @@ AgentPlatform 面向使用不同本地 Agent 工具共同开展研发的团队�
 | 项目代码知识 | [项目代码 Wiki](docs/architecture/code-wiki.md) |
 | 统一工作入口 | [统一工作台](docs/architecture/05-unified-workbench.md) |
 | 整体系统架构 | [整体系统架构与能力边界](docs/architecture/system-architecture.md) |
-| 架构基线与落地路线 | [架构基线冻结与渐进落地规划](docs/architecture/implementation-roadmap.md) |
+| 架构基线与落地路线 | [架构基线冻结与渐进落地规划](docs/architecture/implementation-roadmap.md) · [首期最小纵向闭环](docs/architecture/mvp-vertical-slice.md) |
 
 ## 研究与治理
 
@@ -51,4 +51,4 @@ AgentPlatform 面向使用不同本地 Agent 工具共同开展研发的团队�
 - [底座能力与边界](docs/architecture/governance-baseline.md)：Multica 原生能力及扩展边界。
 - [源码与研究](docs/research)：上游源码观察、实验和证据。
 
-当前产品与业务架构已完成基线收敛。落地前置工作调整为 K0 团队知识中心产品设计；K0 通过后再进入 P0 现有底座与真实工作基线核验。
+当前产品与业务架构已完成基线收敛（完整五域北极星基线保留在 `design/system-architecture-convergence` 分支）。本分支收拢落地主线，先按[首期最小纵向闭环](docs/architecture/mvp-vertical-slice.md)推进 S0 / P0 通道确认与试点基线盘点，并在真实需求上跑通“工作主线对齐 → 知识进入研发 → 研发阶段 Harness 与交付回执 → 经验反哺”四柱最薄闭环；K0 独立知识中心与底座内核扩展按真实试跑断点触发。
