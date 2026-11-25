@@ -11,7 +11,6 @@ import { TaskWorkspace } from './components/TaskWorkspace'
 import { getStageLabel } from './utils'
 import type {
   AttemptEvent,
-  HumanGate,
   KnowledgeItem,
   Project,
   RunDetailResponse,
@@ -37,7 +36,6 @@ export function App() {
   const [error, setError] = useState<string>('')
   const [submitting, setSubmitting] = useState(false)
   const [elapsedSec, setElapsedSec] = useState(0)
-  const [gateAnswers, setGateAnswers] = useState<Record<string, string>>({})
 
   const [retryModalOpen, setRetryModalOpen] = useState(false)
   const [retryNodeKey, setRetryNodeKey] = useState<string>('clarify')
@@ -145,7 +143,6 @@ export function App() {
         ...input,
         autoStart: true,
       })
-      setGateAnswers({})
       setActiveTaskId(res.task.id)
       setActiveRunId(res.run.id)
       setActiveView('task')
@@ -162,7 +159,6 @@ export function App() {
     try {
       const detail = await api.getTask(task.id)
       setActiveTaskId(task.id)
-      setGateAnswers({})
       if (detail.runs.length > 0) {
         setActiveRunId(detail.runs[0].id)
       }
@@ -262,14 +258,61 @@ export function App() {
     }
   }
 
-  async function handleResolveGate(gate: HumanGate, extraACText: string, confirmedAcIds: string[]) {
+  async function handleReplyStage(input: {
+    nodeKey: 'clarify' | 'plan'
+    message: string
+    expectedAttemptId?: string
+    reopenClarify?: boolean
+  }) {
+    if (!runDetail) return
     setError('')
     try {
-      const addAcs = extraACText.trim()
-        ? [{ text: extraACText.trim(), source: 'decision', confirmed: true }]
-        : undefined
-      await api.resolveHumanGate(gate.id, gateAnswers, addAcs, confirmedAcIds)
-      if (activeRunId) await refreshRun(activeRunId)
+      await api.replyStage(runDetail.run.id, input.nodeKey, {
+        message: input.message,
+        expectedAttemptId: input.expectedAttemptId,
+        reopenClarify: input.reopenClarify,
+        async: true,
+      })
+      setTimeout(() => {
+        void refreshRun(runDetail.run.id)
+        void refreshBase()
+      }, 250)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      throw err
+    }
+  }
+
+  async function handleConfirmStage(input: {
+    nodeKey: 'clarify' | 'plan'
+    expectedAttemptId: string
+    useWorktree?: boolean
+    autoAdvance?: boolean
+  }) {
+    if (!runDetail) return
+    setError('')
+    try {
+      await api.confirmStage(runDetail.run.id, input.nodeKey, {
+        expectedAttemptId: input.expectedAttemptId,
+        useWorktree: input.useWorktree,
+        autoAdvance: input.autoAdvance,
+        async: true,
+      })
+      setTimeout(() => {
+        void refreshRun(runDetail.run.id)
+        void refreshBase()
+      }, 250)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      throw err
+    }
+  }
+
+  async function handleBindProjectRepo(repoPath: string) {
+    if (!runDetail) return
+    setError('')
+    try {
+      await api.updateProject(runDetail.task.projectId, { repoPath })
       await refreshBase()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -344,11 +387,11 @@ export function App() {
             project={projects.find((p) => p.id === runDetail.task.projectId) ?? selectedProject}
             liveEvents={liveEvents}
             elapsedSec={elapsedSec}
-            gateAnswers={gateAnswers}
-            onChangeGateAnswer={(qid, val) => setGateAnswers((prev) => ({ ...prev, [qid]: val }))}
-            onResolveGate={handleResolveGate}
             onAddAC={handleAddAgreementAC}
+            onReplyStage={handleReplyStage}
+            onConfirmStage={handleConfirmStage}
             onAdvanceRun={handleAdvanceRun}
+            onBindProjectRepo={handleBindProjectRepo}
             onDecideAcceptance={handleDecideAcceptance}
             onOpenRetry={(nodeKey) => {
               setRetryNodeKey(nodeKey)

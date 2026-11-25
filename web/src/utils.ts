@@ -1,4 +1,4 @@
-import type { AttemptEvent, CheckerReport, NodeAttempt, PlanPayload, Task } from './types'
+import type { AttemptEvent, CheckerReport, ClarifyDraftPayload, NodeAttempt, PlanPayload, Task } from './types'
 
 export type ToneKind = 'neutral' | 'running' | 'warning' | 'success' | 'danger'
 
@@ -205,6 +205,15 @@ export function parseCheckerReport(rawJson?: string): CheckerReport | null {
   }
 }
 
+export function parseClarifyPayload(attempt?: NodeAttempt): ClarifyDraftPayload | null {
+  if (!attempt?.gatePayloadJson) return null
+  try {
+    return JSON.parse(attempt.gatePayloadJson) as ClarifyDraftPayload
+  } catch {
+    return null
+  }
+}
+
 export function parsePlanPayload(attempt?: NodeAttempt): PlanPayload | null {
   if (!attempt?.gatePayloadJson) return null
   try {
@@ -215,8 +224,8 @@ export function parsePlanPayload(attempt?: NodeAttempt): PlanPayload | null {
 }
 
 export const STAGE_LABELS: Record<string, string> = {
-  clarify: '需求澄清',
-  plan: '施工方案',
+  clarify: '产品需求',
+  plan: '技术方案',
   implement: '编码自检',
   review: '异构审查',
   accept: '业务验收',

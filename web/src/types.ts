@@ -37,6 +37,9 @@ export interface DecisionRecord {
 export interface WorkAgreement {
   version: number
   summary: string
+  userStories?: string[]
+  scope?: string[]
+  outOfScope?: string[]
   acs?: AcceptanceCriterion[]
   openAssumptions?: string[]
   upstreamSamples?: string[]
@@ -170,6 +173,24 @@ export interface CheckerReport {
   ranAt?: string
 }
 
+export interface ClarifyDraftPayload {
+  verdict?: string
+  assistant_reply?: string
+  restatement?: string
+  user_stories?: string[]
+  in_scope?: string[]
+  out_of_scope?: string[]
+  acs?: AcceptanceCriterion[]
+  inferred_assumptions?: string[]
+  questions?: DecisionQuestion[]
+}
+
+export interface ProductConflict {
+  product_item: string
+  technical_reality: string
+  tradeoff_suggestion?: string
+}
+
 export interface PlanStep {
   title: string
   files?: string[]
@@ -178,7 +199,11 @@ export interface PlanStep {
 
 export interface PlanPayload {
   verdict?: string
+  assistant_reply?: string
   summary?: string
+  technical_boundaries?: string[]
+  product_conflicts?: ProductConflict[]
+  upstream_samples?: string[]
   steps?: PlanStep[]
   adversarial_self_review?: string[]
   questions?: DecisionQuestion[]

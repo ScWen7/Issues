@@ -17,7 +17,7 @@ export function NewProjectModal({ open, onClose, onCreate }: NewProjectModalProp
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
-    if (!name.trim() || !repoPath.trim()) return
+    if (!name.trim()) return
     setSaving(true)
     try {
       await onCreate({ name: name.trim(), repoPath: repoPath.trim() })
@@ -33,7 +33,7 @@ export function NewProjectModal({ open, onClose, onCreate }: NewProjectModalProp
     <div className="overlay-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h3>注册本地项目</h3>
+          <h3>新建项目</h3>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
             <IconX size={14} />
           </button>
@@ -46,23 +46,22 @@ export function NewProjectModal({ open, onClose, onCreate }: NewProjectModalProp
               className="field-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如 ReportHub"
+              placeholder="例如 ReportHub 或 新产品规划"
               required
             />
-            <label className="field-label">本机代码仓库绝对路径</label>
+            <label className="field-label">本机代码仓库目录（可选，产品需求阶段可暂不填）</label>
             <input
               className="field-input"
               value={repoPath}
               onChange={(e) => setRepoPath(e.target.value)}
-              placeholder="/Users/scwen/ReportExcel"
-              required
+              placeholder="留空也能先做产品需求梳理，进入技术方案前再绑定"
             />
           </div>
           <div className="modal-footer">
             <button type="button" className="btn secondary" onClick={onClose}>
               取消
             </button>
-            <button type="submit" className="btn primary" disabled={saving}>
+            <button type="submit" className="btn primary" disabled={saving || !name.trim()}>
               {saving ? '保存中…' : '保存项目'}
             </button>
           </div>

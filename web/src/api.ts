@@ -24,6 +24,8 @@ export const api = {
   listProjects: () => req<{ projects: Project[] }>('/api/projects'),
   createProject: (body: Partial<Project>) =>
     req<Project>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+  updateProject: (id: string, body: { name?: string; description?: string; repoPath?: string; previewUrlTemplate?: string }) =>
+    req<Project>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
   listWorkflows: () => req<{ workflows: WorkflowTemplate[] }>('/api/workflows'),
   listTasks: (projectId?: string) =>
     req<{ tasks: Task[] }>(projectId ? `/api/tasks?projectId=${encodeURIComponent(projectId)}` : '/api/tasks'),
@@ -57,6 +59,39 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  replyStage: (
+    runId: string,
+    nodeKey: string,
+    body: {
+      message: string
+      expectedAttemptId?: string
+      modelAlias?: string
+      reopenClarify?: boolean
+      async?: boolean
+    },
+  ) =>
+    req(`/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeKey)}/reply`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  confirmStage: (
+    runId: string,
+    nodeKey: string,
+    body: {
+      expectedAttemptId?: string
+      confirmedAcIds?: string[]
+      addAcs?: Partial<AcceptanceCriterion>[]
+      useWorktree?: boolean
+      promptOverride?: string
+      modelAlias?: string
+      autoAdvance?: boolean
+      async?: boolean
+    },
+  ) =>
+    req(`/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeKey)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   retryNode: (
     runId: string,
     nodeKey: string,
