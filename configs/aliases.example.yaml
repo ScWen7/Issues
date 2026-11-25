@@ -1,0 +1,25 @@
+# AgentPlatform 模型别名配置示例（可复制为项目或全局 aliases.yaml）
+# 解析优先级：单次重试临时覆盖 > 节点显式配置 > 项目别名配置 > 全局默认别名配置
+
+default_alias: implementer
+
+aliases:
+  fast:
+    provider: codebuddy
+    model: glm-5.3-flash
+    permission_mode: acceptEdits
+
+  strong:
+    provider: codebuddy
+    model: glm-5.3
+    permission_mode: acceptEdits
+
+  implementer:
+    provider: codebuddy
+    model: glm-5.3
+    permission_mode: acceptEdits
+
+  reviewer:
+    provider: codex
+    model: gpt-5.4
+    sandbox_mode: read-only

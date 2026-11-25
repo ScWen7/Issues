@@ -1,0 +1,142 @@
+package runtime
+
+import (
+	"fmt"
+	"os"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
+)
+
+// AliasConfig mirrors aliases.yaml for global or project-level model alias mappings.
+type AliasConfig struct {
+	DefaultAlias string                      `yaml:"default_alias" json:"defaultAlias"`
+	Aliases      map[string]domain.ModelSpec `yaml:"aliases" json:"aliases"`
+}
+
+// DefaultAliasConfig returns sensible local-first defaults (heterogeneous implementer vs reviewer).
+func DefaultAliasConfig() AliasConfig {
+	return AliasConfig{
+		DefaultAlias: "implementer",
+		Aliases: map[string]domain.ModelSpec{
+			"fast": {
+				Provider:       "codebuddy",
+				Model:          "glm-5.3-flash",
+				PermissionMode: "acceptEdits",
+			},
+			"strong": {
+				Provider:       "codebuddy",
+				Model:          "glm-5.3",
+				PermissionMode: "acceptEdits",
+			},
+			"implementer": {
+				Provider:       "codebuddy",
+				Model:          "glm-5.3",
+				PermissionMode: "acceptEdits",
+			},
+			"codex-clarify": {
+				Provider:    "codex",
+				Model:       "",
+				SandboxMode: "read-only",
+			},
+			"reviewer": {
+				Provider:    "codex",
+				Model:       "",
+				SandboxMode: "read-only",
+			},
+		},
+	}
+}
+
+// LoadAliasConfig reads an aliases.yaml file and merges it on top of defaults.
+func LoadAliasConfig(path string) (AliasConfig, error) {
+	cfg := DefaultAliasConfig()
+	if path == "" {
+		return cfg, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return cfg, fmt.Errorf("read aliases config %q: %w", path, err)
+	}
+	var loaded AliasConfig
+	if err := yaml.Unmarshal(raw, &loaded); err != nil {
+		return cfg, fmt.Errorf("parse aliases yaml %q: %w", path, err)
+	}
+	if loaded.DefaultAlias != "" {
+		cfg.DefaultAlias = loaded.DefaultAlias
+	}
+	for k, v := range loaded.Aliases {
+		cfg.Aliases[k] = v
+	}
+	return cfg, nil
+}
+
+// ModelResolutionInput captures all 4 layers of alias/model resolution.
+// Priority: AttemptOverride > NodeAlias/NodeSpec > ProjectAliases > GlobalDefaults.
+type ModelResolutionInput struct {
+	AttemptOverrideSpec  *domain.ModelSpec
+	AttemptOverrideAlias string
+	NodeAlias            string
+	RunModelOverrides    map[string]domain.ModelSpec
+	ProjectDefaultAlias  string
+	ProjectAliases       map[string]domain.ModelSpec
+	Global               AliasConfig
+}
+
+// ResolvedModel reports the effective alias, provider, and concrete model spec.
+type ResolvedModel struct {
+	Alias string
+	Spec  domain.ModelSpec
+}
+
+// ResolveModel resolves the concrete ModelSpec following the architecture priority:
+// single-retry override > node explicit config > project alias config > global default alias config.
+func ResolveModel(in ModelResolutionInput) (ResolvedModel, error) {
+	if in.AttemptOverrideSpec != nil && in.AttemptOverrideSpec.Provider != "" {
+		alias := in.AttemptOverrideAlias
+		if alias == "" {
+			alias = "override"
+		}
+		return ResolvedModel{Alias: alias, Spec: *in.AttemptOverrideSpec}, nil
+	}
+
+	alias := firstNonEmpty(
+		in.AttemptOverrideAlias,
+		in.NodeAlias,
+		in.ProjectDefaultAlias,
+		in.Global.DefaultAlias,
+		"implementer",
+	)
+
+	// Lookup spec for chosen alias from highest to lowest scope.
+	if spec, ok := in.RunModelOverrides[alias]; ok && spec.Provider != "" {
+		return ResolvedModel{Alias: alias, Spec: spec}, nil
+	}
+	if spec, ok := in.ProjectAliases[alias]; ok && spec.Provider != "" {
+		return ResolvedModel{Alias: alias, Spec: spec}, nil
+	}
+	if spec, ok := in.Global.Aliases[alias]; ok && spec.Provider != "" {
+		return ResolvedModel{Alias: alias, Spec: spec}, nil
+	}
+
+	// Fallback to DefaultAliasConfig if Global wasn't populated.
+	defaults := DefaultAliasConfig()
+	if spec, ok := defaults.Aliases[alias]; ok {
+		return ResolvedModel{Alias: alias, Spec: spec}, nil
+	}
+
+	return ResolvedModel{}, fmt.Errorf("unknown model alias %q", alias)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

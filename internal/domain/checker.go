@@ -1,0 +1,79 @@
+package domain
+
+import "time"
+
+// DiffRuleSeverity classifies the enforcement level of a diff redline rule.
+type DiffRuleSeverity string
+
+const (
+	DiffSeverityBlock         DiffRuleSeverity = "block"
+	DiffSeverityWarn          DiffRuleSeverity = "warn"
+	DiffSeverityManualConfirm DiffRuleSeverity = "manual_confirm"
+)
+
+// CheckerCommand defines one deterministic shell check (build, unit test, lint, typecheck).
+type CheckerCommand struct {
+	ID             string `json:"id" yaml:"id"`
+	Name           string `json:"name" yaml:"name"`
+	WorkDir        string `json:"workDir,omitempty" yaml:"work_dir,omitempty"`
+	Command        string `json:"command" yaml:"command"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty" yaml:"timeout_seconds,omitempty"`
+	Required       bool   `json:"required" yaml:"required"`
+}
+
+// DiffRedlineRule defines an incremental git diff static redline or manual confirmation trigger.
+type DiffRedlineRule struct {
+	ID             string           `json:"id" yaml:"id"`
+	Name           string           `json:"name" yaml:"name"`
+	Description    string           `json:"description,omitempty" yaml:"description,omitempty"`
+	FileGlobs      []string         `json:"fileGlobs,omitempty" yaml:"file_globs,omitempty"`
+	Pattern        string           `json:"pattern,omitempty" yaml:"pattern,omitempty"`
+	Severity       DiffRuleSeverity `json:"severity" yaml:"severity"`
+	AddedLinesOnly bool             `json:"addedLinesOnly" yaml:"added_lines_only"`
+}
+
+// CheckerProfile declares self-contained deterministic checks for a repository.
+type CheckerProfile struct {
+	ID        string            `json:"id" yaml:"id"`
+	ProjectID string            `json:"projectId,omitempty" yaml:"project_id,omitempty"`
+	Name      string            `json:"name" yaml:"name"`
+	BaseRef   string            `json:"baseRef,omitempty" yaml:"base_ref,omitempty"`
+	Commands  []CheckerCommand  `json:"commands,omitempty" yaml:"commands,omitempty"`
+	DiffRules []DiffRedlineRule `json:"diffRules,omitempty" yaml:"diff_rules,omitempty"`
+}
+
+// CheckerCommandResult captures real exit code and output from a command check.
+type CheckerCommandResult struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Command    string `json:"command"`
+	ExitCode   int    `json:"exitCode"`
+	Passed     bool   `json:"passed"`
+	Required   bool   `json:"required"`
+	DurationMS int64  `json:"durationMs"`
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+}
+
+// DiffFinding captures a single incremental diff rule match.
+type DiffFinding struct {
+	RuleID   string           `json:"ruleId"`
+	RuleName string           `json:"ruleName"`
+	Severity DiffRuleSeverity `json:"severity"`
+	File     string           `json:"file"`
+	Line     int              `json:"line,omitempty"`
+	Snippet  string           `json:"snippet,omitempty"`
+	Message  string           `json:"message"`
+}
+
+// CheckerReport aggregates command and diff redline results for a commit.
+type CheckerReport struct {
+	ProfileID          string                 `json:"profileId"`
+	HeadCommit         string                 `json:"headCommit,omitempty"`
+	BaseRef            string                 `json:"baseRef,omitempty"`
+	Passed             bool                   `json:"passed"`
+	CommandResults     []CheckerCommandResult `json:"commandResults,omitempty"`
+	DiffFindings       []DiffFinding          `json:"diffFindings,omitempty"`
+	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`
+	RanAt              time.Time              `json:"ranAt"`
+}

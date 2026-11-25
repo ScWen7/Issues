@@ -5,7 +5,8 @@
 *.db-wal
 .DS_Store
 node_modules/
-web/dist/
+web/dist/*
+!web/dist/.gitkeep
 dist/
 build/
 .env

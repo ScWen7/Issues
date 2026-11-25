@@ -1,0 +1,163 @@
+package domain
+
+import (
+	"fmt"
+	"time"
+)
+
+// DecisionQuestion represents a structured choice or open question in a HumanGate.
+type DecisionQuestion struct {
+	ID          string   `json:"id"`
+	Kind        string   `json:"kind"` // choice | open
+	Prompt      string   `json:"prompt"`
+	Required    bool     `json:"required"`
+	Options     []string `json:"options,omitempty"`
+	Recommended string   `json:"recommended,omitempty"`
+	Answer      string   `json:"answer,omitempty"`
+}
+
+// HumanGateStatus represents the state of a human decision card.
+type HumanGateStatus string
+
+const (
+	HumanGatePending   HumanGateStatus = "pending"
+	HumanGateResolved  HumanGateStatus = "resolved"
+	HumanGateCancelled HumanGateStatus = "cancelled"
+)
+
+// HumanGate pauses workflow progress until a human resolves structured questions.
+type HumanGate struct {
+	ID                string             `json:"id"`
+	TaskID            string             `json:"taskId"`
+	RunID             string             `json:"runId"`
+	NodeKey           string             `json:"nodeKey"`
+	AttemptID         string             `json:"attemptId,omitempty"`
+	Title             string             `json:"title"`
+	Summary           string             `json:"summary,omitempty"`
+	Questions         []DecisionQuestion `json:"questions"`
+	Status            HumanGateStatus    `json:"status"`
+	ResolvesAgreement bool               `json:"resolvesAgreement"`
+	CreatedAt         time.Time          `json:"createdAt"`
+	ResolvedAt        *time.Time         `json:"resolvedAt,omitempty"`
+}
+
+// ACVerificationStatus tracks whether each AC has fresh verification evidence.
+type ACVerificationStatus string
+
+const (
+	ACStatusVerified            ACVerificationStatus = "verified"
+	ACStatusPendingVerification ACVerificationStatus = "pending_verification"
+	ACStatusFailed              ACVerificationStatus = "failed"
+	ACStatusStale               ACVerificationStatus = "stale"
+)
+
+// ACVerificationItem links an acceptance criterion to its verification status and evidence.
+type ACVerificationItem struct {
+	ACID              string               `json:"acId"`
+	Text              string               `json:"text"`
+	Status            ACVerificationStatus `json:"status"`
+	Evidence          string               `json:"evidence,omitempty"`
+	VerifiedInVersion int                  `json:"verifiedInVersion,omitempty"`
+}
+
+// SecurityRedlineCheck records one security redline verification item in Review.
+type SecurityRedlineCheck struct {
+	RuleID  string `json:"ruleId"`
+	Name    string `json:"name"`
+	Passed  bool   `json:"passed"`
+	Details string `json:"details,omitempty"`
+}
+
+// DeliveryReceipt is an immutable delivery summary bound to (AgreementVersion, HeadCommit)
+// plus a verifiable version and experience entry for business acceptance.
+type DeliveryReceipt struct {
+	ID                 string                 `json:"id"`
+	TaskID             string                 `json:"taskId"`
+	RunID              string                 `json:"runId"`
+	AttemptID          string                 `json:"attemptId,omitempty"`
+	AgreementVersion   int                    `json:"agreementVersion"`
+	HeadCommit         string                 `json:"headCommit,omitempty"`
+	VerifiableVersion  string                 `json:"verifiableVersion"`
+	ExperienceEntry    string                 `json:"experienceEntry"`
+	ReviewSummary      string                 `json:"reviewSummary"`
+	ChangeScope        []string               `json:"changeScope,omitempty"`
+	CheckerResultsJSON string                 `json:"checkerResultsJson,omitempty"`
+	CheckerPassed      bool                   `json:"checkerPassed"`
+	ACCoverage         []ACVerificationItem   `json:"acCoverage,omitempty"`
+	SecurityChecks     []SecurityRedlineCheck `json:"securityChecks,omitempty"`
+	FoundButUntouched  []string               `json:"foundButUntouched,omitempty"`
+	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`
+	Stale              bool                   `json:"stale"`
+	StaleReason        string                 `json:"staleReason,omitempty"`
+	CreatedAt          time.Time              `json:"createdAt"`
+}
+
+// EvaluateStale checks whether this DeliveryReceipt is outdated relative to current
+// (agreementVersion, headCommit) or missing newly added ACs.
+func (r DeliveryReceipt) EvaluateStale(currentAgreementVersion int, currentHeadCommit string) (bool, string) {
+	if r.Stale && r.StaleReason != "" {
+		return true, r.StaleReason
+	}
+	if currentAgreementVersion > 0 && r.AgreementVersion < currentAgreementVersion {
+		return true, fmt.Sprintf("回执基于旧口径 v%d（当前 v%d），请补齐最新口径证据后再验收", r.AgreementVersion, currentAgreementVersion)
+	}
+	if currentHeadCommit != "" && r.HeadCommit != "" && r.HeadCommit != currentHeadCommit {
+		oldShort := r.HeadCommit
+		if len(oldShort) > 8 {
+			oldShort = oldShort[:8]
+		}
+		curShort := currentHeadCommit
+		if len(curShort) > 8 {
+			curShort = curShort[:8]
+		}
+		return true, fmt.Sprintf("回执基于旧提交 %s（当前 %s），请补齐最新提交证据后再验收", oldShort, curShort)
+	}
+	return false, ""
+}
+
+// CanAccept enforces Invariant 4 & 5: stale receipts or unverified ACs cannot pass acceptance.
+func (r DeliveryReceipt) CanAccept(task Task, currentHeadCommit string) (bool, string) {
+	if stale, reason := r.EvaluateStale(task.AgreementVersion, currentHeadCommit); stale {
+		return false, reason
+	}
+	covered := make(map[string]ACVerificationItem, len(r.ACCoverage))
+	for _, item := range r.ACCoverage {
+		covered[item.ACID] = item
+		if item.Status != ACStatusVerified {
+			return false, fmt.Sprintf("AC %s 当前状态为 %s，需补齐最新验证证据后才允许验收通过", item.ACID, item.Status)
+		}
+	}
+	for _, ac := range task.Agreement.ACs {
+		item, ok := covered[ac.ID]
+		if !ok {
+			return false, fmt.Sprintf("新增或变更的 AC %s（%s）尚未验证，请补齐证据后再验收", ac.ID, ac.Text)
+		}
+		if item.Status != ACStatusVerified {
+			return false, fmt.Sprintf("AC %s 尚未验证通过（状态：%s）", ac.ID, item.Status)
+		}
+	}
+	return true, ""
+}
+
+// AcceptanceOutcome is the explicit business verdict on a DeliveryReceipt.
+type AcceptanceOutcome string
+
+const (
+	AcceptanceOutcomeAccepted AcceptanceOutcome = "accepted"
+	AcceptanceOutcomeRejected AcceptanceOutcome = "rejected"
+)
+
+// AcceptanceDecision records a human business acceptance or rejection with rework reason.
+type AcceptanceDecision struct {
+	ID                string            `json:"id"`
+	TaskID            string            `json:"taskId"`
+	RunID             string            `json:"runId"`
+	DeliveryReceiptID string            `json:"deliveryReceiptId"`
+	AgreementVersion  int               `json:"agreementVersion"`
+	HeadCommit        string            `json:"headCommit,omitempty"`
+	Outcome           AcceptanceOutcome `json:"outcome"`
+	Reason            string            `json:"reason,omitempty"`
+	TargetReworkNode  string            `json:"targetReworkNode,omitempty"`
+	DecidedBy         string            `json:"decidedBy,omitempty"`
+	CreatedAt         time.Time         `json:"createdAt"`
+}
