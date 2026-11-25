@@ -234,3 +234,92 @@ func TestMulticaAgentBackendSupportedProviders(t *testing.T) {
 		t.Fatalf("expected 20+ providers including codebuddy & codex, got len=%d", len(providers))
 	}
 }
+
+type fakeMissingSessionBackend struct {
+	calls         int
+	seenCwds      []string
+	seenResumeIDs []string
+}
+
+func (f *fakeMissingSessionBackend) Execute(_ context.Context, _ string, _ string, opts runtime.BackendExecOptions) (*runtime.BackendSession, error) {
+	f.calls++
+	f.seenCwds = append(f.seenCwds, opts.Cwd)
+	f.seenResumeIDs = append(f.seenResumeIDs, opts.ResumeSessionID)
+
+	msgCh := make(chan runtime.BackendMessage, 2)
+	resCh := make(chan runtime.BackendResult, 1)
+
+	go func(call int, resumeID string) {
+		defer close(msgCh)
+		if resumeID != "" {
+			resCh <- runtime.BackendResult{
+				Status: "failed",
+				Error:  "No conversation found with session ID: " + resumeID,
+			}
+			close(resCh)
+			return
+		}
+		var cfg struct {
+			McpServers map[string]struct {
+				Args []string `json:"args"`
+			} `json:"mcpServers"`
+		}
+		_ = json.Unmarshal(opts.McpConfig, &cfg)
+		args := cfg.McpServers["agentplatform-gate"].Args
+		var outPath string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--output" {
+				outPath = args[i+1]
+			}
+		}
+		sub := runtime.GateSubmission{
+			ToolName: "submit_clarify_result",
+			Verdict:  "need_human",
+			Payload:  json.RawMessage(`{"verdict":"need_human","restatement":"ok","acs":[]}`),
+		}
+		raw, _ := json.Marshal(sub)
+		_ = os.WriteFile(outPath, raw, 0o600)
+
+		resCh <- runtime.BackendResult{
+			Status:    "completed",
+			Output:    "fresh session ok",
+			SessionID: "sess-fresh-new",
+		}
+		close(resCh)
+	}(f.calls, opts.ResumeSessionID)
+
+	return &runtime.BackendSession{Messages: msgCh, Result: resCh}, nil
+}
+
+func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
+	fake := &fakeMissingSessionBackend{}
+	exec := runtime.NewGateEnforcingExecutor(fake, "/usr/local/bin/agentplatform")
+
+	res, err := exec.Execute(context.Background(), runtime.ExecuteRequest{
+		AttemptID:      "att-2",
+		WorkspacePath:  "/Users/nonexistent/repo",
+		Model:          domain.ModelSpec{Provider: "codebuddy", Model: "glm-5.3-flash"},
+		Prompt:         "continue clarify",
+		GateTool:       "submit_clarify_result",
+		ReadOnly:       true,
+		NoCodeAccess:   true,
+		SandboxKey:     "act-stable-key",
+		ResumeSession:  "01a211d7-075c-7219-8eac-83ac554bebc0",
+		MaxGateRetries: 1,
+	})
+	if err != nil {
+		t.Fatalf("expected seamless fallback on missing session, got error: %v", err)
+	}
+	if fake.calls != 2 {
+		t.Fatalf("expected 2 backend calls (1 failed resume + 1 fresh session), got %d", fake.calls)
+	}
+	if fake.seenResumeIDs[0] != "01a211d7-075c-7219-8eac-83ac554bebc0" || fake.seenResumeIDs[1] != "" {
+		t.Fatalf("unexpected resume IDs sequence: %+v", fake.seenResumeIDs)
+	}
+	if fake.seenCwds[0] != fake.seenCwds[1] || !strings.Contains(fake.seenCwds[0], "act-stable-key") {
+		t.Fatalf("expected stable empty sandbox dir per activation, got %+v", fake.seenCwds)
+	}
+	if res.SessionID != "sess-fresh-new" || res.GateSubmission == nil {
+		t.Fatalf("unexpected result after fallback: %+v", res)
+	}
+}

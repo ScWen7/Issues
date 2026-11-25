@@ -27,7 +27,8 @@ type ExecuteRequest struct {
 	Prompt         string
 	GateTool       string
 	ReadOnly       bool
-	NoCodeAccess   bool // true for product-layer clarify: runs in an empty isolated dir with code/shell tools disabled
+	NoCodeAccess   bool   // true for product-layer clarify: runs in an empty isolated dir with code/shell tools disabled
+	SandboxKey     string // stable per-activation key so multi-turn NoCodeAccess resumes in the same empty sandbox dir
 	ResumeSession  string
 	MaxGateRetries int
 	OnEvent        StreamSink

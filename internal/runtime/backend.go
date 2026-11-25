@@ -119,7 +119,13 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	cwd := req.WorkspacePath
 	if req.NoCodeAccess {
 		// Product-layer clarify runs in an isolated empty directory with zero repository access.
-		emptyDir := filepath.Join(tmpDir, "product-sandbox")
+		// Using a stable per-activation sandbox dir lets CLI native --resume find the prior session cleanly.
+		var emptyDir string
+		if req.SandboxKey != "" {
+			emptyDir = filepath.Join(os.TempDir(), "agentplatform-product-sandboxes", req.SandboxKey)
+		} else {
+			emptyDir = filepath.Join(tmpDir, "product-sandbox")
+		}
 		if mkErr := os.MkdirAll(emptyDir, 0o700); mkErr != nil {
 			return ExecuteResult{}, fmt.Errorf("create product sandbox dir: %w", mkErr)
 		}
@@ -185,6 +191,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		})
 	}
 
+	retriedFreshSession := false
 	for turn := 0; turn <= maxRetries; turn++ {
 		if turn > 0 {
 			if req.OnEvent != nil {
@@ -204,6 +211,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			)
 		}
 
+		usedResume := turn == 0 && sessionID != ""
 		turnStart := time.Now()
 		sess, err := e.Backend.Execute(ctx, req.Model.Provider, prompt, BackendExecOptions{
 			Cwd:             cwd,
@@ -213,9 +221,11 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			ExtraArgs:       extraArgs,
 			Env:             env,
 		})
-		if err != nil && turn == 0 && sessionID != "" {
-			// Seamless fallback: if a resumed CLI session expired or is missing on disk, start fresh with full prompt context.
+		if err != nil && usedResume && !retriedFreshSession {
+			// Seamless fallback when CLI rejects resume synchronously.
+			retriedFreshSession = true
 			sessionID = ""
+			usedResume = false
 			sess, err = e.Backend.Execute(ctx, req.Model.Provider, prompt, BackendExecOptions{
 				Cwd:       cwd,
 				Model:     req.Model.Model,
@@ -255,6 +265,21 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		totalUsage = mergeUsage(totalUsage, res.Usage)
 
 		if res.Status != "" && res.Status != "completed" {
+			// Seamless fallback when CLI reports session-not-found asynchronously via sess.Result!
+			if usedResume && !retriedFreshSession {
+				retriedFreshSession = true
+				sessionID = ""
+				if req.OnEvent != nil {
+					req.OnEvent(StreamEvent{
+						Type: domain.EventTypeSystem,
+						Payload: map[string]any{
+							"message": "原 CLI 会话不可用，已自动开启全新会话并携带完整历史上下文继续执行…",
+						},
+					})
+				}
+				turn--
+				continue
+			}
 			errText := res.Error
 			if errText == "" {
 				errText = fmt.Sprintf("backend finished with status %q", res.Status)

@@ -431,6 +431,7 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 		GateTool:       nodeSpec.GateTool,
 		ReadOnly:       readOnly,
 		NoCodeAccess:   noCodeAccess,
+		SandboxKey:     act.ID,
 		ResumeSession:  in.ResumeSession,
 		MaxGateRetries: 2,
 		OnEvent: func(se runtime.StreamEvent) {
