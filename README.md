@@ -37,10 +37,11 @@ AgentPlatform 面向使用不同本地 Agent 工具共同开展研发的团队�
 | 项目代码知识 | [项目代码 Wiki](docs/architecture/code-wiki.md) |
 | 统一工作入口 | [统一工作台](docs/architecture/05-unified-workbench.md) |
 | 整体系统架构 | [整体系统架构与能力边界](docs/architecture/system-architecture.md) |
-| 架构基线与落地路线 | [架构基线冻结与渐进落地规划](docs/architecture/implementation-roadmap.md) · [首期最小纵向闭环](docs/architecture/mvp-vertical-slice.md) |
+| 架构基线与落地路线 | [架构基线冻结与渐进落地规划](docs/architecture/implementation-roadmap.md) · [首期最小纵向闭环](docs/architecture/mvp-vertical-slice.md) · [S1 本地端到端闭环最小执行引擎](docs/architecture/s1-local-runner-mvp.md) |
 
 ## 研究与治理
 
+- [上游底座实测与端到端实践吸收](docs/research/upstream-runtime-and-e2e-findings.md)：LoopForge 本机直跑 S1 实测、Multica / TeamAI 源码对照与 OK 平台端到端实践吸收结论。
 - [S0 底座通道核验与试点基线盘点](docs/research/s0-channel-and-pilot-baseline.md)：Multica CLI / 飞书只读通道实测，以及试点项目返工根因、CI 与质量红线只读基线。
 - [产品定位与现有架构审计](docs/research/product-architecture-audit.md)：当前阶段的架构审计与融合议题。
 - [整体架构一致性审查](docs/research/architecture-consistency-audit.md)：五个核心业务域、对象权威归属、专题冲突与端到端验证。
