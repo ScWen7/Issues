@@ -36,9 +36,9 @@ AgentPlatform/
 
 不采用“每节点一个平铺覆盖状态”的僵硬模型，从 M1 起按三层建模：
 
-- **`Run`**：绑定一条 `Task`、冻结的 `WorkflowTemplate` 快照、主工作目录、执行用途（`purpose`：`production` / `distill` / `evaluation` / `benchmark`，治理任务与生产任务的 Session 恢复、排队槽位与成本视图严格隔离）及运行状态。Task 默认继承 `Project` 配置的默认仓库、流程模板与模型别名，使非研发角色仅凭「项目 + 业务现象」即可直接发起，技术覆盖项按需展开；同时在 Task 上记录 `created_at / ready_for_accept_at / accepted_at` 与轻量等待/搬运/返工断点事件。
-- **`NodeActivation`**：某节点每次被激活（含上游打回或动态扇出的单个分支实例 `branchKey`）产生一条独立激活记录，天然兼容动态扇出多实例与并发分支；所有门禁写回与状态推进以 **`NodeActivation.ID`** 为守卫（不按节点名字符串比对，防 `A → B → A` 重入串台）。
-- **`NodeAttempt`**：某次激活下的单次实际执行，记录本次绑定的 `(agreementVersion, headCommit)`、模型别名/具体模型、临时覆盖的指令或输入、CLI `session_id`、流式日志、产物、Built-in Gate 裁决 JSON 与退出状态（将进程退出码、结构化可解析性、业务检查结论与人类验收决定分层记录）。
+- **`Run`**：绑定一条 `Task`、冻结的 `WorkflowTemplate` 快照、主工作目录及运行状态。Task 默认继承 `Project` 配置的默认仓库、流程模板与模型别名，使非研发角色仅凭「项目 + 业务现象」即可直接发起，技术覆盖项按需展开；同时在 Task 上记录 `created_at / ready_for_accept_at / accepted_at` 与轻量等待/搬运/返工断点事件。
+- **`NodeActivation`**：某节点每次被激活（含上游打回或动态扇出的单个分支实例 `branchKey`）产生一条独立激活记录，天然兼容动态扇出多实例与并发分支。
+- **`NodeAttempt`**：某次激活下的单次实际执行，记录本次绑定的 `(agreementVersion, headCommit)`、模型别名/具体模型、临时覆盖的指令或输入、CLI `session_id`、流式日志、产物、Built-in Gate 裁决 JSON 与退出状态。
 
 由此直接获得四项关键能力：
 
@@ -70,12 +70,11 @@ AgentPlatform/
    - 直接继承其已验证的 27+ 本地 CLI 适配能力（`claude`、`codebuddy`、`codex`、`qoder`、`cursor`、`antigravity`、`traecli` 等）、零宿主机配置污染（临时 `--mcp-config` / 隔离 `$CODEX_HOME/config.toml`）、无头卡死工具屏蔽、进程组优雅停机、流式事件与原生用量统计；
    - 不在 `AgentPlatform` 内重复手写各家 CLI 的协议解析代码。
 2. **内置 Gate MCP（`agentplatform gate-mcp`）**：
-   - 作为同二进制子命令，通过 `ExecOptions.McpConfig` 注入到 Agent 节点运行环境中，暴露强 Schema 工具（如 `submit_clarify_result`、`submit_plan_result`、`submit_review_result`、`submit_distill_result`），并在服务端直落 SQLite/PG（天然免疫客户端 `PostToolUse` Hook 改写输出）；
-   - 节点退出时若未收到结构化 Gate 提交，引擎直接复用 `ExecOptions.ResumeSessionID` 发起同会话续跑追讨，避免纯 Prompt JSON 截断/漂移导致的流程失败；但仅在 `observed_tool_calls == 0` 且宿主明确拒绝 resume 时才允许自动降级为新 Session 重试，禁止对已产生副作用的执行盲目重跑。
-3. **本机目录、Worktree 与会话安全边界**（详见 [empirical-evidence-digest.md](../research/empirical-evidence-digest.md)）：
-   - 支持直接作用于本机已有目录，或自动基于当前分支创建轻量 `git worktree`（出错或冲突时保留现场不静默删除；取消/超时走进程组 `SIGTERM → SIGKILL` 清理；目录锁由长生命周期父进程持有）；前端直接显示绝对目录路径与分支名，开发者随时可在 IDE 中打开手改，改动自动被后续节点与 Checker 感知；
-   - **防同 Session 规则陈旧**：当 `agreementVersion` 变更、注入知识修订或权限收缩时，不可指望改磁盘规则文件热加载到旧 Session（Codex / Claude 实测均不重载且会重放旧历史），必须在当轮 prompt 显式注入变更增量或直接启动新 Session；
-   - **诚实用量计量**：原生缺失的 Token / Credits 必须保留为 `unknown`（绝不伪造 `$0.00` 或 `0`），各宿主原生单位互不混算（注：`multica/pkg/agent/codebuddy.go` 暂未解析 CodeBuddy 2.181+ 的 `stage.credits`，后续需要时在薄适配层补充按 `(session_id, requestId, stage.id)` upsert 解析）。
+   - 作为同二进制子命令，通过 `ExecOptions.McpConfig` 注入到 Agent 节点运行环境中，暴露强 Schema 工具（如 `submit_clarify_result`、`submit_plan_result`、`submit_review_result`、`submit_distill_result`）；
+   - 节点退出时若未收到结构化 Gate 提交，引擎直接复用 `ExecOptions.ResumeSessionID` 发起同会话续跑追讨，避免纯 Prompt JSON 截断/漂移导致的流程失败。
+3. **本机目录、Worktree 与会话边界**：
+   - 支持直接作用于本机已有目录，或自动基于当前分支创建轻量 `git worktree`；前端直接显示绝对目录路径与分支名，开发者随时可在 IDE 中打开手改，改动自动被后续节点与 Checker 感知；
+   - 口径（`agreementVersion`）或注入知识更新时，在当轮指令中显式带入变更或新开会话，不依赖旧会话自动重载磁盘文件；缺失的用量如实记为未知，不伪造为 `$0`（更多底层运行时与计量避坑见 [empirical-evidence-digest.md](../research/empirical-evidence-digest.md)，编码按需查阅）。
 
 ## 5. 确定性 Checker 与知识飞轮模块
 
@@ -85,14 +84,13 @@ AgentPlatform/
 
 - **命令类检查**：编译、单元测试、Lint、类型检查（如后端 Maven、前端 `node --test` / `oxlint` / `tsc -b`）；
 - **增量 Diff 静态红线检查**：只扫描当前分支相对基线的 `git diff` 新增行（不误伤存量历史代码），并支持将需要人工确认的高风险变更（如 `.sql` DDL、Controller 签名变化）自动提炼为人工核对提醒；
-- **自闭环修复与不可变制品摘要**：`implement` 阶段检查失败时，将精确失败项与输出摘要回灌同一节点，在预算内自动修复重验；进入 `DeliveryReceipt` 的二进制产物（如表格、PDF、截图）必须按原始字节存储并记录 `byte_length + sha256` 快照，严禁塞入 JSON 字符串字段或仅引用可变本地路径。
+- **自闭环修复**：`implement` 阶段检查失败时，将精确失败项与输出摘要回灌同一节点，在预算内自动修复重验。
 
 ### 5.2 知识飞轮（`internal/knowledge`）
 
-- **组织粒度与边界**：采用「主题 Topic（人工维护）+ 结论 Claim（强注入与局部失效）+ 证据锚点 Evidence」组织正式知识；原始项目文档（如 PRD、接口文档）可直接引用读取，不强制先转化为 `KnowledgeItem`；不把知识质量压成单一置信度浮点数，统一使用显式治理状态（`active / suspect / stale / retired`）+ 证据锚点 + 反馈计数；Harness 强制规则由发布与项目采用决定，绝不因知识检索命中自动升级为门禁。
-- **前置强注入**：`clarify` 与 `plan` 节点启动前，按 `project_id + repo + tags`（权限过滤先于序列化）强制打包注入高相关 `KnowledgeItem`，按 **`NodeAttempt`** 写入 `ContextReceipt`（重试不覆盖历史）并在 Web 端明确展示本次注入了哪几条知识；
-- **交付后轻量蒸馏**：`distill` 节点以独立 `purpose=distill` 隔离运行，基于本次 Review 批注、返工原因与拍板口径提炼 0–2 条带证据锚点的候选条目，人工一键确认入库；项目知识升团队知识必须经去敏与独立复审；
-- **三道老化防线**：每条知识带 `ttl_days` 有效期；代码/来源变更只触发影响分析标记 `suspect`；Agent 在执行中发现注入知识过时或与代码冲突时通过 Gate 上报 `knowledge_feedback`，自动触发降权与待复核标记。
+- **前置强注入**：`clarify` 与 `plan` 节点启动前，按 `project_id + repo + tags` 强制打包注入高相关 `KnowledgeItem`（架构事实、历史避坑、方案模板），按每次节点尝试写入 `ContextReceipt` 并在 Web 端明确展示本次注入了哪几条知识；原始 PRD/文档可直接引用，不强迫先转为知识条目；
+- **交付后轻量蒸馏**：`distill` 节点在独立会话中基于本次 Review 批注、返工原因与拍板口径提炼 0–2 条带证据来源的候选条目，人工一键确认入库（不污染编码会话）；
+- **三道老化防线**：每条知识用显式状态（有效 / 待复核 / 过期）与 `ttl_days` 管理，不靠模糊打分；Agent 在执行中发现注入知识过时或与代码冲突时通过 Gate 上报 `knowledge_feedback`，自动标记待复核。
 
 ## 6. 外部系统适配器边界（去 Multica CLI 强绑定）
 
