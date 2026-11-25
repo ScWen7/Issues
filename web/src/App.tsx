@@ -8,6 +8,7 @@ import { NewProjectModal } from './components/NewProjectModal'
 import { RetryModal } from './components/RetryModal'
 import { Sidebar } from './components/Sidebar'
 import { TaskWorkspace } from './components/TaskWorkspace'
+import { getStageLabel } from './utils'
 import type {
   AttemptEvent,
   HumanGate,
@@ -39,6 +40,7 @@ export function App() {
   const [gateAnswers, setGateAnswers] = useState<Record<string, string>>({})
 
   const [retryModalOpen, setRetryModalOpen] = useState(false)
+  const [retryNodeKey, setRetryNodeKey] = useState<string>('clarify')
   const [historyOpen, setHistoryOpen] = useState(false)
   const [newProjectOpen, setNewProjectOpen] = useState(false)
 
@@ -86,7 +88,7 @@ export function App() {
     es.addEventListener('attempt_event', (evt) => {
       const parsed = JSON.parse((evt as MessageEvent).data) as AttemptEvent
       setLiveEvents((prev) => (prev.some((x) => x.id === parsed.id) ? prev : [...prev, parsed]))
-      if (parsed.type === 'system' || parsed.type === 'gate_submit') {
+      if (parsed.type === 'system' || parsed.type === 'gate_submit' || parsed.type === 'checker') {
         void refreshRun(activeRunId)
         void refreshBase()
       }
@@ -170,6 +172,33 @@ export function App() {
     }
   }
 
+  // Tell the user whose turn it is via browser tab title when waiting for human action.
+  useEffect(() => {
+    if (!runDetail) {
+      document.title = 'AgentPlatform'
+      return
+    }
+    const pendingGate = runDetail.humanGates.find((g) => g.status === 'pending')
+    const latestPlan = [...runDetail.attempts].reverse().find((a) => a.nodeKey === 'plan')
+    const latestImpl = [...runDetail.attempts].reverse().find((a) => a.nodeKey === 'implement')
+    if (pendingGate) {
+      document.title = `● ${pendingGate.nodeKey === 'plan' ? '待答技术取舍' : '待你拍板'} · ${runDetail.task.title}`
+    } else if (runDetail.task.status === 'accept' || runDetail.run.status === 'ready_for_accept') {
+      document.title = `● 待业务验收 · ${runDetail.task.title}`
+    } else if (
+      runDetail.run.status !== 'running' &&
+      latestPlan?.status === 'succeeded' &&
+      !latestPlan.stale &&
+      !latestImpl
+    ) {
+      document.title = `● 待你审批方案 · ${runDetail.task.title}`
+    } else if (runDetail.run.status === 'running') {
+      document.title = `运行中 · ${runDetail.task.title}`
+    } else {
+      document.title = `${runDetail.task.title} · AgentPlatform`
+    }
+  }, [runDetail])
+
   async function handleRetryNode(input: {
     mode: 'retry_single' | 'replay_from'
     modelAlias?: string
@@ -178,7 +207,7 @@ export function App() {
     if (!runDetail) return
     setError('')
     try {
-      await api.retryNode(runDetail.run.id, 'clarify', {
+      await api.retryNode(runDetail.run.id, retryNodeKey, {
         ...input,
         async: true,
       })
@@ -188,6 +217,48 @@ export function App() {
       }, 250)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  async function handleAdvanceRun(input: {
+    expectedAttemptId?: string
+    useWorktree?: boolean
+    promptOverride?: string
+  }) {
+    if (!runDetail) return
+    setError('')
+    try {
+      await api.advanceRun(runDetail.run.id, {
+        ...input,
+        async: true,
+      })
+      setTimeout(() => {
+        void refreshRun(runDetail.run.id)
+        void refreshBase()
+      }, 250)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      throw err
+    }
+  }
+
+  async function handleDecideAcceptance(input: {
+    deliveryReceiptId: string
+    outcome: 'accepted' | 'rejected'
+    reason?: string
+    targetReworkNode?: string
+    autoStartRework?: boolean
+  }) {
+    if (!runDetail) return
+    setError('')
+    try {
+      await api.decideAcceptance(runDetail.task.id, input)
+      await refreshRun(runDetail.run.id)
+      await refreshBase()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      await refreshRun(runDetail.run.id)
+      throw err
     }
   }
 
@@ -277,7 +348,12 @@ export function App() {
             onChangeGateAnswer={(qid, val) => setGateAnswers((prev) => ({ ...prev, [qid]: val }))}
             onResolveGate={handleResolveGate}
             onAddAC={handleAddAgreementAC}
-            onOpenRetry={() => setRetryModalOpen(true)}
+            onAdvanceRun={handleAdvanceRun}
+            onDecideAcceptance={handleDecideAcceptance}
+            onOpenRetry={(nodeKey) => {
+              setRetryNodeKey(nodeKey)
+              setRetryModalOpen(true)
+            }}
             onOpenHistory={() => setHistoryOpen(true)}
           />
         )}
@@ -304,7 +380,13 @@ export function App() {
 
       <RetryModal
         open={retryModalOpen}
-        nodeKey="clarify"
+        nodeKey={retryNodeKey}
+        downstreamLabels={(() => {
+          const nodes = runDetail?.run.templateSnapshot?.nodes ?? []
+          const idx = nodes.findIndex((n) => n.key === retryNodeKey)
+          if (idx < 0) return []
+          return nodes.slice(idx + 1).map((n) => getStageLabel(n.key))
+        })()}
         busy={Boolean(isRunning)}
         onClose={() => setRetryModalOpen(false)}
         onSubmit={handleRetryNode}

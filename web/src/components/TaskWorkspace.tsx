@@ -1,14 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
-import type { AttemptEvent, HumanGate, Project, RunDetailResponse } from '../types'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { AttemptEvent, HumanGate, NodeAttempt, Project, RunDetailResponse } from '../types'
 import {
   formatDuration,
   formatEventLine,
   formatModelLabel,
   formatRelativeTime,
   formatUsage,
+  getStageLabel,
   getTaskDisplayStatus,
   matchesRecommended,
+  parseCheckerReport,
 } from '../utils'
+import { AcceptanceReceiptCard } from './AcceptanceReceiptCard'
+import { CheckerReportPanel } from './CheckerReportPanel'
 import {
   IconAlert,
   IconCheck,
@@ -21,6 +25,7 @@ import {
   IconRefresh,
   IconTerminal,
 } from './Icons'
+import { PlanApprovalCard } from './PlanApprovalCard'
 
 interface TaskWorkspaceProps {
   detail: RunDetailResponse
@@ -31,11 +36,23 @@ interface TaskWorkspaceProps {
   onChangeGateAnswer: (questionID: string, value: string) => void
   onResolveGate: (gate: HumanGate, extraACText: string, confirmedAcIds: string[]) => Promise<void>
   onAddAC: (text: string) => Promise<void>
-  onOpenRetry: () => void
+  onAdvanceRun: (input: {
+    expectedAttemptId?: string
+    useWorktree?: boolean
+    promptOverride?: string
+  }) => Promise<void>
+  onDecideAcceptance: (input: {
+    deliveryReceiptId: string
+    outcome: 'accepted' | 'rejected'
+    reason?: string
+    targetReworkNode?: string
+    autoStartRework?: boolean
+  }) => Promise<void>
+  onOpenRetry: (nodeKey: string) => void
   onOpenHistory: () => void
 }
 
-const PIPELINE_STEPS = [
+const ALL_PIPELINE_STEPS = [
   { key: 'clarify', label: '需求澄清' },
   { key: 'plan', label: '施工方案' },
   { key: 'implement', label: '编码自检' },
@@ -52,15 +69,107 @@ export function TaskWorkspace({
   onChangeGateAnswer,
   onResolveGate,
   onAddAC,
+  onAdvanceRun,
+  onDecideAcceptance,
   onOpenRetry,
   onOpenHistory,
 }: TaskWorkspaceProps) {
-  const { task, run, attempts, humanGates, contextReceipts } = detail
+  const {
+    task,
+    run,
+    attempts,
+    humanGates,
+    deliveryReceipts,
+    acceptanceDecisions = [],
+    contextReceipts,
+    workspaceState,
+  } = detail
+
   const isRunning = run.status === 'running'
   const pendingGate = humanGates.find((g) => g.status === 'pending')
-  const latestResolvedGate = humanGates.find((g) => g.status === 'resolved')
-  const clarifyAttempts = attempts.filter((a) => a.nodeKey === 'clarify')
-  const latestClarify = clarifyAttempts[clarifyAttempts.length - 1]
+  const latestReceipt = deliveryReceipts[0]
+
+  // Determine the template's visible stages (supports both standard-delivery and quick-fix).
+  const pipelineSteps = useMemo(() => {
+    const keys = new Set((run.templateSnapshot?.nodes ?? []).map((n) => n.key))
+    if (keys.size === 0) return ALL_PIPELINE_STEPS
+    return ALL_PIPELINE_STEPS.filter((s) => keys.has(s.key))
+  }, [run.templateSnapshot])
+
+  const latestAttemptByNode = useMemo(() => {
+    const map: Record<string, NodeAttempt> = {}
+    for (const a of attempts) {
+      map[a.nodeKey] = a
+    }
+    return map
+  }, [attempts])
+
+  const attemptCountByNode = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const a of attempts) {
+      counts[a.nodeKey] = (counts[a.nodeKey] ?? 0) + 1
+    }
+    return counts
+  }, [attempts])
+
+  const latestRunningAttempt = useMemo(
+    () => [...attempts].reverse().find((a) => a.status === 'running'),
+    [attempts],
+  )
+
+  // Compute the system's current active stage.
+  const activeStage = useMemo(() => {
+    if (latestRunningAttempt) return latestRunningAttempt.nodeKey
+    if (pendingGate) return pendingGate.nodeKey
+    if (task.status === 'accepted' || task.status === 'accept' || run.status === 'ready_for_accept') {
+      return 'accept'
+    }
+    const latestOverall = attempts[attempts.length - 1]
+    if (latestOverall?.status === 'failed') {
+      return latestOverall.nodeKey
+    }
+    if (latestReceipt && !latestReceipt.stale) {
+      return 'accept'
+    }
+    if (latestAttemptByNode.review && !latestAttemptByNode.review.stale) {
+      return 'accept'
+    }
+    if (latestAttemptByNode.implement && !latestAttemptByNode.implement.stale) {
+      return 'implement'
+    }
+    if (latestAttemptByNode.plan && !latestAttemptByNode.plan.stale) {
+      return 'plan'
+    }
+    return pipelineSteps[0]?.key ?? 'clarify'
+  }, [
+    latestRunningAttempt,
+    pendingGate,
+    task.status,
+    run.status,
+    attempts,
+    latestReceipt,
+    latestAttemptByNode,
+    pipelineSteps,
+  ])
+
+  // Track which stage the user is inspecting (null = follow activeStage).
+  const [selectedStage, setSelectedStage] = useState<string | null>(null)
+  useEffect(() => {
+    setSelectedStage(null)
+  }, [run.id, activeStage])
+
+  const viewingStage = selectedStage ?? activeStage
+  const isViewingHistory = viewingStage !== activeStage
+
+  const viewingAttempt = latestAttemptByNode[viewingStage]
+  const clarifyAttempt = latestAttemptByNode.clarify
+  const planAttempt = latestAttemptByNode.plan
+  const implementAttempt = latestAttemptByNode.implement
+  const reviewAttempt = latestAttemptByNode.review
+
+  const clarifyGate = pendingGate?.nodeKey === 'clarify' ? pendingGate : undefined
+  const planGate = pendingGate?.nodeKey === 'plan' ? pendingGate : undefined
+  const latestResolvedClarifyGate = humanGates.find((g) => g.nodeKey === 'clarify' && g.status === 'resolved')
 
   const [traceOpen, setTraceOpen] = useState(isRunning)
   const [showAddACInGate, setShowAddACInGate] = useState(false)
@@ -70,12 +179,13 @@ export function TaskWorkspace({
   const [showResolvedQA, setShowResolvedQA] = useState(false)
   const [copiedPath, setCopiedPath] = useState(false)
   const [submittingGate, setSubmittingGate] = useState(false)
+  const [advancing, setAdvancing] = useState(false)
   const [addingAC, setAddingAC] = useState(false)
   const [checkedACs, setCheckedACs] = useState<Record<string, boolean>>({})
 
-  // Initialize explicit per-AC confirmation state: original/decision default checked, inferred default UNCHECKED!
+  // Explicit per-AC confirmation state: original/decision default checked, inferred default UNCHECKED.
   useEffect(() => {
-    if (!pendingGate) return
+    if (!clarifyGate) return
     setCheckedACs((prev) => {
       const next: Record<string, boolean> = {}
       for (const ac of task.agreement.acs ?? []) {
@@ -87,12 +197,11 @@ export function TaskWorkspace({
       }
       return next
     })
-  }, [pendingGate?.id, task.agreement.acs?.length])
+  }, [clarifyGate?.id, task.agreement.acs?.length])
 
   const prevRunningRef = useRef(isRunning)
   const logBottomRef = useRef<HTMLDivElement | null>(null)
 
-  // Auto-expand trace while running; auto-collapse as soon as it finishes.
   useEffect(() => {
     if (isRunning && !prevRunningRef.current) {
       setTraceOpen(true)
@@ -103,32 +212,47 @@ export function TaskWorkspace({
   }, [isRunning])
 
   useEffect(() => {
-    if (traceOpen && isRunning) {
+    if (traceOpen && isRunning && !isViewingHistory) {
       logBottomRef.current?.scrollIntoView({ behavior: 'smooth' })
     }
-  }, [traceOpen, isRunning, liveEvents.length])
+  }, [traceOpen, isRunning, isViewingHistory, liveEvents.length])
 
+  // Dynamic header status derived from the actual active stage (never hardcoded to clarify!).
   let headerStatus = getTaskDisplayStatus(task)
-  if (isRunning) {
-    headerStatus = { label: 'AI 澄清中', tone: 'running' }
+  if (isRunning && latestRunningAttempt) {
+    headerStatus = { label: `${getStageLabel(latestRunningAttempt.nodeKey)}中`, tone: 'running' }
   } else if (pendingGate) {
-    headerStatus = { label: '待你拍板', tone: 'warning' }
+    headerStatus = {
+      label: pendingGate.nodeKey === 'plan' ? '待答技术取舍' : '待你拍板',
+      tone: 'warning',
+    }
   } else if (run.status === 'failed') {
-    headerStatus = { label: '执行失败', tone: 'danger' }
-  } else if (task.status === 'planning') {
+    headerStatus = { label: `${getStageLabel(activeStage)}失败`, tone: 'danger' }
+  } else if (activeStage === 'plan' && planAttempt?.status === 'succeeded' && !planAttempt.stale) {
+    headerStatus = { label: '待你审批方案', tone: 'warning' }
+  } else if (task.status === 'accept' || run.status === 'ready_for_accept') {
+    headerStatus = { label: '待业务验收', tone: 'warning' }
+  } else if (task.status === 'accepted') {
+    headerStatus = { label: '已验收通过', tone: 'success' }
+  } else if (task.status === 'planning' && clarifyAttempt?.status === 'succeeded') {
     headerStatus = { label: `口径 v${task.agreementVersion} 已冻结`, tone: 'success' }
   }
 
-  const latestClarifyEvents = latestClarify
-    ? liveEvents.filter((ev) => ev.attemptId === latestClarify.id)
-    : liveEvents
-  const formattedLines = latestClarifyEvents
+  // Filter live stream events strictly to the attempt of the stage currently being viewed.
+  const traceAttempt = viewingStage === 'accept' ? reviewAttempt : viewingAttempt
+  const stageEvents = traceAttempt
+    ? liveEvents.filter((ev) => ev.attemptId === traceAttempt.id)
+    : []
+  const formattedLines = stageEvents
     .map((ev) => ({ id: ev.id, line: formatEventLine(ev) }))
     .filter((x): x is { id: string; line: NonNullable<ReturnType<typeof formatEventLine>> } => x.line !== null)
 
-  const toolCallCount = latestClarifyEvents.filter((ev) => ev.type === 'tool_call').length
-  const latestContext = contextReceipts[contextReceipts.length - 1]
-  const injectedCount = latestContext?.injectedItems.length ?? 0
+  const toolCallCount = stageEvents.filter((ev) => ev.type === 'tool_call').length
+  const stageContext = [...contextReceipts].reverse().find((c) => c.nodeKey === viewingStage)
+  const injectedCount = stageContext?.injectedItems.length ?? 0
+
+  const isLaterStageWithEvidence =
+    Boolean(implementAttempt) || Boolean(reviewAttempt) || Boolean(latestReceipt)
 
   async function handleCopyPath() {
     try {
@@ -136,18 +260,18 @@ export function TaskWorkspace({
       setCopiedPath(true)
       setTimeout(() => setCopiedPath(false), 1500)
     } catch {
-      // Ignore clipboard errors in non-HTTPS browsers.
+      // Ignore clipboard errors.
     }
   }
 
-  async function handleSubmitGate() {
-    if (!pendingGate || submittingGate) return
+  async function handleSubmitClarifyGate() {
+    if (!clarifyGate || submittingGate) return
     setSubmittingGate(true)
     try {
       const confirmedIds = Object.entries(checkedACs)
         .filter(([, checked]) => checked)
         .map(([id]) => id)
-      await onResolveGate(pendingGate, gateExtraAC, confirmedIds)
+      await onResolveGate(clarifyGate, gateExtraAC, confirmedIds)
       setGateExtraAC('')
       setShowAddACInGate(false)
     } finally {
@@ -167,7 +291,59 @@ export function TaskWorkspace({
     }
   }
 
-  const clarifyDone = !isRunning && !pendingGate && (latestClarify?.status === 'succeeded' || task.status === 'planning' || task.status === 'accepted')
+  async function handleAdvanceClick(opts?: {
+    expectedAttemptId?: string
+    useWorktree?: boolean
+    promptOverride?: string
+  }) {
+    if (advancing || isRunning) return
+    setAdvancing(true)
+    try {
+      await onAdvanceRun(opts ?? {})
+    } finally {
+      setAdvancing(false)
+    }
+  }
+
+  const clarifyDone =
+    !clarifyGate &&
+    clarifyAttempt?.status === 'succeeded' &&
+    !(isRunning && latestRunningAttempt?.nodeKey === 'clarify')
+
+  const implementCheckerReport = parseCheckerReport(implementAttempt?.artifactsJson)
+
+  function getStepVisualState(stepKey: string): {
+    cls: string
+    done: boolean
+    stale: boolean
+    clickable: boolean
+    rounds: number
+  } {
+    const att = latestAttemptByNode[stepKey]
+    const rounds = attemptCountByNode[stepKey] ?? 0
+    const isActiveNow = stepKey === activeStage
+    const isViewing = stepKey === viewingStage
+
+    let done = false
+    let stale = false
+    if (stepKey === 'accept') {
+      done = task.status === 'accepted'
+      stale = Boolean(latestReceipt?.stale && !done)
+    } else if (att) {
+      stale = Boolean(att.stale)
+      done = att.status === 'succeeded' && !stale && !(stepKey === 'plan' && activeStage === 'plan')
+    }
+
+    const clickable = isActiveNow || Boolean(att) || (stepKey === 'accept' && Boolean(latestReceipt))
+    let cls = 'stage-step'
+    if (clickable) cls += ' clickable'
+    if (isViewing) cls += ' viewing'
+    if (stale) cls += ' stale'
+    else if (isActiveNow) cls += ' active'
+    else if (done) cls += ' done'
+
+    return { cls, done, stale, clickable, rounds }
+  }
 
   return (
     <>
@@ -185,16 +361,8 @@ export function TaskWorkspace({
               </div>
             </div>
 
+            {/* Header keeps ONLY History — per-stage retry lives in each stage card footer to prevent accidental downstream invalidation */}
             <div className="workspace-actions">
-              <button
-                type="button"
-                className="btn secondary sm"
-                disabled={isRunning}
-                onClick={onOpenRetry}
-              >
-                <IconRefresh size={13} />
-                <span>重试澄清</span>
-              </button>
               {attempts.length > 0 && (
                 <button
                   type="button"
@@ -210,29 +378,22 @@ export function TaskWorkspace({
 
           <div className="workspace-meta-row">
             <div className="stage-bar" aria-label="流程阶段">
-              {PIPELINE_STEPS.map((step, idx) => {
-                let stepClass = 'stage-step'
-                let stale = false
-                if (step.key === 'clarify') {
-                  if (latestClarify?.stale) {
-                    stepClass += ' stale'
-                    stale = true
-                  } else if (isRunning || pendingGate) {
-                    stepClass += ' active'
-                  } else if (clarifyDone) {
-                    stepClass += ' done'
-                  }
-                } else if (step.key === 'plan' && clarifyDone) {
-                  stepClass += ' active'
-                }
+              {pipelineSteps.map((step, idx) => {
+                const st = getStepVisualState(step.key)
                 return (
                   <span key={step.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                     {idx > 0 && <span className="stage-sep">›</span>}
-                    <span className={stepClass}>
-                      {step.key === 'clarify' && clarifyDone && !stale && <IconCheck size={12} />}
+                    <button
+                      type="button"
+                      disabled={!st.clickable}
+                      className={st.cls}
+                      onClick={() => setSelectedStage(step.key === activeStage ? null : step.key)}
+                    >
+                      {st.done && !st.stale && <IconCheck size={12} />}
                       <span>{step.label}</span>
-                      {stale && <span>(已过期)</span>}
-                    </span>
+                      {st.rounds > 1 && <span className="stage-round-badge">×{st.rounds}</span>}
+                      {st.stale && <span>(过期)</span>}
+                    </button>
                   </span>
                 )
               })}
@@ -245,7 +406,13 @@ export function TaskWorkspace({
               onClick={handleCopyPath}
             >
               {copiedPath ? <IconCheck size={12} /> : <IconCopy size={12} />}
-              <span>{copiedPath ? '已复制目录路径' : run.workspacePath}</span>
+              <span>
+                {copiedPath
+                  ? '已复制目录路径'
+                  : run.worktreeBranch
+                    ? `${run.worktreeBranch} · ${run.workspacePath}`
+                    : run.workspacePath}
+              </span>
             </button>
           </div>
         </div>
@@ -253,7 +420,39 @@ export function TaskWorkspace({
 
       <div className="workspace-column">
         <div className="timeline">
-          {/* 1. Original Business Symptom */}
+          {/* Read-only History Inspection Banner */}
+          {isViewingHistory && (
+            <div className="history-banner">
+              <div>
+                <strong>正在回看 · {getStageLabel(viewingStage)}（只读）</strong>
+                <span className="muted" style={{ marginLeft: 8 }}>
+                  当前流程实际停留在「{getStageLabel(activeStage)}」
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                {viewingStage !== 'accept' && (
+                  <button
+                    type="button"
+                    className="btn secondary sm"
+                    disabled={isRunning}
+                    onClick={() => onOpenRetry(viewingStage)}
+                  >
+                    <IconRefresh size={13} />
+                    <span>从这一步重跑</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  onClick={() => setSelectedStage(null)}
+                >
+                  回到当前阶段
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 1. Compact Original Business Symptom Card */}
           <section className="surface-card">
             <div className="card-eyebrow">
               <span>{project?.name ?? '项目'} · 原始业务需求</span>
@@ -262,103 +461,125 @@ export function TaskWorkspace({
             <p className="symptom-text">{task.businessSymptom}</p>
           </section>
 
-          {/* 2. Collapsible AI Clarify Trace */}
-          <section className="trace-card">
-            <button
-              type="button"
-              className="trace-header"
-              onClick={() => setTraceOpen((v) => !v)}
-            >
-              <div className="trace-header-left">
-                {isRunning ? (
-                  <span className="status-dot inline running" />
-                ) : (
-                  <IconTerminal size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                )}
-                <span className="trace-summary-text">
-                  {isRunning ? (
-                    <>
-                      <strong>{formatModelLabel(latestClarify?.resolvedProvider, latestClarify?.resolvedModel)}</strong> 正在只读分析仓库… · 已耗时 {elapsedSec}s
-                    </>
-                  ) : latestClarify ? (
-                    <>
-                      {latestClarify.status === 'failed' ? '只读澄清未完成' : '已完成只读澄清'} · 已注入 {injectedCount} 条知识 · {toolCallCount} 次工具调用 · 耗时 {formatDuration(latestClarify.durationMs)} · {formatModelLabel(latestClarify.resolvedProvider, latestClarify.resolvedModel)}
-                    </>
+          {/* 2. Collapsible Stage Execution Trace (for clarify / plan / implement / review) */}
+          {viewingStage !== 'accept' && (traceAttempt || (isRunning && !isViewingHistory)) && (
+            <section className="trace-card">
+              <button
+                type="button"
+                className="trace-header"
+                onClick={() => setTraceOpen((v) => !v)}
+              >
+                <div className="trace-header-left">
+                  {isRunning && latestRunningAttempt?.nodeKey === viewingStage ? (
+                    <span className="status-dot inline running" />
                   ) : (
-                    '等待启动只读澄清…'
+                    <IconTerminal size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
                   )}
-                </span>
-              </div>
-
-              <div className="trace-header-right">
-                <span>{traceOpen ? '收起过程' : '展开过程'}</span>
-                {traceOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
-              </div>
-            </button>
-
-            {traceOpen && (
-              <div className="trace-body">
-                {latestContext && (
-                  <div className="injected-row">
-                    <span className="muted">按触发条件命中的项目经验：</span>
-                    {latestContext.injectedItems.length === 0 ? (
-                      <span className="pill">未命中特定经验（已静音，零多余上下文）</span>
+                  <span className="trace-summary-text">
+                    {isRunning && latestRunningAttempt?.nodeKey === viewingStage ? (
+                      <>
+                        <strong>
+                          {formatModelLabel(traceAttempt?.resolvedProvider, traceAttempt?.resolvedModel)}
+                        </strong>{' '}
+                        正在执行「{getStageLabel(viewingStage)}」… · 已耗时 {elapsedSec}s
+                      </>
+                    ) : traceAttempt ? (
+                      <>
+                        「{getStageLabel(viewingStage)}」
+                        {traceAttempt.status === 'failed' ? '执行未完成' : '已完成'} · 命中 {injectedCount}{' '}
+                        条经验 · {toolCallCount} 次工具调用 · 耗时 {formatDuration(traceAttempt.durationMs)} ·{' '}
+                        {formatModelLabel(traceAttempt.resolvedProvider, traceAttempt.resolvedModel)}
+                      </>
                     ) : (
-                      latestContext.injectedItems.map((it) => (
-                        <span key={it.knowledgeItemId} className="pill">
-                          {it.title} (v{it.version})
-                        </span>
-                      ))
+                      `等待启动「${getStageLabel(viewingStage)}」…`
                     )}
-                  </div>
-                )}
-
-                <div className="trace-log-box">
-                  {formattedLines.length === 0 ? (
-                    <div className="muted">正在连接本机 CLI 实时输出流…</div>
-                  ) : (
-                    formattedLines.map(({ id, line }) => (
-                      <div key={id} className={`trace-line ${line.kind}`}>
-                        <span className="trace-line-label">[{line.label}]</span>
-                        <span>{line.text}</span>
-                      </div>
-                    ))
-                  )}
-                  <div ref={logBottomRef} />
+                  </span>
                 </div>
 
-                {latestClarify && (
-                  <div className="trace-footer">
-                    <span>
-                      耗时：{isRunning ? `${elapsedSec}s（进行中）` : formatDuration(latestClarify.durationMs)}
-                      {latestClarify.gateRetryCount > 0 ? ` · Gate 同会话续跑 ${latestClarify.gateRetryCount} 次` : ''}
-                    </span>
-                    <span>{formatUsage(latestClarify)}</span>
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
+                <div className="trace-header-right">
+                  <span>{traceOpen ? '收起过程' : '展开过程'}</span>
+                  {traceOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+                </div>
+              </button>
 
-          {/* 3. Failed state recovery */}
-          {!isRunning && !pendingGate && latestClarify?.status === 'failed' && (
-            <section className="surface-card hero-danger">
-              <div className="hero-header">
-                <h2 className="hero-title" style={{ color: 'var(--danger)' }}>
-                  <IconAlert size={17} />
-                  <span>澄清执行失败</span>
-                </h2>
-                <button type="button" className="btn primary sm" onClick={onOpenRetry}>
-                  <IconRefresh size={13} />
-                  <span>切换模型或补提示重试</span>
-                </button>
-              </div>
-              <p style={{ margin: 0, fontSize: 13 }}>{latestClarify.errorMessage || '未知执行错误'}</p>
+              {traceOpen && (
+                <div className="trace-body">
+                  {stageContext && (
+                    <div className="injected-row">
+                      <span className="muted">按触发条件命中的项目经验：</span>
+                      {stageContext.injectedItems.length === 0 ? (
+                        <span className="pill">未命中特定经验（已静音，零多余上下文）</span>
+                      ) : (
+                        stageContext.injectedItems.map((it) => (
+                          <span key={it.knowledgeItemId} className="pill">
+                            {it.title} (v{it.version})
+                          </span>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  <div className="trace-log-box">
+                    {formattedLines.length === 0 ? (
+                      <div className="muted">正在连接本机 CLI 实时输出流…</div>
+                    ) : (
+                      formattedLines.map(({ id, line }) => (
+                        <div key={id} className={`trace-line ${line.kind}`}>
+                          <span className="trace-line-label">[{line.label}]</span>
+                          <span>{line.text}</span>
+                        </div>
+                      ))
+                    )}
+                    <div ref={logBottomRef} />
+                  </div>
+
+                  {traceAttempt && (
+                    <div className="trace-footer">
+                      <span>
+                        耗时：
+                        {isRunning && latestRunningAttempt?.id === traceAttempt.id
+                          ? `${elapsedSec}s（进行中）`
+                          : formatDuration(traceAttempt.durationMs)}
+                        {traceAttempt.gateRetryCount > 0
+                          ? ` · Gate 同会话续跑 ${traceAttempt.gateRetryCount} 次`
+                          : ''}
+                      </span>
+                      <span>{formatUsage(traceAttempt)}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
           )}
 
-          {/* 4A. Pending HumanGate Decision Card */}
-          {pendingGate && (
+          {/* 3. Failed state recovery for the viewed stage */}
+          {!isRunning &&
+            !pendingGate &&
+            viewingStage !== 'accept' &&
+            viewingAttempt?.status === 'failed' && (
+              <section className="surface-card hero-danger">
+                <div className="hero-header">
+                  <h2 className="hero-title" style={{ color: 'var(--danger)' }}>
+                    <IconAlert size={17} />
+                    <span>{getStageLabel(viewingStage)}执行失败</span>
+                  </h2>
+                  {!isViewingHistory && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      onClick={() => onOpenRetry(viewingStage)}
+                    >
+                      <IconRefresh size={13} />
+                      <span>带意见或换模型重跑</span>
+                    </button>
+                  )}
+                </div>
+                <p style={{ margin: 0, fontSize: 13 }}>{viewingAttempt.errorMessage || '未知执行错误'}</p>
+              </section>
+            )}
+
+          {/* ===================== STAGE: CLARIFY ===================== */}
+          {viewingStage === 'clarify' && clarifyGate && !isViewingHistory && (
             <section className="surface-card hero-warning">
               <div className="hero-header">
                 <h2 className="hero-title">
@@ -367,10 +588,10 @@ export function TaskWorkspace({
                 <span className="pill warning">等待拍板</span>
               </div>
 
-              {pendingGate.summary && (
+              {clarifyGate.summary && (
                 <div className="callout">
                   <strong>AI 核心理解：</strong>
-                  {pendingGate.summary}
+                  {clarifyGate.summary}
                 </div>
               )}
 
@@ -409,15 +630,15 @@ export function TaskWorkspace({
               {(task.agreement.upstreamSamples?.length ?? 0) > 0 && (
                 <div>
                   <div className="section-title">建议核对的上游真实样例</div>
-                  <ul style={{ margin: '0 0 0 18px', padding: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
+                  <ul className="compact-ul">
                     {task.agreement.upstreamSamples!.map((s, idx) => (
-                      <li key={idx} style={{ marginBottom: 4 }}>{s}</li>
+                      <li key={idx}>{s}</li>
                     ))}
                   </ul>
                 </div>
               )}
 
-              {pendingGate.questions.map((q, idx) => (
+              {clarifyGate.questions.map((q, idx) => (
                 <div key={q.id} className="question-block">
                   <div className="question-prompt">
                     {idx + 1}. {q.prompt}
@@ -434,7 +655,7 @@ export function TaskWorkspace({
                             <span className="choice-card-left">
                               <input
                                 type="radio"
-                                name={`gate-${pendingGate.id}-${q.id}`}
+                                name={`gate-${clarifyGate.id}-${q.id}`}
                                 checked={selected}
                                 onChange={() => onChangeGateAnswer(q.id, opt)}
                               />
@@ -487,12 +708,20 @@ export function TaskWorkspace({
               </div>
 
               <div className="hero-footer">
-                <span className="muted">提交后将冻结为工作约定口径 v{task.agreementVersion + 1}</span>
+                <button
+                  type="button"
+                  className="btn secondary sm"
+                  disabled={isRunning}
+                  onClick={() => onOpenRetry('clarify')}
+                >
+                  <IconRefresh size={13} />
+                  <span>重跑澄清</span>
+                </button>
                 <button
                   type="button"
                   className="btn primary"
                   disabled={submittingGate}
-                  onClick={handleSubmitGate}
+                  onClick={handleSubmitClarifyGate}
                 >
                   {submittingGate ? '正在冻结口径…' : `确认拍板并冻结口径 v${task.agreementVersion + 1}`}
                 </button>
@@ -500,15 +729,14 @@ export function TaskWorkspace({
             </section>
           )}
 
-          {/* 4B. Frozen Agreement Hero Card (after拍板) */}
-          {clarifyDone && (
+          {viewingStage === 'clarify' && clarifyDone && (
             <section className="surface-card hero-success">
               <div className="hero-header">
                 <h2 className="hero-title">
                   <IconCheckCircle size={18} style={{ color: 'var(--success)' }} />
                   <span>工作约定已冻结 · 口径 v{task.agreementVersion}</span>
                 </h2>
-                <span className="pill success">已定稿，待进入方案</span>
+                <span className="pill success">口径已冻结</span>
               </div>
 
               {task.agreement.summary && (
@@ -560,7 +788,7 @@ export function TaskWorkspace({
                 </div>
               )}
 
-              {latestResolvedGate && (
+              {latestResolvedClarifyGate && (
                 <div className="review-qa-toggle">
                   <button
                     type="button"
@@ -569,17 +797,17 @@ export function TaskWorkspace({
                     onClick={() => setShowResolvedQA((v) => !v)}
                   >
                     {showResolvedQA ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-                    <span>回看原决策卡完整问答（{latestResolvedGate.questions.length} 题）</span>
+                    <span>回看原决策卡完整问答（{latestResolvedClarifyGate.questions.length} 题）</span>
                   </button>
 
                   {showResolvedQA && (
                     <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                      {latestResolvedGate.questions.map((q, idx) => (
+                      {latestResolvedClarifyGate.questions.map((q, idx) => (
                         <div key={q.id} className="decision-summary-item">
                           <div style={{ fontWeight: 550 }}>
                             {idx + 1}. {q.prompt}
                           </div>
-                          {q.options && q.options.length > 0 && (
+                          {q.options && q.options.length > 0 ? (
                             <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 3 }}>
                               {q.options.map((opt) => {
                                 const chosen = q.answer === opt
@@ -598,8 +826,7 @@ export function TaskWorkspace({
                                 )
                               })}
                             </div>
-                          )}
-                          {(!q.options || q.options.length === 0) && (
+                          ) : (
                             <div className="decision-answer">→ {q.answer || '未填写'}</div>
                           )}
                         </div>
@@ -611,7 +838,10 @@ export function TaskWorkspace({
 
               {showAddACFrozen && (
                 <div style={{ marginTop: 12 }}>
-                  <label className="field-label">补充或变更 AC（将自动升级为口径 v{task.agreementVersion + 1}）</label>
+                  <label className="field-label">
+                    补充或变更 AC（将自动升级为口径 v{task.agreementVersion + 1}
+                    {isLaterStageWithEvidence ? '，并让当前编码与审查回执标为已过期' : ''}）
+                  </label>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <input
                       className="field-input"
@@ -638,32 +868,235 @@ export function TaskWorkspace({
                 </div>
               )}
 
-              <div className="hero-footer">
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {!isViewingHistory && (
+                <div className="hero-footer">
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      onClick={() => setShowAddACFrozen((v) => !v)}
+                    >
+                      <IconPlus size={13} />
+                      <span>补充或变更 AC</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      disabled={isRunning}
+                      onClick={() => onOpenRetry('clarify')}
+                    >
+                      <IconRefresh size={13} />
+                      <span>重新澄清</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={isRunning || advancing}
+                    onClick={() => handleAdvanceClick({ expectedAttemptId: clarifyAttempt?.id })}
+                  >
+                    {advancing ? '正在启动方案…' : '下一步：生成施工方案'}
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* ===================== STAGE: PLAN ===================== */}
+          {viewingStage === 'plan' && planAttempt && planAttempt.status !== 'running' && planAttempt.status !== 'failed' && (
+            <PlanApprovalCard
+              run={run}
+              planAttempt={planAttempt}
+              pendingGate={planGate}
+              gateAnswers={gateAnswers}
+              readOnly={isViewingHistory}
+              busy={isRunning || advancing}
+              onChangeGateAnswer={onChangeGateAnswer}
+              onResolveGate={(gate) => onResolveGate(gate, '', [])}
+              onApproveAndImplement={({ useWorktree, promptOverride }) =>
+                handleAdvanceClick({
+                  expectedAttemptId: planAttempt.id,
+                  useWorktree,
+                  promptOverride,
+                })
+              }
+              onOpenRetry={() => onOpenRetry('plan')}
+            />
+          )}
+
+          {/* ===================== STAGE: IMPLEMENT & CHECKER ===================== */}
+          {viewingStage === 'implement' && (
+            <section className="surface-card">
+              <div className="hero-header">
+                <h2 className="hero-title">
+                  <span>编码实现与确定性自检</span>
+                </h2>
+                {implementAttempt && (
+                  <span
+                    className={`pill ${
+                      implementAttempt.status === 'running'
+                        ? 'running'
+                        : implementCheckerReport?.passed
+                          ? 'success'
+                          : implementAttempt.status === 'failed'
+                            ? 'danger'
+                            : 'neutral'
+                    }`}
+                  >
+                    {implementAttempt.status === 'running'
+                      ? '编码自检中'
+                      : implementCheckerReport?.passed
+                        ? '自检已通过'
+                        : implementAttempt.status === 'failed'
+                          ? '需要介入'
+                          : '待检查'}
+                  </span>
+                )}
+              </div>
+
+              {implementCheckerReport ? (
+                <CheckerReportPanel report={implementCheckerReport} defaultExpanded />
+              ) : (
+                <div className="muted">
+                  {isRunning
+                    ? '编码完成后将自动执行仓库确定性检查与增量 Diff 红线扫描（失败将自动回灌模型修复，最多 2 轮）。'
+                    : '尚未产出确定性自检报告。'}
+                </div>
+              )}
+
+              {!isViewingHistory && !isRunning && (
+                <div className="hero-footer">
                   <button
                     type="button"
                     className="btn secondary sm"
-                    onClick={() => setShowAddACFrozen((v) => !v)}
+                    onClick={() => onOpenRetry('implement')}
                   >
-                    <IconPlus size={13} />
-                    <span>补充或变更 AC</span>
-                  </button>
-                  <button type="button" className="btn secondary sm" onClick={onOpenRetry}>
                     <IconRefresh size={13} />
-                    <span>重新澄清</span>
+                    <span>带意见重跑编码自检</span>
+                  </button>
+                  {implementCheckerReport?.passed && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={advancing}
+                      onClick={() => handleAdvanceClick()}
+                    >
+                      {advancing ? '正在启动审查…' : '进入异构审查'}
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* ===================== STAGE: REVIEW ===================== */}
+          {viewingStage === 'review' && (
+            <section className="surface-card">
+              <div className="hero-header">
+                <h2 className="hero-title">
+                  <span>异构模型交叉审查</span>
+                </h2>
+                <span className={`pill ${isRunning ? 'running' : reviewAttempt?.status === 'succeeded' ? 'success' : 'neutral'}`}>
+                  {isRunning ? '正在审查真实 Diff' : reviewAttempt?.status === 'succeeded' ? '审查通过' : '等待审查'}
+                </span>
+              </div>
+              <p className="muted" style={{ margin: 0 }}>
+                异构审查模型基于真实增量 Git Diff 与确定性自检实测报告逐条核对 AC；发现阻塞项将自动回灌编码模型修复，通过后生成可验收交付回执。
+              </p>
+              {!isViewingHistory && !isRunning && (
+                <div className="hero-footer">
+                  <button
+                    type="button"
+                    className="btn secondary sm"
+                    onClick={() => onOpenRetry('review')}
+                  >
+                    <IconRefresh size={13} />
+                    <span>重跑异构审查</span>
                   </button>
                 </div>
-
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled
-                  title="当前处于 Step 1 验证阶段，Step 2 将在此处直接接通施工方案与编码交付"
-                >
-                  下一步：生成施工方案（Step 2 开放）
-                </button>
-              </div>
+              )}
             </section>
+          )}
+
+          {/* ===================== STAGE: ACCEPT ===================== */}
+          {viewingStage === 'accept' && latestReceipt && (
+            <>
+              <AcceptanceReceiptCard
+                task={task}
+                run={run}
+                receipt={latestReceipt}
+                workspaceState={workspaceState}
+                decisions={acceptanceDecisions}
+                busy={isRunning || advancing}
+                onAccept={(receiptId) =>
+                  onDecideAcceptance({
+                    deliveryReceiptId: receiptId,
+                    outcome: 'accepted',
+                  })
+                }
+                onReject={({ receiptId, reason, targetReworkNode, autoStartRework }) =>
+                  onDecideAcceptance({
+                    deliveryReceiptId: receiptId,
+                    outcome: 'rejected',
+                    reason,
+                    targetReworkNode,
+                    autoStartRework,
+                  })
+                }
+                onRerunReview={() => handleAdvanceClick()}
+              />
+
+              {/* Allow adding/amending AC right from acceptance to verify stale guard cleanly */}
+              {task.status !== 'accepted' && !isViewingHistory && (
+                <section className="surface-card">
+                  {!showAddACFrozen ? (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <span className="muted" style={{ fontSize: 12.5 }}>
+                        发现遗漏需求口径？可补充新 AC（系统会自动升级口径并拦截旧回执）。
+                      </span>
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        onClick={() => setShowAddACFrozen(true)}
+                      >
+                        <IconPlus size={13} />
+                        <span>补充或变更 AC</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="field-label" style={{ marginTop: 0, color: 'var(--warning)' }}>
+                        注意：新增或变更 AC 将升级口径至 v{task.agreementVersion + 1}，并让当前编码与回执标为已过期
+                      </label>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          className="field-input"
+                          value={frozenExtraAC}
+                          onChange={(e) => setFrozenExtraAC(e.target.value)}
+                          placeholder="输入新增或调整后的验收标准…"
+                        />
+                        <button
+                          type="button"
+                          className="btn primary sm"
+                          disabled={!frozenExtraAC.trim() || addingAC}
+                          onClick={handleAddFrozenAC}
+                        >
+                          {addingAC ? '保存中…' : '确认升级口径'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn secondary sm"
+                          onClick={() => setShowAddACFrozen(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+            </>
           )}
         </div>
       </div>

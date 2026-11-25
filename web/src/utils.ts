@@ -1,4 +1,4 @@
-import type { AttemptEvent, NodeAttempt, Task } from './types'
+import type { AttemptEvent, CheckerReport, NodeAttempt, PlanPayload, Task } from './types'
 
 export type ToneKind = 'neutral' | 'running' | 'warning' | 'success' | 'danger'
 
@@ -88,6 +88,12 @@ export function formatEventLine(ev: AttemptEvent): FormattedEventLine | null {
           text: `${String(p.tool ?? '')} · 裁决=${String(p.verdict ?? '')}${Number(p.retryCount ?? 0) > 0 ? `（续跑 ${String(p.retryCount)} 次）` : ''}`,
           kind: 'gate_submit',
         }
+      case 'checker':
+        return {
+          label: p.passed ? '确定性自检通过' : '确定性自检失败',
+          text: String(p.message ?? ''),
+          kind: p.passed ? 'gate_submit' : 'stderr',
+        }
       case 'stderr':
         return { label: '错误', text: String(p.content ?? ev.payloadJson), kind: 'stderr' }
       default: {
@@ -170,4 +176,52 @@ export function formatModelLabel(provider?: string, model?: string): string {
   if (!provider) return '默认模型'
   const p = provider === 'codebuddy' ? 'CodeBuddy' : provider === 'codex' ? 'Codex' : provider
   return model ? `${p} (${model})` : p
+}
+
+export function formatSnapshotShort(token?: string): string {
+  if (!token) return '未知版本'
+  const idx = token.indexOf(':')
+  if (idx >= 0) {
+    const head = token.slice(0, idx).slice(0, 8)
+    const tree = token.slice(idx + 1).slice(0, 7)
+    return `${head}+${tree}`
+  }
+  return token.length > 8 ? token.slice(0, 8) : token
+}
+
+export function parseCheckerReport(rawJson?: string): CheckerReport | null {
+  if (!rawJson) return null
+  try {
+    const parsed = JSON.parse(rawJson) as CheckerReport | { checkerReport?: CheckerReport }
+    if ('checkerReport' in parsed && parsed.checkerReport) {
+      return parsed.checkerReport
+    }
+    if ('profileId' in parsed) {
+      return parsed as CheckerReport
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function parsePlanPayload(attempt?: NodeAttempt): PlanPayload | null {
+  if (!attempt?.gatePayloadJson) return null
+  try {
+    return JSON.parse(attempt.gatePayloadJson) as PlanPayload
+  } catch {
+    return null
+  }
+}
+
+export const STAGE_LABELS: Record<string, string> = {
+  clarify: '需求澄清',
+  plan: '施工方案',
+  implement: '编码自检',
+  review: '异构审查',
+  accept: '业务验收',
+}
+
+export function getStageLabel(key: string): string {
+  return STAGE_LABELS[key] ?? key
 }

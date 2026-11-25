@@ -40,6 +40,23 @@ export const api = {
   getTask: (id: string) =>
     req<{ task: Task; runs: Run[] }>(`/api/tasks/${encodeURIComponent(id)}`),
   getRun: (id: string) => req<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`),
+  advanceRun: (
+    runId: string,
+    body: {
+      expectedAttemptId?: string
+      modelAlias?: string
+      promptOverride?: string
+      useWorktree?: boolean
+      async?: boolean
+    },
+  ) =>
+    req<{ accepted?: boolean; targetNodeKey?: string; runDeliveryPipeline?: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/advance`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
   retryNode: (
     runId: string,
     nodeKey: string,
@@ -82,6 +99,7 @@ export const api = {
       outcome: 'accepted' | 'rejected'
       reason?: string
       targetReworkNode?: string
+      autoStartRework?: boolean
     },
   ) =>
     req(`/api/tasks/${encodeURIComponent(taskId)}/accept`, {

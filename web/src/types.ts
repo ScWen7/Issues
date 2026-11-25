@@ -120,6 +120,7 @@ export interface NodeAttempt {
   status: string
   gateVerdict?: string
   gatePayloadJson?: string
+  artifactsJson?: string
   errorMessage?: string
   gateRetryCount: number
   durationMs?: number
@@ -128,6 +129,84 @@ export interface NodeAttempt {
   staleReason?: string
   startedAt: string
   finishedAt?: string
+}
+
+export interface CheckerCommandResult {
+  id: string
+  name: string
+  command: string
+  exitCode: number
+  passed: boolean
+  required: boolean
+  durationMs: number
+  stdout?: string
+  stderr?: string
+}
+
+export interface DiffFinding {
+  ruleId: string
+  ruleName: string
+  severity: 'block' | 'warn' | 'manual_confirm' | string
+  file: string
+  line?: number
+  snippet?: string
+  message: string
+}
+
+export interface CheckerReport {
+  profileId: string
+  baseRef?: string
+  baseCommit?: string
+  headCommit?: string
+  diffScanned: boolean
+  diffError?: string
+  passed: boolean
+  fixRound?: number
+  changedFiles?: string[]
+  commandResults?: CheckerCommandResult[]
+  diffFindings?: DiffFinding[]
+  manualConfirmItems?: string[]
+  skippedChecks?: string[]
+  ranAt?: string
+}
+
+export interface PlanStep {
+  title: string
+  files?: string[]
+  checkpoint?: string
+}
+
+export interface PlanPayload {
+  verdict?: string
+  summary?: string
+  steps?: PlanStep[]
+  adversarial_self_review?: string[]
+  questions?: DecisionQuestion[]
+}
+
+export interface WorkspaceState {
+  isGitRepo: boolean
+  workspacePath: string
+  branch?: string
+  currentSnapshot?: string
+  currentSnapshotShort?: string
+  dirty: boolean
+  matchesLatestReceipt: boolean
+  driftReason?: string
+}
+
+export interface AcceptanceDecision {
+  id: string
+  taskId: string
+  runId: string
+  deliveryReceiptId: string
+  agreementVersion: number
+  headCommit?: string
+  outcome: 'accepted' | 'rejected'
+  reason?: string
+  targetReworkNode?: string
+  decidedBy?: string
+  createdAt: string
 }
 
 export interface AttemptEvent {
@@ -181,11 +260,14 @@ export interface DeliveryReceipt {
   id: string
   taskId: string
   runId: string
+  attemptId?: string
   agreementVersion: number
   headCommit?: string
   verifiableVersion: string
   experienceEntry: string
   reviewSummary: string
+  changeScope?: string[]
+  checkerResultsJson?: string
   checkerPassed: boolean
   acCoverage?: ACVerificationItem[]
   securityChecks?: SecurityRedlineCheck[]
@@ -224,6 +306,8 @@ export interface RunDetailResponse {
   attempts: NodeAttempt[]
   humanGates: HumanGate[]
   deliveryReceipts: DeliveryReceipt[]
+  acceptanceDecisions?: AcceptanceDecision[]
   contextReceipts: ContextReceipt[]
   events: AttemptEvent[]
+  workspaceState?: WorkspaceState
 }
