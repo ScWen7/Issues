@@ -585,6 +585,8 @@ type UpdateAgreementInput struct {
 	Scope           []string                     `json:"scope,omitempty"`
 	OutOfScope      []string                     `json:"outOfScope,omitempty"`
 	UpstreamSamples []string                     `json:"upstreamSamples,omitempty"`
+	SourceNodeKey   string                       `json:"-"`
+	SourceAttemptID string                       `json:"-"`
 }
 
 // UpdateAgreement bumps Task.AgreementVersion and marks stale attempts & delivery receipts
@@ -653,22 +655,59 @@ func (e *Engine) UpdateAgreement(ctx context.Context, in UpdateAgreementInput) (
 	reason := fmt.Sprintf("工作约定已升级至 v%d，旧口径证据已标记为 stale", nextVersion)
 	runs, _ := e.store.ListRunsByTask(ctx, task.ID)
 	headCommit := ""
-	for _, r := range runs {
-		if headCommit == "" {
-			headCommit = r.CurrentHeadCommit
-		}
-		_ = e.store.MarkAttemptsStale(ctx, r.ID, nil, reason)
-	}
-	_ = e.store.MarkDeliveryReceiptsStale(ctx, task.ID, nextVersion, headCommit, reason)
+	invalidated := false
 
-	_ = e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
-		ID:        uuid.NewString(),
-		TaskID:    task.ID,
-		Kind:      domain.BreakpointStaleEvidence,
-		Summary:   fmt.Sprintf("工作约定升级至 v%d，旧证据自动标灰（stale）", nextVersion),
-		Detail:    reason,
-		CreatedAt: now,
-	})
+	if in.SourceNodeKey == "" {
+		for _, r := range runs {
+			if headCommit == "" {
+				headCommit = r.CurrentHeadCommit
+			}
+			_ = e.store.MarkAttemptsStale(ctx, r.ID, nil, reason)
+		}
+		_ = e.store.MarkDeliveryReceiptsStale(ctx, task.ID, nextVersion, headCommit, reason)
+		invalidated = true
+	} else {
+		for _, r := range runs {
+			if headCommit == "" {
+				headCommit = r.CurrentHeadCommit
+			}
+			attempts, listErr := e.store.ListNodeAttempts(ctx, r.ID)
+			if listErr != nil {
+				continue
+			}
+			for _, att := range attempts {
+				if att.ID != in.SourceAttemptID && !att.Stale && att.AgreementVersion < nextVersion {
+					att.Stale = true
+					att.StaleReason = reason
+					if err := e.store.UpdateNodeAttempt(ctx, att); err == nil {
+						invalidated = true
+					}
+				}
+			}
+		}
+		if receipts, listErr := e.store.ListDeliveryReceiptsByTask(ctx, task.ID); listErr == nil {
+			for _, rc := range receipts {
+				if !rc.Stale {
+					if st, _ := rc.EvaluateStale(nextVersion, headCommit); st {
+						invalidated = true
+						break
+					}
+				}
+			}
+		}
+		_ = e.store.MarkDeliveryReceiptsStale(ctx, task.ID, nextVersion, headCommit, reason)
+	}
+
+	if invalidated {
+		_ = e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
+			ID:        uuid.NewString(),
+			TaskID:    task.ID,
+			Kind:      domain.BreakpointStaleEvidence,
+			Summary:   fmt.Sprintf("工作约定升级至 v%d，旧证据自动标灰（stale）", nextVersion),
+			Detail:    reason,
+			CreatedAt: now,
+		})
+	}
 
 	return task, nil
 }
@@ -716,16 +755,20 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 		return domain.HumanGate{}, err
 	}
 
+	var newAgreementVersion int
 	if gate.ResolvesAgreement || len(in.AddACs) > 0 || len(decisions) > 0 {
 		updatedTask, err := e.UpdateAgreement(ctx, UpdateAgreementInput{
-			TaskID:        gate.TaskID,
-			AddACs:        in.AddACs,
-			AddDecisions:  decisions,
-			ConfirmAllACs: true,
+			TaskID:          gate.TaskID,
+			AddACs:          in.AddACs,
+			AddDecisions:    decisions,
+			ConfirmAllACs:   true,
+			SourceNodeKey:   gate.NodeKey,
+			SourceAttemptID: gate.AttemptID,
 		})
 		if err != nil {
 			return domain.HumanGate{}, err
 		}
+		newAgreementVersion = updatedTask.AgreementVersion
 		updatedTask.Status = domain.TaskStatusPlanning
 		updatedTask.UpdatedAt = now
 		_ = e.store.UpdateTask(ctx, updatedTask)
@@ -738,7 +781,17 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 		if gate.AttemptID != "" {
 			if att, attErr := e.store.GetNodeAttempt(ctx, gate.AttemptID); attErr == nil {
 				att.Status = domain.NodeStatusSucceeded
+				if newAgreementVersion > 0 {
+					att.AgreementVersion = newAgreementVersion
+				}
+				att.Stale = false
+				att.StaleReason = ""
 				_ = e.store.UpdateNodeAttempt(ctx, att)
+				if act, actErr := e.store.GetNodeActivation(ctx, att.ActivationID); actErr == nil {
+					act.Status = domain.NodeStatusSucceeded
+					act.UpdatedAt = now
+					_ = e.store.UpdateNodeActivation(ctx, act)
+				}
 			}
 		}
 		raw, _ := json.Marshal(map[string]any{

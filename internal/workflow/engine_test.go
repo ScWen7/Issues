@@ -319,6 +319,17 @@ func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	if taskV2.AgreementVersion != 2 || len(taskV2.Agreement.Decisions) != 1 || len(taskV2.Agreement.ACs) != 3 {
 		t.Fatalf("expected agreement v2 with 1 decision and 3 ACs, got %+v", taskV2)
 	}
+	att1After, err := store.GetNodeAttempt(ctx, att1.ID)
+	if err != nil {
+		t.Fatalf("get att1 after resolve: %v", err)
+	}
+	if att1After.Status != domain.NodeStatusSucceeded || att1After.AgreementVersion != 2 || att1After.Stale {
+		t.Fatalf("expected producing clarify attempt to stay non-stale at v2 and succeeded, got %+v", att1After)
+	}
+	act1After, err := store.GetNodeActivation(ctx, att1After.ActivationID)
+	if err != nil || act1After.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected clarify activation succeeded, got %+v err=%v", act1After, err)
+	}
 
 	// 4. Retry clarify -> new prompt explicitly includes frozen human decision + supplement prompt!
 	att2, err := engine.RetryNode(ctx, workflow.RetryNodeInput{
@@ -336,5 +347,18 @@ func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	}
 	if len(prompts) != 2 || !strings.Contains(prompts[1], "严格中断报错") || !strings.Contains(prompts[1], "补充核对 traceId 透传要求") {
 		t.Fatalf("expected retry prompt to carry frozen decisions and override, got: %s", prompts[1])
+	}
+
+	// 5. Manual agreement bump to v3 DOES mark both earlier attempts stale.
+	if _, err := engine.UpdateAgreement(ctx, workflow.UpdateAgreementInput{
+		TaskID: created.Task.ID,
+		AddACs: []domain.AcceptanceCriterion{{Text: "新增手动口径约束"}},
+	}); err != nil {
+		t.Fatalf("manual update agreement v3: %v", err)
+	}
+	att1V3, _ := store.GetNodeAttempt(ctx, att1.ID)
+	att2V3, _ := store.GetNodeAttempt(ctx, att2.ID)
+	if !att1V3.Stale || !att2V3.Stale {
+		t.Fatalf("expected manual agreement bump to v3 to mark att1 & att2 stale, got att1=%v att2=%v", att1V3.Stale, att2V3.Stale)
 	}
 }

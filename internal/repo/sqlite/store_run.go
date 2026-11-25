@@ -220,12 +220,12 @@ func (s *Store) UpdateNodeAttempt(ctx context.Context, a domain.NodeAttempt) err
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE node_attempts SET
-			head_commit = ?, resolved_provider = ?, resolved_model = ?, session_id = ?,
+			agreement_version = ?, head_commit = ?, resolved_provider = ?, resolved_model = ?, session_id = ?,
 			status = ?, gate_verdict = ?, gate_payload_json = ?, artifacts_json = ?,
 			error_message = ?, gate_retry_count = ?, duration_ms = ?, usage_json = ?,
 			stale = ?, stale_reason = ?, finished_at = ?
 		WHERE id = ?`,
-		a.HeadCommit, a.ResolvedProvider, a.ResolvedModel, a.SessionID,
+		a.AgreementVersion, a.HeadCommit, a.ResolvedProvider, a.ResolvedModel, a.SessionID,
 		string(a.Status), a.GateVerdict, a.GatePayloadJSON, a.ArtifactsJSON,
 		a.ErrorMessage, a.GateRetryCount, a.DurationMS, usageJSON,
 		boolToInt(a.Stale), a.StaleReason, formatNullTime(a.FinishedAt),
