@@ -2,23 +2,24 @@
 
 AgentPlatform 是一个面向研发团队的 **本地优先、可平滑演进为团队协作平台** 的 AI 研发交付与知识沉淀系统。
 
-核心理念：**以任务为主线、以确定性工程门禁（Harness）锁住交付下限、以知识飞轮实现越用越懂团队与仓库**，让 AI 真正串联“需求澄清 → 方案拍板 → 手术刀编码与自检 → 异构交叉审查 → 知识蒸馏复用”的完整研发闭环。
+核心目标：**以任务为主线，把团队知识、确定性工程门禁（Harness）和多宿主本地 Agent 执行串成闭环**——开工前主动带入团队经验，过程中流式可见且单步可控，交付前由机器检查和异构审查锁住下限，终点落到验收人针对可体验版本的「通过 / 退回」，并把每次踩坑反哺给下一轮研发。
 
-## 技术栈（长期可演进，单二进制交付）
+## 技术栈与复用原则
 
-- **后端与执行编排内核**：Go（单进程服务 + CLI + 内置 Gate MCP + 流式 SSE/WebSocket）
-- **数据存储**：SQLite（首期零依赖单文件，通过仓储接口可平滑切换 PostgreSQL）
-- **前端工作台**：React + TypeScript + Vite（发布期通过 `go:embed` 嵌入 Go 单二进制）
-- **本地 Agent 执行**：直连本机 `codebuddy` / `codex` CLI（零宿主机配置污染、不强制 Docker 与隐藏克隆）
-- **外部集成**：可插拔适配器（`TrackerAdapter` / `DocSourceAdapter`），初期可选桥接 Multica / 飞书，长期不依赖外部 CLI
+- **单二进制内核**：Go（HTTP/SSE 服务 + CLI + 内置 Gate MCP）+ React / TypeScript / Vite（`go:embed` 嵌入）。
+- **持久化**：仓储接口抽象，单机阶段用纯 Go SQLite（零依赖单文件），团队阶段平滑切 PostgreSQL。
+- **直接复用成熟代码，不重造轮子也不堆桥接层**：
+  - 本地多 CLI 执行层直接复用 `multica/server/pkg/agent`（27+ 本地 CLI、零宿主机配置污染、MCP 注入与会话续跑，限内部自用）；
+  - 机器检查直接复用各代码仓已有单测/构建/Lint，仅补齐增量 `git diff` 静态红线；
+  - 外部工单/文档通过可插拔适配器隔离，核心系统可完全独立运行，长期不依赖外部 CLI 桥接。
 
 ## 生效设计文档（仅 3 份核心基线）
 
-1. [产品定位与工程不变量](docs/architecture/01-product-and-invariants.md)：目标、双飞轮与 7 条架构不变量
-2. [系统架构与模块蓝图](docs/architecture/02-system-architecture.md)：长期可演进的 Go + SQLite/PG + React/TS 架构、工作流引擎、运行时、知识飞轮与适配器边界
-3. [里程碑路线与当前 M1 目标](docs/architecture/03-roadmap.md)：统一里程碑 `M0 → M1 → M2 → M3` 及 ReportHub 首次真实测验标准
+1. [01 · 北极星：产品目标、双飞轮与工程底线](docs/architecture/01-product-and-invariants.md)
+2. [02 · 系统架构与代码复用蓝图](docs/architecture/02-system-architecture.md)
+3. [03 · 实现计划（从可实际体验的进度出发）](docs/architecture/03-roadmap.md)
 
-辅助材料：
+辅助参考：
 - [核心术语表](CONTEXT.md) · [开发规范](AGENTS.md)
-- 当前在用实证：[试点项目只读基线（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与端到端实践吸收](docs/research/upstream-runtime-and-e2e-findings.md) · [历史 78 份深度调研实证精华（工程避坑）](docs/research/empirical-evidence-digest.md)
-- 历史演进归档：[docs/archive/](docs/archive/README.md)（仅供查阅历史脉络，不再约束当前实现）
+- 实证与避坑：[试点项目盘点（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与实践吸收](docs/research/upstream-runtime-and-e2e-findings.md) · [78 份历史调研实证精华（编码按需查）](docs/research/empirical-evidence-digest.md)
+- 历史归档：[docs/archive/](docs/archive/README.md)（仅供查阅历史脉络，不再约束当前实现）

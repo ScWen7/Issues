@@ -2,31 +2,28 @@
 
 本文件面向在 `AgentPlatform` 仓库内工作的 AI Agent 与人类贡献者。
 
-## 1. 权威设计入口（防跑偏规则）
+## 1. 权威设计入口（仅 3 份，保持清晰不跑偏）
 
-当前仓库**仅以下文档为生效基线**，严禁以 `docs/archive/` 中的历史约束（如旧版 `VS0–VS5`、`D5–D11`、`E0–E4`、“禁止自建执行内核 / 一切 Run 归 Multica”等）推导或限制当前实现：
+当前仓库**仅以下文档为生效基线**，严禁以 `docs/archive/` 中的历史约束（旧版 `VS0–VS5`、`D5–D11`、`E0–E4` 等）推导或复杂化当前实现：
 
-- [README.md](README.md)：项目总览与目录入口
-- [CONTEXT.md](CONTEXT.md)：代码级核心术语
-- [docs/architecture/01-product-and-invariants.md](docs/architecture/01-product-and-invariants.md)：产品定位、双飞轮与不可动摇的工程不变量
-- [docs/architecture/02-system-architecture.md](docs/architecture/02-system-architecture.md)：长期可演进的系统架构、技术栈与模块边界
-- [docs/architecture/03-roadmap.md](docs/architecture/03-roadmap.md)：统一里程碑路线（`M0 → M1 → M2 → M3`）与当前 M1 验收标准
+- [README.md](README.md)：项目总览与入口
+- [CONTEXT.md](CONTEXT.md)：代码级核心术语（保持大白话）
+- [docs/architecture/01-product-and-invariants.md](docs/architecture/01-product-and-invariants.md)：北极星目标、双飞轮与 6 条底线
+- [docs/architecture/02-system-architecture.md](docs/architecture/02-system-architecture.md)：系统架构与代码复用蓝图
+- [docs/architecture/03-roadmap.md](docs/architecture/03-roadmap.md)：按「用户可实际体验进度」拆解的 Step 1 → Step 5 实现计划
 
-`docs/research/` 仅保留当前在用的实证基线（试点项目盘点、上游实测结论、以及从历史 78 份归档调研中浓缩出的 [empirical-evidence-digest.md](docs/research/empirical-evidence-digest.md) 工程避坑清单），用于支撑设计决策与规避已知反例，不替代上述 3 份架构契约。
+`docs/research/` 存放实证基线与底层避坑备忘（ReportHub 盘点、上游实测、[empirical-evidence-digest.md](docs/research/empirical-evidence-digest.md)），编码遇到具体细节时按需查阅，不要把边缘细节反灌进顶层设计。
 
-## 2. 长期技术栈与工程纪律
+## 2. 核心工程原则
 
-绝不为早期验证编写“后期必须推翻重写”的一次性玩具架构；所有代码按长期可演进底座组织：
-
-- **核心后端与编排执行引擎**：Go（单进程启动、单二进制分发、内置 Gate MCP 与流式事件总线）。
-- **持久化存储**：领域仓储接口抽象（`internal/repo`），默认 SQLite（零依赖单文件），保持 SQL 与模型可平滑切换 PostgreSQL。
-- **前端工作台**：React + TypeScript + Vite（`web/`），开发期独立热更新，构建期通过 `go:embed` 嵌入 Go 单二进制。
-- **领域隔离**：核心领域逻辑放在 `internal/domain`、`internal/workflow`、`internal/runtime`、`internal/knowledge`、`internal/repo`，HTTP/SSE 入口放在 `internal/httpapi`，外部工具集成全部隔离在 `internal/adapter/`。
-- **外部系统去强耦合**：AgentPlatform 自身拥有原生 Task / Workflow / Run / Knowledge 领域；Multica CLI、飞书 CLI 等仅作为 `internal/adapter/` 下的**可选可插拔适配器**（例如 M1 快速验证期临时回写），严禁将其 CLI 协议或私有数据结构渗入核心领域与数据库模型。
-- **底层执行层复用**：`internal/runtime` 通过极薄接口直接复用 `multica/server/pkg/agent`（27+ 本地 CLI 适配、零宿主机配置污染、MCP 注入与会话续跑），不从零重复手写各家 CLI 协议适配；组织内部自用遵循 Multica License（不对外提供托管 SaaS）。
+1. **体验优先、小步闭环**：严格按 [03-roadmap.md](docs/architecture/03-roadmap.md) 的可体验步骤推进（先让用户能打开页面跑通真实 CLI 澄清与拍板，再跑通完整交付验收，再转知识飞轮），严禁一口气堆大量未经体验验证的功能导致返工。
+2. **优先直接复用代码与既有机制**：
+   - 本地多 CLI 运行时直接复用 `multica/server/pkg/agent`（Go 模块依赖，非外部 CLI 桥接；内部自用遵循 Multica License）；
+   - Git worktree、确定性检查尽量复用成熟代码/模式与各仓库既有单测和 CI，不从零重复造轮子；
+   - 外部工单/文档系统隔离在 `internal/adapter/`，不把外部 CLI 协议渗入核心领域，也不层层叠加桥接层。
+3. **长期可演进的极简单二进制**：Go（`cmd/agentplatform` + `internal/{domain,repo,workflow,runtime,checker,knowledge,adapter,httpapi}`）+ SQLite（仓储接口预留 PostgreSQL）+ React/TypeScript/Vite（`web/` 经 `go:embed` 嵌入）。
 
 ## 3. 验证与变更规则
 
-- 写代码前先对齐目标模块边界与接口契约，优先按垂直切片交付可运行、可观测的功能。
-- 不做形式化文档仪式（已移除 `check_design_links.py` 等文档强检脚本）；质量验证以真实的 `go test ./...`、前端构建/测试和端到端实测为准。
+- 不做形式化文档仪式（已移除 `check_design_links.py`）；以真实的 `go test ./...`、前端构建和本地真机体验为准。
 - 不向仓库提交任何密钥、Token、个人账号或私有内网敏感数据。

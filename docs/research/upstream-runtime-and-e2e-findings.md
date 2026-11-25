@@ -60,4 +60,4 @@
 
 ## 4. 下一步实证计划
 
-基于以上全部证据，M1 在 `/Users/scwen/AgentPlatform` 按长期可演进的 Go + SQLite/PG + React/TS 架构落地本地端到端可观测内核，并以 `/Users/scwen/ReportExcel`（ReportHub）作为首次真实测验靶子，跑通 5 步闭环（`clarify → plan → implement → review → distill`）。具体架构与验收标准见 [02 系统架构与模块蓝图](../architecture/02-system-architecture.md) 与 [03 里程碑路线与当前 M1 目标](../architecture/03-roadmap.md)。
+基于以上全部证据，在 `/Users/scwen/AgentPlatform` 按长期可演进的 Go + SQLite/PG + React/TS 架构（直接复用 `multica/server/pkg/agent`）渐进推进，以 `/Users/scwen/ReportExcel`（ReportHub）为真实测验靶子，按「用户可实际体验」的步骤逐步跑通澄清拍板、编码自检、异构审查、可体验验收与知识蒸馏复用。具体蓝图与步骤见 [02 系统架构与代码复用蓝图](../architecture/02-system-architecture.md) 与 [03 实现计划](../architecture/03-roadmap.md)。
