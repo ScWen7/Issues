@@ -210,32 +210,40 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Clarify (0 questions -> pass directly)
+	// 1. Clarify (pauses in waiting_human with live draft; does NOT prematurely bump AgreementVersion!)
 	clarifyAtt, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
 		RunID:   created.Run.ID,
 		NodeKey: "clarify",
 	})
-	if err != nil || clarifyAtt.Status != domain.NodeStatusSucceeded {
-		t.Fatalf("clarify failed: att=%+v err=%v", clarifyAtt, err)
+	if err != nil || clarifyAtt.Status != domain.NodeStatusWaitingHuman {
+		t.Fatalf("clarify expected waiting_human live draft: att=%+v err=%v", clarifyAtt, err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "clarify",
+		ExpectedAttemptID: clarifyAtt.ID,
+	}); err != nil {
+		t.Fatalf("confirm clarify draft failed: %v", err)
 	}
 
-	// 2. Advance -> Plan (pauses waiting human approval)
+	// 2. Advance -> Plan (pauses in waiting_human for tech plan review/refinement)
 	planAtt, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{
 		RunID:             created.Run.ID,
 		ExpectedAttemptID: clarifyAtt.ID,
 	})
-	if err != nil || planAtt.NodeKey != "plan" || planAtt.Status != domain.NodeStatusSucceeded {
+	if err != nil || planAtt.NodeKey != "plan" || planAtt.Status != domain.NodeStatusWaitingHuman {
 		t.Fatalf("advance to plan failed: att=%+v err=%v", planAtt, err)
 	}
 
-	// 3. Approve Plan & Advance with isolated worktree -> implement (R1 fail on untracked file) -> auto-fix -> checker pass -> review -> DeliveryReceipt
-	reviewAtt, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{
+	// 3. Approve Plan via ConfirmStage with isolated worktree -> implement (R1 fail on untracked file) -> auto-fix -> checker pass -> review -> DeliveryReceipt
+	confirmPlanRes, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
 		RunID:             created.Run.ID,
+		NodeKey:           "plan",
 		ExpectedAttemptID: planAtt.ID,
 		UseWorktree:       true,
 	})
-	if err != nil || reviewAtt.NodeKey != "review" || reviewAtt.Status != domain.NodeStatusSucceeded {
-		t.Fatalf("advance delivery pipeline failed: att=%+v err=%v", reviewAtt, err)
+	if err != nil || confirmPlanRes.Attempt == nil || confirmPlanRes.Attempt.NodeKey != "review" || confirmPlanRes.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("confirm plan delivery pipeline failed: res=%+v err=%v", confirmPlanRes, err)
 	}
 	if implRound != 2 {
 		t.Fatalf("expected 2 implement rounds (1 fail on untracked R1 + 1 auto-fix), got %d", implRound)
@@ -453,5 +461,213 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 	}
 	if maxImplRound < 3 {
 		t.Fatalf("expected implement activation rounds >= 3 after rework + reject, got %d", maxImplRound)
+	}
+}
+
+func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTempGitRepo(t)
+	store, err := sqlite.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC()
+	// Project starts WITHOUT a code repo path (pure product planning stage!).
+	proj := domain.Project{
+		ID:                "proj-product-first",
+		Name:              "新产品规划",
+		RepoPath:          "",
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "fast",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	clarifyTurns := 0
+	var resumedSessions []string
+	var clarifyNoCodeFlags []bool
+	var planNoCodeFlags []bool
+
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			if req.GateTool == "submit_clarify_result" {
+				clarifyTurns++
+				clarifyNoCodeFlags = append(clarifyNoCodeFlags, req.NoCodeAccess)
+				resumedSessions = append(resumedSessions, req.ResumeSession)
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":         "need_human",
+					"assistant_reply": "已整理产品目标与边界，请确认是否包含导出功能。",
+					"restatement":     "运营人员查看月度报表列表时具备清晰的空态与异常提示",
+					"user_stories":    []string{"作为运营人员，我想在报表无数据时看到明确空态提示，以便确认筛选条件"},
+					"in_scope":        []string{"空态提示", "异常友好文案"},
+					"out_of_scope":    []string{"导出功能改造"},
+					"acs": []map[string]any{
+						{"id": "AC-1", "text": "当报表列表为空时，页面展示明确空态文案而非报错", "source": "original"},
+					},
+					"questions": []map[string]any{
+						{"id": "q1", "kind": "choice", "prompt": "是否需要同步支持导出进度提示？", "options": []string{"本期不做", "本期一起做"}, "recommended": "本期不做"},
+					},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-clarify-1",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "need_human", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			if req.GateTool == "submit_plan_result" {
+				planNoCodeFlags = append(planNoCodeFlags, req.NoCodeAccess)
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":              "pass",
+					"assistant_reply":      "已只读分析源码，发现实时刷新能力受上游限制。",
+					"summary":              "前端补齐空态组件并做 30s 轮询兜底",
+					"technical_boundaries": []string{"上游接口不支持 WebSocket 推送"},
+					"product_conflicts": []map[string]any{
+						{
+							"product_item":        "实时刷新列表",
+							"technical_reality":   "上游无推送接口，仅支持 30s 轮询",
+							"tradeoff_suggestion": "改为 30s 自动轮询 + 手动刷新按钮",
+						},
+					},
+					"steps": []map[string]any{
+						{"title": "补充空态组件", "files": []string{"README.md"}, "checkpoint": "单测通过"},
+					},
+					"adversarial_self_review": []string{"轮询需注意页面切后台暂停"},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-plan-1",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			return runtime.ExecuteResult{}, nil
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		BusinessSymptom: "运营查看月度报表列表经常遇到报错或空白，希望能优化体验",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Round 1 clarify: runs with NoCodeAccess=true and does NOT mutate Task.Agreement before confirm!
+	att1, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
+		RunID:   created.Run.ID,
+		NodeKey: "clarify",
+	})
+	if err != nil || att1.Status != domain.NodeStatusWaitingHuman {
+		t.Fatalf("round 1 clarify failed: att=%+v err=%v", att1, err)
+	}
+	if len(clarifyNoCodeFlags) != 1 || !clarifyNoCodeFlags[0] {
+		t.Fatalf("expected clarify to run with NoCodeAccess=true, got %v", clarifyNoCodeFlags)
+	}
+	taskBeforeConfirm, _ := store.GetTask(ctx, created.Task.ID)
+	if taskBeforeConfirm.AgreementVersion != 1 || len(taskBeforeConfirm.Agreement.UserStories) != 0 {
+		t.Fatalf("clarify draft must NOT mutate frozen Task.Agreement before confirm: %+v", taskBeforeConfirm)
+	}
+
+	// 2. Round 2 conversational reply: reuses same NodeActivation, increments AttemptNumber, resumes CLI session!
+	att2, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "clarify",
+		Message:           "导出本期不做，只聚焦列表空态与异常提示",
+		ExpectedAttemptID: att1.ID,
+	})
+	if err != nil {
+		t.Fatalf("round 2 reply failed: %v", err)
+	}
+	if att2.ActivationID != att1.ActivationID || att2.AttemptNumber != 2 {
+		t.Fatalf("expected multi-turn reply to reuse activation with AttemptNumber=2, got act=%s num=%d", att2.ActivationID, att2.AttemptNumber)
+	}
+	if len(resumedSessions) != 2 || resumedSessions[1] != "sess-clarify-1" {
+		t.Fatalf("expected round 2 to resume previous clarify session, got %v", resumedSessions)
+	}
+
+	// Stale tab attempting to reply or confirm against att1 must get ErrStageConflict!
+	if _, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "clarify",
+		Message:           "stale tab edit",
+		ExpectedAttemptID: att1.ID,
+	}); !errors.Is(err, workflow.ErrStageConflict) {
+		t.Fatalf("expected ErrStageConflict on stale expectedAttemptId reply, got %v", err)
+	}
+
+	// 3. Freeze product requirement WITHOUT any repo bound yet!
+	confRes, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "clarify",
+		ExpectedAttemptID: att2.ID,
+	})
+	if err != nil {
+		t.Fatalf("confirm clarify without repo failed: %v", err)
+	}
+	if confRes.Task.AgreementVersion != 2 || len(confRes.Task.Agreement.UserStories) != 1 || len(confRes.Task.Agreement.OutOfScope) != 1 {
+		t.Fatalf("expected frozen product agreement v2 with userStories & scope, got %+v", confRes.Task.Agreement)
+	}
+
+	// Advancing to technical plan before binding repo MUST return ErrRepoRequired!
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); !errors.Is(err, workflow.ErrRepoRequired) {
+		t.Fatalf("expected ErrRepoRequired when advancing to plan without repoPath, got %v", err)
+	}
+
+	// 4. Bind repo path -> advance to technical plan (NoCodeAccess=false, reads source code!).
+	proj.RepoPath = repoDir
+	if err := store.UpdateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+	planAtt1, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || planAtt1.NodeKey != "plan" || planAtt1.Status != domain.NodeStatusWaitingHuman {
+		t.Fatalf("advance to plan after binding repo failed: att=%+v err=%v", planAtt1, err)
+	}
+	if len(planNoCodeFlags) != 1 || planNoCodeFlags[0] {
+		t.Fatalf("expected plan to have repository read access (NoCodeAccess=false), got %v", planNoCodeFlags)
+	}
+
+	// Multi-turn reply in plan must NOT bump product AgreementVersion!
+	planAtt2, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "plan",
+		Message:           "接受 30s 轮询折中方案，请更新施工步骤",
+		ExpectedAttemptID: planAtt1.ID,
+	})
+	if err != nil || planAtt2.ActivationID != planAtt1.ActivationID || planAtt2.AttemptNumber != 2 {
+		t.Fatalf("plan reply failed: att=%+v err=%v", planAtt2, err)
+	}
+	taskAfterPlanReply, _ := store.GetTask(ctx, created.Task.ID)
+	if taskAfterPlanReply.AgreementVersion != 2 {
+		t.Fatalf("plan reply must not bump product AgreementVersion, got v%d", taskAfterPlanReply.AgreementVersion)
+	}
+
+	// 5. Reopen clarify from technical conflict -> marks plan stale & rejects approving old plan!
+	reopenAtt, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:         created.Run.ID,
+		NodeKey:       "clarify",
+		Message:       "技术看源码发现冲突：上游无推送，只能 30s 轮询，请调整产品需求",
+		ReopenClarify: true,
+	})
+	if err != nil || reopenAtt.NodeKey != "clarify" {
+		t.Fatalf("reopen clarify failed: att=%+v err=%v", reopenAtt, err)
+	}
+	planAfterReopen, _ := store.GetNodeAttempt(ctx, planAtt2.ID)
+	if !planAfterReopen.Stale {
+		t.Fatalf("expected plan attempt to be marked stale when clarify is reopened")
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "plan",
+		ExpectedAttemptID: planAtt2.ID,
+	}); err == nil {
+		t.Fatalf("expected confirming stale plan attempt after clarify reopen to be rejected")
 	}
 }

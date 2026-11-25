@@ -207,20 +207,22 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 
 // ExecuteNodeInput controls execution of a single node activation/attempt.
 type ExecuteNodeInput struct {
-	RunID           string
-	NodeKey         string
-	BranchKey       string
-	ActivationID    string // optional: claim a specific pending activation (e.g. acceptance_reject)
-	TriggeredBy     string
-	ModelAlias      string
-	ModelOverride   *domain.ModelSpec
-	PromptOverride  string
-	HeadCommit      string
-	ChangedPaths    []string
-	PlanSummary     string
-	ReviewDiff      string
-	CheckerReport   *domain.CheckerReport
-	SkipAutoReceipt bool
+	RunID               string
+	NodeKey             string
+	BranchKey           string
+	ActivationID        string // optional: claim or continue a specific activation (e.g. multi-turn reply or acceptance_reject)
+	TriggeredBy         string
+	ModelAlias          string
+	ModelOverride       *domain.ModelSpec
+	PromptOverride      string
+	ResumeSession       string
+	ConversationContext string
+	HeadCommit          string
+	ChangedPaths        []string
+	PlanSummary         string
+	ReviewDiff          string
+	CheckerReport       *domain.CheckerReport
+	SkipAutoReceipt     bool
 }
 
 // ExecuteNode acquires the per-Run lock and executes one node attempt.
@@ -251,6 +253,12 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 		return domain.NodeAttempt{}, fmt.Errorf("node %q not found in workflow %q", in.NodeKey, run.WorkflowTemplateID)
 	}
 
+	if nodeSpec.Kind == "plan" || nodeSpec.Kind == "implement" {
+		if bindErr := e.ensureRunWorkspaceBound(ctx, &run, proj); bindErr != nil {
+			return domain.NodeAttempt{}, bindErr
+		}
+	}
+
 	branchKey := in.BranchKey
 	if branchKey == "" {
 		branchKey = "main"
@@ -267,23 +275,23 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 	}
 	var act domain.NodeActivation
 	round := 1
-	foundPending := false
+	foundExisting := false
 	for _, a := range activations {
 		if a.NodeKey == in.NodeKey && a.BranchKey == branchKey {
 			if a.Round >= round {
 				round = a.Round + 1
 			}
-			if in.ActivationID != "" && a.ID == in.ActivationID && a.Status == domain.NodeStatusPending {
+			if in.ActivationID != "" && a.ID == in.ActivationID {
 				act = a
-				foundPending = true
+				foundExisting = true
 			} else if in.ActivationID == "" && a.Status == domain.NodeStatusPending && triggeredBy == "initial" {
 				act = a
-				foundPending = true
+				foundExisting = true
 			}
 		}
 	}
 	now := time.Now().UTC()
-	if !foundPending {
+	if !foundExisting {
 		act = domain.NodeActivation{
 			ID:            uuid.NewString(),
 			RunID:         run.ID,
@@ -411,7 +419,8 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 	}
 
 	prompt := buildNodePrompt(task, nodeSpec, injectedSection, in)
-	readOnly := nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" || nodeSpec.Kind == "review" || nodeSpec.Kind == "distill"
+	noCodeAccess := nodeSpec.Kind == "clarify"
+	readOnly := noCodeAccess || nodeSpec.Kind == "plan" || nodeSpec.Kind == "review" || nodeSpec.Kind == "distill"
 
 	execRes, execErr := e.executor.Execute(ctx, runtime.ExecuteRequest{
 		AttemptID:      attempt.ID,
@@ -421,6 +430,8 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 		Prompt:         prompt,
 		GateTool:       nodeSpec.GateTool,
 		ReadOnly:       readOnly,
+		NoCodeAccess:   noCodeAccess,
+		ResumeSession:  in.ResumeSession,
 		MaxGateRetries: 2,
 		OnEvent: func(se runtime.StreamEvent) {
 			e.emitAttemptEvent(ctx, run.ID, attempt.ID, se.Type, se.Payload)
@@ -446,16 +457,13 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 	} else if execRes.GateSubmission != nil {
 		attempt.GateVerdict = execRes.GateSubmission.Verdict
 		attempt.GatePayloadJSON = string(execRes.GateSubmission.Payload)
-		if nodeSpec.Kind == "clarify" {
-			applyClarifyPayloadToTask(&task, execRes.GateSubmission.Payload, finished)
-		}
 		switch execRes.GateSubmission.Verdict {
 		case "need_human":
 			attempt.Status = domain.NodeStatusWaitingHuman
 			act.Status = domain.NodeStatusWaitingHuman
 			run.Status = domain.RunStatusWaitingHuman
 			task.Status = domain.TaskStatusWaitingHuman
-			_ = e.createHumanGateFromPayload(ctx, task, run, attempt, execRes.GateSubmission.Payload)
+			_ = e.upsertStageHumanGate(ctx, task, run, attempt, execRes.GateSubmission.Payload)
 		case "rework":
 			// Explicitly handle rework verdict (never fall into succeeded!).
 			attempt.Status = domain.NodeStatusFailed
@@ -468,27 +476,28 @@ func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (do
 			act.Status = domain.NodeStatusFailed
 			run.Status = domain.RunStatusFailed
 		default:
-			attempt.Status = domain.NodeStatusSucceeded
-			act.Status = domain.NodeStatusSucceeded
-			if (nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan") && hasQuestionsInPayload(execRes.GateSubmission.Payload) {
+			// Multi-turn alignment stages (clarify & plan) ALWAYS pause in waiting_human with a live draft
+			// until the human explicitly confirms/freezes, without prematurely mutating Task.Agreement!
+			if nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" {
 				attempt.Status = domain.NodeStatusWaitingHuman
 				act.Status = domain.NodeStatusWaitingHuman
 				run.Status = domain.RunStatusWaitingHuman
 				task.Status = domain.TaskStatusWaitingHuman
-				_ = e.createHumanGateFromPayload(ctx, task, run, attempt, execRes.GateSubmission.Payload)
-			} else if nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" {
-				run.Status = domain.RunStatusPending
-				task.Status = domain.TaskStatusPlanning
-			} else if nodeSpec.Kind == "review" && execRes.GateSubmission.Verdict == "pass" && !in.SkipAutoReceipt {
-				if pubErr := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, execRes.GateSubmission.Payload, in.CheckerReport); pubErr != nil {
-					attempt.Status = domain.NodeStatusFailed
-					attempt.ErrorMessage = "发布交付回执失败：" + pubErr.Error()
-					act.Status = domain.NodeStatusFailed
-					run.Status = domain.RunStatusFailed
-				} else {
-					run.Status = domain.RunStatusReadyForAccept
-					task.Status = domain.TaskStatusAccept
-					task.ReadyForAcceptAt = &finished
+				_ = e.upsertStageHumanGate(ctx, task, run, attempt, execRes.GateSubmission.Payload)
+			} else {
+				attempt.Status = domain.NodeStatusSucceeded
+				act.Status = domain.NodeStatusSucceeded
+				if nodeSpec.Kind == "review" && execRes.GateSubmission.Verdict == "pass" && !in.SkipAutoReceipt {
+					if pubErr := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, execRes.GateSubmission.Payload, in.CheckerReport); pubErr != nil {
+						attempt.Status = domain.NodeStatusFailed
+						attempt.ErrorMessage = "发布交付回执失败：" + pubErr.Error()
+						act.Status = domain.NodeStatusFailed
+						run.Status = domain.RunStatusFailed
+					} else {
+						run.Status = domain.RunStatusReadyForAccept
+						task.Status = domain.TaskStatusAccept
+						task.ReadyForAcceptAt = &finished
+					}
 				}
 			}
 		}
@@ -663,6 +672,7 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 type UpdateAgreementInput struct {
 	TaskID             string                       `json:"taskId"`
 	Summary            string                       `json:"summary,omitempty"`
+	UserStories        []string                     `json:"userStories,omitempty"`
 	AddACs             []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
 	ReplaceACs         []domain.AcceptanceCriterion `json:"replaceAcs,omitempty"`
 	ConfirmAllACs      bool                         `json:"confirmAllAcs,omitempty"`
@@ -671,6 +681,7 @@ type UpdateAgreementInput struct {
 	AddDecisions       []domain.DecisionRecord      `json:"addDecisions,omitempty"`
 	Scope              []string                     `json:"scope,omitempty"`
 	OutOfScope         []string                     `json:"outOfScope,omitempty"`
+	OpenAssumptions    []string                     `json:"openAssumptions,omitempty"`
 	UpstreamSamples    []string                     `json:"upstreamSamples,omitempty"`
 	SourceNodeKey      string                       `json:"-"`
 	SourceAttemptID    string                       `json:"-"`
@@ -691,11 +702,17 @@ func (e *Engine) UpdateAgreement(ctx context.Context, in UpdateAgreementInput) (
 	if in.Summary != "" {
 		task.Agreement.Summary = in.Summary
 	}
+	if len(in.UserStories) > 0 {
+		task.Agreement.UserStories = in.UserStories
+	}
 	if len(in.Scope) > 0 {
 		task.Agreement.Scope = in.Scope
 	}
 	if len(in.OutOfScope) > 0 {
 		task.Agreement.OutOfScope = in.OutOfScope
+	}
+	if len(in.OpenAssumptions) > 0 {
+		task.Agreement.OpenAssumptions = in.OpenAssumptions
 	}
 	if len(in.UpstreamSamples) > 0 {
 		task.Agreement.UpstreamSamples = in.UpstreamSamples
@@ -862,8 +879,9 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 	}
 
 	var newAgreementVersion int
-	if gate.ResolvesAgreement || len(in.AddACs) > 0 || len(decisions) > 0 || len(in.ConfirmedACIDs) > 0 {
-		updatedTask, err := e.UpdateAgreement(ctx, UpdateAgreementInput{
+	// Only clarify gates mutate and freeze the product WorkAgreement; plan gates never bump product AgreementVersion.
+	if gate.NodeKey == "clarify" && (gate.ResolvesAgreement || len(in.AddACs) > 0 || len(decisions) > 0 || len(in.ConfirmedACIDs) > 0) {
+		updIn := UpdateAgreementInput{
 			TaskID:             gate.TaskID,
 			AddACs:             in.AddACs,
 			AddDecisions:       decisions,
@@ -871,7 +889,33 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 			ConfirmOriginalACs: len(in.ConfirmedACIDs) == 0,
 			SourceNodeKey:      gate.NodeKey,
 			SourceAttemptID:    gate.AttemptID,
-		})
+		}
+		// Hydrate the un-frozen draft from the producing clarify attempt when freezing.
+		if gate.AttemptID != "" {
+			if att, attErr := e.store.GetNodeAttempt(ctx, gate.AttemptID); attErr == nil && att.GatePayloadJSON != "" {
+				var parsed struct {
+					Restatement         string                       `json:"restatement"`
+					UserStories         []string                     `json:"user_stories"`
+					InScope             []string                     `json:"in_scope"`
+					OutOfScope          []string                     `json:"out_of_scope"`
+					ACs                 []domain.AcceptanceCriterion `json:"acs"`
+					InferredAssumptions []string                     `json:"inferred_assumptions"`
+					UpstreamSamples     []string                     `json:"upstream_samples"`
+				}
+				if json.Unmarshal([]byte(att.GatePayloadJSON), &parsed) == nil {
+					updIn.Summary = strings.TrimSpace(parsed.Restatement)
+					updIn.UserStories = parsed.UserStories
+					updIn.Scope = parsed.InScope
+					updIn.OutOfScope = parsed.OutOfScope
+					updIn.OpenAssumptions = parsed.InferredAssumptions
+					updIn.UpstreamSamples = parsed.UpstreamSamples
+					if len(parsed.ACs) > 0 {
+						updIn.ReplaceACs = parsed.ACs
+					}
+				}
+			}
+		}
+		updatedTask, err := e.UpdateAgreement(ctx, updIn)
 		if err != nil {
 			return domain.HumanGate{}, err
 		}
@@ -1144,45 +1188,6 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 	return domain.AcceptanceDecision{}, fmt.Errorf("invalid acceptance outcome %q", in.Outcome)
 }
 
-func (e *Engine) createHumanGateFromPayload(ctx context.Context, task domain.Task, run domain.Run, attempt domain.NodeAttempt, raw json.RawMessage) error {
-	var parsed struct {
-		Restatement string                    `json:"restatement"`
-		Summary     string                    `json:"summary"`
-		Questions   []domain.DecisionQuestion `json:"questions"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	summary := parsed.Restatement
-	if summary == "" {
-		summary = parsed.Summary
-	}
-	now := time.Now().UTC()
-	gate := domain.HumanGate{
-		ID:                uuid.NewString(),
-		TaskID:            task.ID,
-		RunID:             run.ID,
-		NodeKey:           attempt.NodeKey,
-		AttemptID:         attempt.ID,
-		Title:             fmt.Sprintf("[%s] 待确认决策", attempt.NodeKey),
-		Summary:           summary,
-		Questions:         parsed.Questions,
-		Status:            domain.HumanGatePending,
-		ResolvesAgreement: attempt.NodeKey == "clarify" || attempt.NodeKey == "plan",
-		CreatedAt:         now,
-	}
-	if err := e.store.CreateHumanGate(ctx, gate); err != nil {
-		return err
-	}
-	return e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
-		ID:        uuid.NewString(),
-		TaskID:    task.ID,
-		RunID:     run.ID,
-		NodeKey:   attempt.NodeKey,
-		Kind:      domain.BreakpointWaitingHuman,
-		Summary:   fmt.Sprintf("节点 %s 暂停等待人类拍板（%d 项待确认）", attempt.NodeKey, len(parsed.Questions)),
-		CreatedAt: now,
-	})
-}
-
 func (e *Engine) publishDeliveryReceiptWithReport(
 	ctx context.Context,
 	proj domain.Project,
@@ -1308,10 +1313,27 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 		fmt.Fprintf(&b, "## 业务现象 / 需求描述\n%s\n\n", task.BusinessSymptom)
 	}
 	if task.Agreement.Summary != "" && task.Agreement.Summary != task.BusinessSymptom {
-		fmt.Fprintf(&b, "## 当前核心目标摘要\n%s\n\n", task.Agreement.Summary)
+		fmt.Fprintf(&b, "## 当前产品核心目标\n%s\n\n", task.Agreement.Summary)
+	}
+	if len(task.Agreement.UserStories) > 0 {
+		b.WriteString("## 用户故事\n")
+		for _, us := range task.Agreement.UserStories {
+			fmt.Fprintf(&b, "- %s\n", us)
+		}
+		b.WriteString("\n")
+	}
+	if len(task.Agreement.Scope) > 0 || len(task.Agreement.OutOfScope) > 0 {
+		b.WriteString("## 功能边界\n")
+		for _, s := range task.Agreement.Scope {
+			fmt.Fprintf(&b, "- 做：%s\n", s)
+		}
+		for _, s := range task.Agreement.OutOfScope {
+			fmt.Fprintf(&b, "- 不做：%s\n", s)
+		}
+		b.WriteString("\n")
 	}
 	if len(task.Agreement.ACs) > 0 {
-		b.WriteString("## 当前工作约定 AC 列表（含历史冻结项）\n")
+		b.WriteString("## 当前业务验收场景 / AC 列表\n")
 		for _, ac := range task.Agreement.ACs {
 			confirmed := "待确认"
 			if ac.Confirmed {
@@ -1330,6 +1352,10 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 	}
 	if knowledgeSection != "" {
 		b.WriteString(knowledgeSection)
+		b.WriteString("\n")
+	}
+	if in.ConversationContext != "" && (node.Kind == "clarify" || node.Kind == "plan") {
+		b.WriteString(in.ConversationContext)
 		b.WriteString("\n")
 	}
 	if in.PlanSummary != "" && (node.Kind == "implement" || node.Kind == "review") {
@@ -1357,26 +1383,34 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 	switch node.Kind {
 	case "clarify":
 		b.WriteString(`
-### 本节点执行纪律（只读需求澄清）
-1. **严格只读**：本节点严禁修改、新建或删除工作目录中的任何文件；仅按需快速查看少量关键目录或文件核对现状，不做全仓地毯式扫描。
-2. **按需查阅项目经验**：若上方命中了相关项目经验，请优先核对；如需查阅更多历史经验，可按需调用内置 ` + "`search_knowledge`" + ` / ` + "`read_knowledge`" + ` 工具；若发现某条经验过时或与代码冲突，请在 knowledge_feedback 中上报。
-3. **口径草案优先、区分「业务决策」与「客观事实」**：
-   - restatement：用清晰大白话复述核心目标与范围；
-   - acs：给出简洁、可验证的验收标准草案，严格区分原文依据（source="original"）与你的推断待确认项（source="inferred"）；
-   - inferred_assumptions & upstream_samples：显式列出待确认假设，以及仍缺失的客观材料（如真实报文、错误现场、目标配置等）；
-   - questions：**不要为了凑数提问**。如果需求已经足够清晰，questions 可以为空数组 [] 并直接设置 verdict="pass"；仅当存在真正影响业务后果的取舍时提出 1-3 个问题（仅在选项有限互斥时用 kind="choice"，否则用 kind="open"）；若缺失客观事实/样例，请用 kind="open" 索取脱敏材料，不要逼迫业务方用选择题盲猜事实。
-4. **必须调用内置 Gate 工具**：请务必调用内置 MCP 工具 ` + "`submit_clarify_result`" + ` 提交结构化结果（若存在需要人确认或补充材料的问题，verdict 设为 "need_human"；若无须追问则设为 "pass"），切勿仅以纯文本结束。
+### 本节点执行纪律（纯产品视角 · 无代码概念 · 多轮对话迭代草案）
+1. **严格站在产品/业务视角，严禁涉及任何代码、源码、表结构、接口字段、类名或技术实现细节**：本阶段面向产品经理与业务方，只关注用户故事、使用场景、功能边界与业务验收效果；禁止尝试读取仓库文件或要求对方提供接口报文/源码。
+2. **多轮对话自然协作（不要重复贴整份草案）**：
+   - ` + "`assistant_reply`" + `：用不超过 3 行的自然口语直接回复用户（只说明：本轮按用户意见改了哪几处、还有哪些业务点建议进一步对齐）；
+   - 若这是多轮修订，必须在上一版草案基础上增量更新，绝不丢失之前已对齐的条目。
+3. **右侧实时活草案的 4 块业务结构**：
+   - ` + "`restatement`" + `：一句话说清核心产品目标；
+   - ` + "`user_stories`" + `：1-4 条清晰的用户故事（格式：「作为<角色>，我想<做什么>，以便<获得什么价值>」）；
+   - ` + "`in_scope`" + ` / ` + "`out_of_scope`" + `：明确列出本期「做什么」和「不做什么」，帮产品守住功能边界；
+   - ` + "`acs`" + `：白话版业务验收场景（建议用「当…时，用户应看到/能够…」表述，区分原文依据 ` + "`original`" + ` 与你的合理推断 ` + "`inferred`" + `）；
+   - ` + "`questions`" + `：仅当存在真正影响业务边界的未决点时提 1-3 个轻量问题（提供简短建议选项供一键填入，切勿为凑数提问，也绝不把问题做成冗长技术问卷）。
+4. **必须调用内置 Gate 工具**：请务必调用 ` + "`submit_clarify_result`" + ` 提交本轮回复与完整活草案（有待确认点可设 verdict="need_human"，需求已清晰设 verdict="pass"，无论哪个 verdict 都会在界面等用户继续聊或显式点冻结定稿）。
 `)
 	case "plan":
 		b.WriteString(`
-### 本节点执行纪律（只读施工图方案与对抗自审）
-1. **严格只读**：严禁修改仓库代码；快速核对实际代码结构，产出可直接指导最小改动的施工方案。
-2. **方案结构要求**：
-   - summary：一句话说清实现方案与核心影响面；
-   - steps：按依赖自底向上拆分 1-5 个清晰步骤，每步列出具体涉及文件（files）和验证检查点（checkpoint）；
-   - adversarial_self_review：做一次简洁的对抗自审，列出 1-3 条最需要警惕的风险/边界（如接口契约、DDL、向后兼容、空值/异常路径）；
-   - questions：仅当存在必须由人拍板的技术路线取舍时提 1-2 个问题并设 verdict="need_human"；若路线明确，questions 留空并设 verdict="pass"，交由人类在方案审批卡一键批准。
-3. **必须调用内置 Gate 工具**：完成后务必调用 ` + "`submit_plan_result`" + ` 提交结构化结果。
+### 本节点执行纪律（研发技术视角 · 只读扫描源码 · 多轮对齐施工方案）
+1. **严格只读核对真实源码**：本阶段首次进入代码仓库，严禁修改任何文件；请快速查阅相关模块代码，判断冻结后的产品需求在现有架构下的真实落地方案与技术边界。
+2. **识别源码技术边界与产品需求冲突（最关键价值！）**：
+   - ` + "`technical_boundaries`" + `：列出读源码发现的关键现有约束、复用的模块或架构限制；
+   - ` + "`product_conflicts`" + `：如果发现某条产品需求与现有代码架构冲突、上游能力不支持或改造成本过高，请明确列出 ` + "`{product_item, technical_reality, tradeoff_suggestion}`" + `，方便研发一键「回改需求」或与产品协商折中；
+   - ` + "`upstream_samples`" + `：若涉及外部/上游接口数据形态，在此列出建议核对的脱敏样例。
+3. **精简对话回复与施工图**：
+   - ` + "`assistant_reply`" + `：不超过 3 行，向研发说明本轮看源码的核心判断或按意见调整了什么；
+   - ` + "`summary`" + `：一句话施工方案与影响面；
+   - ` + "`steps`" + `：自底向上 1-5 步，每步含具体涉及文件（` + "`files`" + `）与验证点（` + "`checkpoint`" + `）；
+   - ` + "`adversarial_self_review`" + `：1-3 条最关键技术风险/兼容边界；
+   - ` + "`questions`" + `：仅在存在需要研发拍板的技术路线取舍时给出 1-2 个轻量建议项。
+4. **必须调用内置 Gate 工具**：完成后务必调用 ` + "`submit_plan_result`" + ` 提交结果（支持用户继续多轮对话调整方案，满意后再显式批准动工）。
 `)
 	case "implement":
 		b.WriteString(`
@@ -1405,62 +1439,6 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 		fmt.Fprintf(&b, "\n## 本轮人工补充指令 / 返工意见（最高优先级）\n%s\n", in.PromptOverride)
 	}
 	return b.String()
-}
-
-func applyClarifyPayloadToTask(task *domain.Task, raw json.RawMessage, now time.Time) {
-	var parsed struct {
-		Restatement         string                       `json:"restatement"`
-		ACs                 []domain.AcceptanceCriterion `json:"acs"`
-		InferredAssumptions []string                     `json:"inferred_assumptions"`
-		UpstreamSamples     []string                     `json:"upstream_samples"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return
-	}
-	if strings.TrimSpace(parsed.Restatement) != "" {
-		task.Agreement.Summary = strings.TrimSpace(parsed.Restatement)
-	}
-	if len(parsed.ACs) > 0 {
-		existingConfirmed := make(map[string]domain.AcceptanceCriterion)
-		for _, ac := range task.Agreement.ACs {
-			if ac.Confirmed {
-				existingConfirmed[ac.ID] = ac
-			}
-		}
-		merged := make([]domain.AcceptanceCriterion, 0, len(parsed.ACs))
-		for i, ac := range parsed.ACs {
-			if ac.ID == "" {
-				ac.ID = fmt.Sprintf("AC-%d", i+1)
-			}
-			if ac.Source == "" {
-				ac.Source = "original"
-			}
-			if prev, ok := existingConfirmed[ac.ID]; ok {
-				ac.Confirmed = true
-				ac.AddedInVersion = prev.AddedInVersion
-			} else {
-				ac.AddedInVersion = task.AgreementVersion
-			}
-			ac.UpdatedInVersion = task.AgreementVersion
-			merged = append(merged, ac)
-		}
-		task.Agreement.ACs = merged
-	}
-	if len(parsed.InferredAssumptions) > 0 {
-		task.Agreement.OpenAssumptions = parsed.InferredAssumptions
-	}
-	if len(parsed.UpstreamSamples) > 0 {
-		task.Agreement.UpstreamSamples = parsed.UpstreamSamples
-	}
-	task.Agreement.UpdatedAt = now
-}
-
-func hasQuestionsInPayload(raw json.RawMessage) bool {
-	var parsed struct {
-		Questions []domain.DecisionQuestion `json:"questions"`
-	}
-	_ = json.Unmarshal(raw, &parsed)
-	return len(parsed.Questions) > 0
 }
 
 func deriveTitle(symptom string) string {

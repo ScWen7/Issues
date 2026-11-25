@@ -116,12 +116,35 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		env["CODEX_HOME"] = codexHome
 	}
 
+	cwd := req.WorkspacePath
+	if req.NoCodeAccess {
+		// Product-layer clarify runs in an isolated empty directory with zero repository access.
+		emptyDir := filepath.Join(tmpDir, "product-sandbox")
+		if mkErr := os.MkdirAll(emptyDir, 0o700); mkErr != nil {
+			return ExecuteResult{}, fmt.Errorf("create product sandbox dir: %w", mkErr)
+		}
+		cwd = emptyDir
+	}
+
 	extraArgs := append([]string(nil), req.Model.ExtraArgs...)
-	if req.ReadOnly {
+	if req.NoCodeAccess {
+		switch req.Model.Provider {
+		case "codebuddy":
+			// Block ALL file reading, searching, shell, and editing tools so product clarify stays purely business-focused.
+			extraArgs = append(extraArgs,
+				"--disallowedTools",
+				"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
+				"Edit", "Write", "MultiEdit", "NotebookEdit",
+				"Read", "Glob", "Grep", "Bash", "LS",
+			)
+		case "codex":
+			extraArgs = append(extraArgs, "-c", `sandbox_mode="read-only"`)
+		}
+	} else if req.ReadOnly {
 		switch req.Model.Provider {
 		case "codebuddy":
 			// Preserve multica's headless disallowedTools and also block all file-editing tools
-			// so clarify/review strictly never mutate the target repository.
+			// so plan/review strictly never mutate the target repository.
 			extraArgs = append(extraArgs,
 				"--disallowedTools",
 				"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
@@ -183,13 +206,24 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 
 		turnStart := time.Now()
 		sess, err := e.Backend.Execute(ctx, req.Model.Provider, prompt, BackendExecOptions{
-			Cwd:             req.WorkspacePath,
+			Cwd:             cwd,
 			Model:           req.Model.Model,
 			ResumeSessionID: sessionID,
 			McpConfig:       mcpConfig,
 			ExtraArgs:       extraArgs,
 			Env:             env,
 		})
+		if err != nil && turn == 0 && sessionID != "" {
+			// Seamless fallback: if a resumed CLI session expired or is missing on disk, start fresh with full prompt context.
+			sessionID = ""
+			sess, err = e.Backend.Execute(ctx, req.Model.Provider, prompt, BackendExecOptions{
+				Cwd:       cwd,
+				Model:     req.Model.Model,
+				McpConfig: mcpConfig,
+				ExtraArgs: extraArgs,
+				Env:       env,
+			})
+		}
 		if err != nil {
 			return ExecuteResult{
 				SessionID:      sessionID,

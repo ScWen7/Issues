@@ -37,10 +37,12 @@ type DecisionRecord struct {
 	DecidedAt  time.Time `json:"decidedAt"`
 }
 
-// WorkAgreement captures the frozen scope, ACs, assumptions, human decisions, and upstream samples at a version.
+// WorkAgreement captures the frozen product goals, user stories, scope boundaries,
+// business acceptance scenarios, assumptions, human decisions, and upstream samples at a version.
 type WorkAgreement struct {
 	Version         int                   `json:"version"`
 	Summary         string                `json:"summary"`
+	UserStories     []string              `json:"userStories,omitempty"`
 	Scope           []string              `json:"scope,omitempty"`
 	OutOfScope      []string              `json:"outOfScope,omitempty"`
 	ACs             []AcceptanceCriterion `json:"acs,omitempty"`

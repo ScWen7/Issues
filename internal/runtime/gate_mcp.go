@@ -32,14 +32,17 @@ func BuiltInGateTools() []GateToolDefinition {
 	return []GateToolDefinition{
 		{
 			Name:        "submit_clarify_result",
-			Description: "提交需求访谈与澄清结构化结果（复述理解、原文依据AC、推断待确认项、待确认问题卡与可行性评估）",
+			Description: "提交产品需求多轮梳理草案（纯业务视角，不含代码细节：简短对话回复、一句话目标、用户故事、功能边界、业务验收场景、可选待确认点）",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"verdict", "restatement", "acs"},
 				"properties": map[string]any{
-					"verdict":           map[string]any{"type": "string", "enum": []string{"pass", "need_human", "fail"}},
-					"restatement":       map[string]any{"type": "string"},
-					"feasibility_score": map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
+					"verdict":         map[string]any{"type": "string", "enum": []string{"pass", "need_human", "fail"}},
+					"assistant_reply": map[string]any{"type": "string", "description": "给用户的自然对话回复（不超过3行，说明本轮改了什么、还待确认什么）"},
+					"restatement":     map[string]any{"type": "string", "description": "一句话核心产品目标"},
+					"user_stories":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "用户故事列表（作为…我想…以便…）"},
+					"in_scope":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本期做什么（功能边界内）"},
+					"out_of_scope":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "本期明确不做什么（功能边界外）"},
 					"acs": map[string]any{
 						"type": "array",
 						"items": map[string]any{
@@ -54,7 +57,6 @@ func BuiltInGateTools() []GateToolDefinition {
 						},
 					},
 					"inferred_assumptions": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"upstream_samples":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"questions": map[string]any{
 						"type": "array",
 						"items": map[string]any{
@@ -76,13 +78,29 @@ func BuiltInGateTools() []GateToolDefinition {
 		},
 		{
 			Name:        "submit_plan_result",
-			Description: "提交施工图方案与对抗自审结果（依赖自底向上步骤、每步<=5文件、验证检查点与技术trade-off问题）",
+			Description: "提交技术对齐与施工图方案（读源码后的简短对话回复、技术边界与需求冲突发现、分步骤与文件、对抗自审风险点、可选技术取舍）",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"verdict", "summary", "steps"},
 				"properties": map[string]any{
-					"verdict": map[string]any{"type": "string", "enum": []string{"pass", "need_human", "rework", "fail"}},
-					"summary": map[string]any{"type": "string"},
+					"verdict":              map[string]any{"type": "string", "enum": []string{"pass", "need_human", "rework", "fail"}},
+					"assistant_reply":      map[string]any{"type": "string", "description": "给研发/负责人的自然对话回复（不超过3行，说明本轮看源码后的判断或修改了什么）"},
+					"summary":              map[string]any{"type": "string"},
+					"technical_boundaries": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "读源码识别出的现有架构约束与技术边界"},
+					"product_conflicts": map[string]any{
+						"type":        "array",
+						"description": "发现与冻结产品需求存在冲突或高成本的条目",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"product_item", "technical_reality"},
+							"properties": map[string]any{
+								"product_item":        map[string]any{"type": "string"},
+								"technical_reality":   map[string]any{"type": "string"},
+								"tradeoff_suggestion": map[string]any{"type": "string"},
+							},
+						},
+					},
+					"upstream_samples": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "需要核对的上游/接口真实报文样例"},
 					"steps": map[string]any{
 						"type": "array",
 						"items": map[string]any{

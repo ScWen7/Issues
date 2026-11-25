@@ -51,6 +51,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	s.mux.HandleFunc("POST /api/projects", s.handleCreateProject)
 	s.mux.HandleFunc("GET /api/projects/{id}", s.handleGetProject)
+	s.mux.HandleFunc("PATCH /api/projects/{id}", s.handleUpdateProject)
 	s.mux.HandleFunc("GET /api/workflows", s.handleListWorkflows)
 	s.mux.HandleFunc("GET /api/aliases", s.handleGetAliases)
 
@@ -61,10 +62,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/tasks/{id}/agreement", s.handleUpdateAgreement)
 	s.mux.HandleFunc("POST /api/tasks/{id}/accept", s.handleDecideAcceptance)
 
-	// Runs, Advance, Single-Node Retry, SSE Stream & Human Gates
+	// Runs, Multi-turn Alignment (reply/confirm), Advance, Single-Node Retry, SSE Stream & Human Gates
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/reply", s.handleReplyStage)
+	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/confirm", s.handleConfirmStage)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/retry", s.handleRetryNode)
 	s.mux.HandleFunc("POST /api/human-gates/{id}/resolve", s.handleResolveHumanGate)
 
@@ -104,8 +107,8 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.TrimSpace(in.Name) == "" || strings.TrimSpace(in.RepoPath) == "" {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("name and repoPath are required"))
+	if strings.TrimSpace(in.Name) == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("name is required"))
 		return
 	}
 	now := time.Now().UTC()
@@ -125,6 +128,47 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, in)
+}
+
+func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	proj, err := s.store.GetProject(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	var patch struct {
+		Name               *string `json:"name"`
+		Description        *string `json:"description"`
+		RepoPath           *string `json:"repoPath"`
+		PreviewURLTemplate *string `json:"previewUrlTemplate"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if patch.Name != nil && strings.TrimSpace(*patch.Name) != "" {
+		proj.Name = strings.TrimSpace(*patch.Name)
+	}
+	if patch.Description != nil {
+		proj.Description = strings.TrimSpace(*patch.Description)
+	}
+	if patch.RepoPath != nil {
+		proj.RepoPath = strings.TrimSpace(*patch.RepoPath)
+	}
+	if patch.PreviewURLTemplate != nil {
+		proj.PreviewURLTemplate = strings.TrimSpace(*patch.PreviewURLTemplate)
+	}
+	proj.UpdatedAt = time.Now().UTC()
+	if err := s.store.UpdateProject(r.Context(), proj); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, proj)
 }
 
 func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
@@ -345,6 +389,78 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, attempt)
+}
+
+func (s *Server) handleReplyStage(w http.ResponseWriter, r *http.Request) {
+	var in workflow.ReplyStageInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	in.RunID = r.PathValue("id")
+	in.NodeKey = r.PathValue("nodeKey")
+	if in.Async {
+		err := s.engine.StartReplyStageAsync(r.Context(), in)
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrStageConflict) {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": true,
+			"runId":    in.RunID,
+			"nodeKey":  in.NodeKey,
+		})
+		return
+	}
+	att, err := s.engine.ReplyStage(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrStageConflict) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, att)
+}
+
+func (s *Server) handleConfirmStage(w http.ResponseWriter, r *http.Request) {
+	var in workflow.ConfirmStageInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.NodeKey = r.PathValue("nodeKey")
+	res, err := s.engine.ConfirmStage(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrStageConflict) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	status := http.StatusOK
+	if in.Async && res.NextStarted {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, res)
 }
 
 func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {

@@ -74,6 +74,7 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 func (s *Store) seedBuiltInTemplates(ctx context.Context) error {
 	for _, tpl := range []domain.WorkflowTemplate{
 		domain.StandardDeliveryTemplate(),
+		domain.TechPlanTemplate(),
 		domain.QuickFixTemplate(),
 	} {
 		_, err := s.GetWorkflowTemplate(ctx, tpl.ID)

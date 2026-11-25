@@ -81,6 +81,7 @@ func (w WorkflowTemplate) DownstreamKeys(startKey string) []string {
 
 const (
 	TemplateIDStandardDelivery = "standard-delivery"
+	TemplateIDTechPlan         = "tech-plan"
 	TemplateIDQuickFix         = "quick-fix"
 )
 
@@ -89,13 +90,13 @@ func StandardDeliveryTemplate() WorkflowTemplate {
 	now := time.Now().UTC()
 	return WorkflowTemplate{
 		ID:          TemplateIDStandardDelivery,
-		Name:        "标准端到端交付",
-		Description: "clarify → plan → implement → review → accept → distill（支持按需跳过前置步骤）",
+		Name:        "标准端到端交付（产品需求起步）",
+		Description: "产品需求（无代码多轮梳理）→ 技术方案（读源码判边界）→ 编码自检 → 异构审查 → 业务验收",
 		BuiltIn:     true,
 		Nodes: []WorkflowNodeSpec{
 			{
 				Key:         "clarify",
-				Name:        "需求访谈与口径冻结",
+				Name:        "产品需求梳理",
 				Kind:        "clarify",
 				Handoff:     HandoffAgent,
 				ModelAlias:  "fast",
@@ -105,7 +106,7 @@ func StandardDeliveryTemplate() WorkflowTemplate {
 			},
 			{
 				Key:         "plan",
-				Name:        "施工图方案与对抗自审",
+				Name:        "技术对齐与施工方案",
 				Kind:        "plan",
 				Handoff:     HandoffAgent,
 				ModelAlias:  "strong",
@@ -159,6 +160,64 @@ func StandardDeliveryTemplate() WorkflowTemplate {
 			{From: "implement", To: "review", When: "success"},
 			{From: "review", To: "accept", When: "success"},
 			{From: "accept", To: "distill", When: "success"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+}
+
+// TechPlanTemplate returns the built-in developer-first template that skips product clarify
+// and starts directly from reading source code to produce a technical plan.
+func TechPlanTemplate() WorkflowTemplate {
+	now := time.Now().UTC()
+	return WorkflowTemplate{
+		ID:          TemplateIDTechPlan,
+		Name:        "技术任务（读代码出方案）",
+		Description: "技术方案（读源码）→ 编码自检 → 异构审查 → 业务验收（适合研发明确诉求，跳过产品梳理）",
+		BuiltIn:     true,
+		Nodes: []WorkflowNodeSpec{
+			{
+				Key:         "plan",
+				Name:        "技术对齐与施工方案",
+				Kind:        "plan",
+				Handoff:     HandoffAgent,
+				ModelAlias:  "strong",
+				GateTool:    "submit_plan_result",
+				NextNodeKey: "implement",
+			},
+			{
+				Key:         "implement",
+				Name:        "手术刀编码与确定性自检",
+				Kind:        "implement",
+				Handoff:     HandoffAgent,
+				ModelAlias:  "implementer",
+				GateTool:    "submit_implement_result",
+				NextNodeKey: "review",
+				BackNodeKey: "plan",
+				AllowFanOut: true,
+			},
+			{
+				Key:         "review",
+				Name:        "异构交叉审查与交付回执",
+				Kind:        "review",
+				Handoff:     HandoffAgent,
+				ModelAlias:  "reviewer",
+				GateTool:    "submit_review_result",
+				NextNodeKey: "accept",
+				BackNodeKey: "implement",
+			},
+			{
+				Key:         "accept",
+				Name:        "可体验业务验收",
+				Kind:        "accept",
+				Handoff:     HandoffHuman,
+				BackNodeKey: "implement",
+			},
+		},
+		Edges: []WorkflowEdgeSpec{
+			{From: "plan", To: "implement", When: "success"},
+			{From: "implement", To: "review", When: "success"},
+			{From: "review", To: "accept", When: "success"},
 		},
 		CreatedAt: now,
 		UpdatedAt: now,

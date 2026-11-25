@@ -171,7 +171,8 @@ func (e *Engine) PlanAdvance(ctx context.Context, in AdvanceRunInput) (AdvancePl
 		return ok
 	}
 
-	// 2. Standard or QuickFix progression based on template nodes.
+	// 2. Standard / TechPlan / QuickFix progression based on template nodes.
+	proj, _ := e.store.GetProject(ctx, run.ProjectID)
 	if hasNode("clarify") {
 		clarifyOK := latestFreshSuccess("clarify")
 		if clarifyOK == nil {
@@ -186,6 +187,9 @@ func (e *Engine) PlanAdvance(ctx context.Context, in AdvanceRunInput) (AdvancePl
 			if planOK == nil {
 				if in.ExpectedAttemptID != "" && in.ExpectedAttemptID != clarifyOK.ID {
 					return AdvancePlan{}, run, fmt.Errorf("%w: 澄清版本已更新，请刷新页面后重试", ErrInvalidAdvance)
+				}
+				if bindErr := e.ensureRunWorkspaceBound(ctx, &run, proj); bindErr != nil {
+					return AdvancePlan{}, run, bindErr
 				}
 				return AdvancePlan{
 					TargetNodeKey:  "plan",
@@ -216,6 +220,38 @@ func (e *Engine) PlanAdvance(ctx context.Context, in AdvanceRunInput) (AdvancePl
 					ModelAlias:          in.ModelAlias,
 				}, run, nil
 			}
+		}
+	}
+
+	// TechPlan template (starts at plan, skipping product clarify).
+	if hasNode("plan") && !hasNode("clarify") {
+		planOK := latestFreshSuccess("plan")
+		if planOK == nil {
+			if bindErr := e.ensureRunWorkspaceBound(ctx, &run, proj); bindErr != nil {
+				return AdvancePlan{}, run, bindErr
+			}
+			return AdvancePlan{
+				TargetNodeKey:  "plan",
+				PromptOverride: in.PromptOverride,
+				ModelAlias:     in.ModelAlias,
+			}, run, nil
+		}
+		implOK := latestFreshSuccess("implement")
+		if implOK == nil || !attemptCheckerPassed(*implOK) {
+			return AdvancePlan{
+				TargetNodeKey:       "implement",
+				RunDeliveryPipeline: true,
+				PromptOverride:      in.PromptOverride,
+				ModelAlias:          in.ModelAlias,
+				UseWorktree:         in.UseWorktree,
+			}, run, nil
+		}
+		if hasNode("review") {
+			return AdvancePlan{
+				TargetNodeKey:  "review",
+				PromptOverride: in.PromptOverride,
+				ModelAlias:     in.ModelAlias,
+			}, run, nil
 		}
 	}
 
