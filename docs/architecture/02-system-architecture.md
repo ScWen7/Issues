@@ -36,19 +36,23 @@ AgentPlatform/
 
 不采用“每节点一个平铺覆盖状态”的僵硬模型，从 M1 起按三层建模：
 
-- **`Run`**：绑定一条 `Task`、冻结的 `WorkflowTemplate` 快照、主工作目录及运行状态。
+- **`Run`**：绑定一条 `Task`、冻结的 `WorkflowTemplate` 快照、主工作目录及运行状态。Task 默认继承 `Project` 配置的默认仓库、流程模板与模型别名，使非研发角色仅凭「项目 + 业务现象」即可直接发起，技术覆盖项按需展开；同时在 Task 上记录 `created_at / ready_for_accept_at / accepted_at` 与轻量等待/搬运/返工断点事件。
 - **`NodeActivation`**：某节点每次被激活（含上游打回或动态扇出的单个分支实例 `branchKey`）产生一条独立激活记录，天然兼容动态扇出多实例与并发分支。
-- **`NodeAttempt`**：某次激活下的单次实际执行，记录本次使用的模型别名/具体模型、临时覆盖的指令或输入、CLI `session_id`、流式日志、产物、Built-in Gate 裁决 JSON 与退出状态。
+- **`NodeAttempt`**：某次激活下的单次实际执行，记录本次绑定的 `(agreementVersion, headCommit)`、模型别名/具体模型、临时覆盖的指令或输入、CLI `session_id`、流式日志、产物、Built-in Gate 裁决 JSON 与退出状态。
 
-由此直接获得三项关键能力：
+由此直接获得四项关键能力：
 
-1. **单节点灵活重试（M1 即支持）**：
-   - `retry_single`：仅重跑目标节点（可临时更换模型别名/具体模型、追加人工提示或修改输入），**保留其他并行与下游节点状态**，不强制停止整条 Run；
-   - `replay_from`：显式选择从该节点起级联重跑受影响下游。
-2. **条件分支与 `skipped` 终态收敛（模型 M1 就位，M2 全面启用）**：
+1. **单节点灵活重试 + 证据版本一致性（M1 即支持）**：
+   - `retry_single`：仅重跑目标节点（可临时更换模型别名/具体模型、追加人工提示或修改输入），**保留其他并行与下游节点历史**，不强制停止整条 Run；
+   - `replay_from`：显式选择从该节点起级联重跑受影响下游；
+   - **防旧证据撑新口径**：工作约定变更（如新增 AC 或改拍板结论）会递增 `Task.agreementVersion`，代码改动会更新 `headCommit`。任何早于当前 `(agreementVersion, headCommit)` 的下游节点结果与 `DeliveryReceipt` 保留可读历史但自动标记为 **`stale（基于旧口径/旧提交）`**，新增或变更的 AC 显式标为“待验证”；只有补齐最新口径与代码版本的证据后，才允许通过最终业务验收。
+2. **显式业务验收收口（M1 即支持）**：
+   - `review` 产出绑定 `(agreementVersion, headCommit)` 的 `DeliveryReceipt` 并附带可验版本（分支/提交）与体验入口（如本地预览地址或测试环境链接），推动 Task 进入 **`accept`（待验收）** 状态并记录 `ready_for_accept_at`；
+   - 验收人在同一 Task 对照最新 AC 体验后点击「通过」（记录 `accepted_at` 并触发非阻塞 `distill`）或「带理由退回」（退回理由直接带入目标节点返工）。
+3. **条件分支与 `skipped` 终态收敛（模型 M1 就位，M2 全面启用）**：
    - 边支持结构化条件表达式（基于上游 Gate JSON 字段或 Checker 结果求值，如 `feasibility.score >= 60`、`scope.needs_frontend == true`）；
    - 未命中的下游分支标记为 `skipped`，汇合判定接受 `succeeded || skipped`，不再强制全图 `succeeded`。
-3. **多 worktree 动态扇出（模型 M1 预留 `branchKey` 与独立 `workspacePath`，M2 启用）**：
+4. **多 worktree 动态扇出（模型 M1 预留 `branchKey` 与独立 `workspacePath`，M2 启用）**：
    - 上游方案节点产出多模块/多仓库拆解列表后，协调层为每个分支创建独立 `git worktree` 与独立 `NodeActivation(branchKey)` 并行执行，各分支互不踩文件，全部汇聚后再进入联合验收。
 
 ### 3.2 模型别名层（`aliases.yaml` 风格）
