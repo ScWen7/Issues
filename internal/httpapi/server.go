@@ -61,9 +61,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/tasks/{id}/agreement", s.handleUpdateAgreement)
 	s.mux.HandleFunc("POST /api/tasks/{id}/accept", s.handleDecideAcceptance)
 
-	// Runs, Single-Node Retry, SSE Stream & Human Gates
+	// Runs, Advance, Single-Node Retry, SSE Stream & Human Gates
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleGetRun)
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
+	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/retry", s.handleRetryNode)
 	s.mux.HandleFunc("POST /api/human-gates/{id}/resolve", s.handleResolveHumanGate)
 
@@ -182,12 +183,20 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.AutoStart && len(res.Run.TemplateSnapshot.Nodes) > 0 {
 		entryKey := res.Run.TemplateSnapshot.Nodes[0].Key
-		s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
-			RunID:       res.Run.ID,
-			NodeKey:     entryKey,
-			TriggeredBy: "initial",
-			ModelAlias:  in.ClarifyModelAlias,
-		})
+		if entryKey == "implement" {
+			_, _ = s.engine.StartAdvanceAsync(r.Context(), workflow.AdvanceRunInput{
+				RunID:      res.Run.ID,
+				ModelAlias: in.ClarifyModelAlias,
+				Async:      true,
+			})
+		} else {
+			_ = s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
+				RunID:       res.Run.ID,
+				NodeKey:     entryKey,
+				TriggeredBy: "initial",
+				ModelAlias:  in.ClarifyModelAlias,
+			})
+		}
 	}
 	writeJSON(w, http.StatusCreated, res)
 }
@@ -243,7 +252,7 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 	}
 	in.TaskID = r.PathValue("id")
 	decision, err := s.engine.DecideAcceptance(r.Context(), in)
-	if errors.Is(err, workflow.ErrStaleReceipt) {
+	if errors.Is(err, workflow.ErrStaleReceipt) || errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -274,19 +283,68 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	attempts, _ := s.store.ListNodeAttempts(r.Context(), runID)
 	gates, _ := s.store.ListHumanGatesByRun(r.Context(), runID)
 	receipts, _ := s.store.ListDeliveryReceiptsByTask(r.Context(), run.TaskID)
+	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), run.TaskID)
 	ctxReceipts, _ := s.store.ListContextReceiptsByRun(r.Context(), runID)
 	events, _ := s.store.ListRunEvents(r.Context(), runID, 0)
+	workspaceState := s.engine.InspectWorkspaceState(r.Context(), run, receipts)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"run":              run,
-		"task":             task,
-		"activations":      nonNil(activations),
-		"attempts":         nonNil(attempts),
-		"humanGates":       nonNil(gates),
-		"deliveryReceipts": nonNil(receipts),
-		"contextReceipts":  nonNil(ctxReceipts),
-		"events":           nonNil(events),
+		"run":                 run,
+		"task":                task,
+		"activations":         nonNil(activations),
+		"attempts":            nonNil(attempts),
+		"humanGates":          nonNil(gates),
+		"deliveryReceipts":    nonNil(receipts),
+		"acceptanceDecisions": nonNil(decisions),
+		"contextReceipts":     nonNil(ctxReceipts),
+		"events":              nonNil(events),
+		"workspaceState":      workspaceState,
 	})
+}
+
+func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
+	var in workflow.AdvanceRunInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	if in.Async {
+		plan, err := s.engine.StartAdvanceAsync(r.Context(), in)
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":            true,
+			"runId":               in.RunID,
+			"targetNodeKey":       plan.TargetNodeKey,
+			"runDeliveryPipeline": plan.RunDeliveryPipeline,
+		})
+		return
+	}
+
+	attempt, err := s.engine.AdvanceRun(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, attempt)
 }
 
 func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +363,14 @@ func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		s.engine.StartRetryAsync(in)
+		if err := s.engine.StartRetryAsync(in); err != nil {
+			if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) {
+				writeErr(w, http.StatusConflict, err)
+				return
+			}
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"accepted": true,
 			"runId":    in.RunID,
@@ -316,6 +381,10 @@ func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {
 	attempt, err := s.engine.RetryNode(r.Context(), in)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) {
+		writeErr(w, http.StatusConflict, err)
 		return
 	}
 	if err != nil {

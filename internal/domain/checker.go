@@ -75,6 +75,8 @@ type CheckerReport struct {
 	DiffScanned        bool                   `json:"diffScanned"`
 	DiffError          string                 `json:"diffError,omitempty"`
 	Passed             bool                   `json:"passed"`
+	FixRound           int                    `json:"fixRound,omitempty"`
+	ChangedFiles       []string               `json:"changedFiles,omitempty"`
 	CommandResults     []CheckerCommandResult `json:"commandResults,omitempty"`
 	DiffFindings       []DiffFinding          `json:"diffFindings,omitempty"`
 	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`

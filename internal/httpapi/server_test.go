@@ -96,4 +96,11 @@ func TestHTTPAPIEndToEndSmoke(t *testing.T) {
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict on stale receipt acceptance, got %d: %s", rec.Code, rec.Body.String())
 	}
+
+	// 7. POST /api/runs/{id}/advance advances to clarify -> plan cleanly
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs/"+created.Run.ID+"/advance", bytes.NewBufferString(`{}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("advance run expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
 }

@@ -102,23 +102,40 @@ func (r DeliveryReceipt) EvaluateStale(currentAgreementVersion int, currentHeadC
 		return true, fmt.Sprintf("回执基于旧口径 v%d（当前 v%d），请补齐最新口径证据后再验收", r.AgreementVersion, currentAgreementVersion)
 	}
 	if currentHeadCommit != "" && r.HeadCommit != "" && r.HeadCommit != currentHeadCommit {
-		oldShort := r.HeadCommit
-		if len(oldShort) > 8 {
-			oldShort = oldShort[:8]
-		}
-		curShort := currentHeadCommit
-		if len(curShort) > 8 {
-			curShort = curShort[:8]
-		}
-		return true, fmt.Sprintf("回执基于旧提交 %s（当前 %s），请补齐最新提交证据后再验收", oldShort, curShort)
+		return true, fmt.Sprintf("回执基于旧代码快照 %s（当前 %s），检测到代码变更，请重跑审查补齐证据后再验收",
+			formatCommitSnapshotShort(r.HeadCommit), formatCommitSnapshotShort(currentHeadCommit))
 	}
 	return false, ""
 }
 
-// CanAccept enforces Invariant 4 & 5: stale receipts or unverified ACs cannot pass acceptance.
+func formatCommitSnapshotShort(token string) string {
+	for i := 0; i < len(token); i++ {
+		if token[i] == ':' {
+			head := token[:i]
+			tree := token[i+1:]
+			if len(head) > 8 {
+				head = head[:8]
+			}
+			if len(tree) > 7 {
+				tree = tree[:7]
+			}
+			return head + "+" + tree
+		}
+	}
+	if len(token) > 8 {
+		return token[:8]
+	}
+	return token
+}
+
+// CanAccept enforces Invariant 4 & 5: stale receipts, failed deterministic checks,
+// or unverified ACs cannot pass acceptance.
 func (r DeliveryReceipt) CanAccept(task Task, currentHeadCommit string) (bool, string) {
 	if stale, reason := r.EvaluateStale(task.AgreementVersion, currentHeadCommit); stale {
 		return false, reason
+	}
+	if !r.CheckerPassed {
+		return false, "确定性机器自检未通过，不允许直接验收通过"
 	}
 	covered := make(map[string]ACVerificationItem, len(r.ACCoverage))
 	for _, item := range r.ACCoverage {

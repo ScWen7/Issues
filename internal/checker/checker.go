@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
 // LoadProfileYAML loads a repository-local .agentplatform/checker.yaml profile.
@@ -28,6 +29,49 @@ func LoadProfileYAML(path string) (domain.CheckerProfile, error) {
 		return domain.CheckerProfile{}, fmt.Errorf("parse checker profile %q: %w", path, err)
 	}
 	return p, nil
+}
+
+// GenericDefaultProfile returns a minimal project-agnostic redline profile (secret leak guard)
+// when a repository has neither .agentplatform/checker.yaml nor a specific project profile.
+func GenericDefaultProfile(projectID string) domain.CheckerProfile {
+	return domain.CheckerProfile{
+		ID:        "generic-default",
+		ProjectID: projectID,
+		Name:      "通用增量安全红线检查",
+		DiffRules: []domain.DiffRedlineRule{
+			{
+				ID:             "R9",
+				Name:           "禁明文密钥与敏感信息入库/日志",
+				Description:    "禁止新增硬编码 app-secret/password/token 或在日志中直接打印敏感字段",
+				FileGlobs:      []string{"*.go", "*.java", "*.yml", "*.yaml", "*.properties", "*.ts", "*.tsx", "*.js", "*.json", "*.py"},
+				Pattern:        `(?i)(app[-_]?secret\s*[:=]\s*["']?[A-Za-z0-9_\-]{8,}|(password|secret|access_token|private_key)\s*[:=]\s*["'][^"'\s]{6,}["']|log\.(info|debug|warn|error)\([^)]*(password|secret|token))`,
+				Severity:       domain.DiffSeverityBlock,
+				AddedLinesOnly: true,
+			},
+		},
+	}
+}
+
+// ResolveEffectiveProfile loads the repository's .agentplatform/checker.yaml if present,
+// otherwise falls back to the project's configured profile or GenericDefaultProfile.
+// Call this BEFORE implement starts so the profile cannot be weakened during coding.
+func ResolveEffectiveProfile(workspacePath string, proj domain.Project) domain.CheckerProfile {
+	if workspacePath != "" {
+		localPath := filepath.Join(workspacePath, ".agentplatform", "checker.yaml")
+		if p, err := LoadProfileYAML(localPath); err == nil {
+			if p.ID == "" {
+				p.ID = "repo-checker-yaml"
+			}
+			if p.ProjectID == "" {
+				p.ProjectID = proj.ID
+			}
+			return p
+		}
+	}
+	if proj.CheckerProfileRef == "reporthub-default" || proj.ID == "reporthub" {
+		return ReportHubDefaultProfile(proj.ID)
+	}
+	return GenericDefaultProfile(proj.ID)
 }
 
 // ReportHubDefaultProfile returns the empirical CheckerProfile for ReportHub
@@ -185,16 +229,32 @@ func matchesAnyGlob(path string, globs []string) bool {
 // RunProfile executes deterministic commands and incremental diff redline checks in workspacePath.
 // It fails closed when incremental diff collection fails so unverified diffs never report Passed=true.
 func RunProfile(ctx context.Context, workspacePath string, profile domain.CheckerProfile) (domain.CheckerReport, error) {
+	report, _, err := RunProfileWithDiff(ctx, workspacePath, profile, profile.BaseRef, 0)
+	return report, err
+}
+
+// RunProfileWithDiff executes deterministic commands and incremental diff redline checks
+// between baseRefOrToken (commit/ref or "<head>:<tree>" snapshot token) and the current
+// working tree snapshot (including untracked non-ignored files), returning both the report
+// and the raw unified diff so downstream review shares the exact same diff.
+func RunProfileWithDiff(
+	ctx context.Context,
+	workspacePath string,
+	profile domain.CheckerProfile,
+	baseRefOrToken string,
+	fixRound int,
+) (domain.CheckerReport, string, error) {
 	report := domain.CheckerReport{
 		ProfileID: profile.ID,
-		BaseRef:   profile.BaseRef,
+		BaseRef:   baseRefOrToken,
 		Passed:    true,
+		FixRound:  fixRound,
 		RanAt:     time.Now().UTC(),
 	}
 
-	// Capture HEAD commit if git repository.
-	if head, err := gitOutput(ctx, workspacePath, "rev-parse", "HEAD"); err == nil {
-		report.HeadCommit = strings.TrimSpace(head)
+	snap, snapErr := runtime.SnapshotWorkspace(ctx, workspacePath)
+	if snapErr == nil && snap.IsGitRepo {
+		report.HeadCommit = snap.Token
 	}
 
 	if len(profile.Commands) == 0 {
@@ -210,36 +270,42 @@ func RunProfile(ctx context.Context, workspacePath string, profile domain.Checke
 		}
 	}
 
-	// Run incremental diff rules if configured.
-	if len(profile.DiffRules) > 0 {
-		resolvedBaseRef, resolvedBaseCommit, diffText, err := collectIncrementalDiff(ctx, workspacePath, profile.BaseRef)
+	// Always compute incremental diff against base snapshot when in a git repo or when diff rules exist.
+	var diffText string
+	if len(profile.DiffRules) > 0 || (snapErr == nil && snap.IsGitRepo) {
+		resolvedBaseRef, resolvedBaseCommit, dText, changedFiles, err := collectIncrementalDiff(ctx, workspacePath, baseRefOrToken, snap, snapErr)
 		report.BaseRef = resolvedBaseRef
 		report.BaseCommit = resolvedBaseCommit
+		report.ChangedFiles = changedFiles
 		if err != nil {
-			report.DiffScanned = false
-			report.DiffError = err.Error()
-			report.SkippedChecks = append(report.SkippedChecks, fmt.Sprintf("增量 diff 红线扫描失败（%s）", err.Error()))
-			report.Passed = false
-			return report, nil
-		}
-		report.DiffScanned = true
-		if diffText != "" {
-			findings, manualItems, evalErr := EvaluateUnifiedDiff(diffText, profile.DiffRules)
-			if evalErr != nil {
+			if len(profile.DiffRules) > 0 {
+				report.DiffScanned = false
+				report.DiffError = err.Error()
+				report.SkippedChecks = append(report.SkippedChecks, fmt.Sprintf("增量 diff 红线扫描失败（%s）", err.Error()))
 				report.Passed = false
-				return report, evalErr
+				return report, "", nil
 			}
-			report.DiffFindings = findings
-			report.ManualConfirmItems = manualItems
-			for _, f := range findings {
-				if f.Severity == domain.DiffSeverityBlock {
+		} else {
+			diffText = dText
+			report.DiffScanned = true
+			if diffText != "" && len(profile.DiffRules) > 0 {
+				findings, manualItems, evalErr := EvaluateUnifiedDiff(diffText, profile.DiffRules)
+				if evalErr != nil {
 					report.Passed = false
+					return report, diffText, evalErr
+				}
+				report.DiffFindings = findings
+				report.ManualConfirmItems = manualItems
+				for _, f := range findings {
+					if f.Severity == domain.DiffSeverityBlock {
+						report.Passed = false
+					}
 				}
 			}
 		}
 	}
 
-	return report, nil
+	return report, diffText, nil
 }
 
 // FormatReceiptMarkdown renders an honest, paste-ready Markdown delivery receipt from CheckerReport.
@@ -252,9 +318,12 @@ func FormatReceiptMarkdown(r domain.CheckerReport) string {
 	fmt.Fprintf(&b, "## 确定性检查回执（%s）\n\n", r.ProfileID)
 	fmt.Fprintf(&b, "- **检查结论**：%s\n", verdict)
 	if r.BaseCommit != "" || r.HeadCommit != "" {
-		fmt.Fprintf(&b, "- **检查区间**：`%s` (%s) → `%s`\n", shortSHA(r.BaseCommit), r.BaseRef, shortSHA(r.HeadCommit))
+		fmt.Fprintf(&b, "- **检查区间**：`%s` (%s) → `%s`\n", runtime.FormatSnapshotShort(r.BaseCommit), r.BaseRef, runtime.FormatSnapshotShort(r.HeadCommit))
 	}
-	fmt.Fprintf(&b, "- **增量红线扫描**：%v\n", r.DiffScanned)
+	fmt.Fprintf(&b, "- **增量红线扫描**：%v（变更文件 %d 个）\n", r.DiffScanned, len(r.ChangedFiles))
+	if r.FixRound > 0 {
+		fmt.Fprintf(&b, "- **自动修复轮次**：第 %d 轮\n", r.FixRound)
+	}
 	if r.DiffError != "" {
 		fmt.Fprintf(&b, "- **扫描错误**：%s\n", r.DiffError)
 	}
@@ -291,16 +360,6 @@ func FormatReceiptMarkdown(r domain.CheckerReport) string {
 		}
 	}
 	return b.String()
-}
-
-func shortSHA(s string) string {
-	if len(s) > 8 {
-		return s[:8]
-	}
-	if s == "" {
-		return "unknown"
-	}
-	return s
 }
 
 func runCommandCheck(ctx context.Context, workspacePath string, spec domain.CheckerCommand) domain.CheckerCommandResult {
@@ -344,31 +403,41 @@ func runCommandCheck(ctx context.Context, workspacePath string, spec domain.Chec
 	}
 }
 
-func collectIncrementalDiff(ctx context.Context, workspacePath, baseRef string) (resolvedRef string, baseCommit string, diffText string, err error) {
-	if _, gitErr := gitOutput(ctx, workspacePath, "rev-parse", "--git-dir"); gitErr != nil {
-		return baseRef, "", "", fmt.Errorf("workspace is not a git repository: %w", gitErr)
+func collectIncrementalDiff(
+	ctx context.Context,
+	workspacePath, baseRef string,
+	curSnap runtime.WorkspaceSnapshot,
+	snapErr error,
+) (resolvedRef string, baseCommit string, diffText string, changedFiles []string, err error) {
+	if snapErr != nil {
+		return baseRef, "", "", nil, fmt.Errorf("snapshot workspace failed: %w", snapErr)
+	}
+	if !curSnap.IsGitRepo {
+		return baseRef, "", "", nil, fmt.Errorf("workspace is not a git repository")
 	}
 
 	if baseRef != "" {
-		sha, revErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", baseRef)
-		if revErr != nil {
-			return baseRef, "", "", fmt.Errorf("invalid base ref %q: %w", baseRef, revErr)
+		baseTree, treeErr := runtime.ResolveTreeOID(ctx, workspacePath, baseRef)
+		if treeErr != nil {
+			return baseRef, "", "", nil, fmt.Errorf("invalid base ref %q: %w", baseRef, treeErr)
 		}
-		baseCommit = strings.TrimSpace(sha)
-		out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", baseCommit)
+		headPart, _ := runtime.ParseSnapshotToken(baseRef)
+		if sha, revErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", headPart); revErr == nil {
+			baseCommit = strings.TrimSpace(sha)
+			if _, hasTree := runtime.ParseSnapshotToken(baseRef); hasTree != "" {
+				baseCommit = baseRef
+			}
+		} else {
+			baseCommit = baseRef
+		}
+		dText, files, diffErr := runtime.DiffTrees(ctx, workspacePath, baseTree, curSnap.TreeOID)
 		if diffErr != nil {
-			return baseRef, baseCommit, "", fmt.Errorf("git diff against %s failed: %w", baseRef, diffErr)
+			return baseRef, baseCommit, "", nil, fmt.Errorf("git diff against %s failed: %w", baseRef, diffErr)
 		}
-		return baseRef, baseCommit, out, nil
+		return baseRef, baseCommit, dText, files, nil
 	}
 
 	// Auto-detect merge-base against common default branches so multi-commit feature branches scan all commits.
-	headSHA, headErr := gitOutput(ctx, workspacePath, "rev-parse", "HEAD")
-	if headErr != nil {
-		return "", "", "", fmt.Errorf("resolve HEAD: %w", headErr)
-	}
-	headTrim := strings.TrimSpace(headSHA)
-
 	for _, candidate := range []string{"origin/main", "origin/master", "main", "master"} {
 		if _, verifyErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", candidate); verifyErr != nil {
 			continue
@@ -378,21 +447,25 @@ func collectIncrementalDiff(ctx context.Context, workspacePath, baseRef string) 
 			continue
 		}
 		mbTrim := strings.TrimSpace(mb)
-		if mbTrim != "" && mbTrim != headTrim {
-			out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", mbTrim)
-			if diffErr != nil {
-				return candidate, mbTrim, "", fmt.Errorf("git diff against merge-base %s failed: %w", candidate, diffErr)
+		if mbTrim != "" && mbTrim != curSnap.HeadCommit {
+			baseTree, treeErr := runtime.ResolveTreeOID(ctx, workspacePath, mbTrim)
+			if treeErr != nil {
+				continue
 			}
-			return candidate, mbTrim, out, nil
+			dText, files, diffErr := runtime.DiffTrees(ctx, workspacePath, baseTree, curSnap.TreeOID)
+			if diffErr != nil {
+				return candidate, mbTrim, "", nil, fmt.Errorf("git diff against merge-base %s failed: %w", candidate, diffErr)
+			}
+			return candidate, mbTrim, dText, files, nil
 		}
 	}
 
-	// Fallback: uncommitted working tree changes against HEAD.
-	out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", "HEAD")
+	// Fallback: uncommitted & untracked working tree changes against HEAD.
+	dText, files, diffErr := runtime.DiffTrees(ctx, workspacePath, curSnap.HeadTree, curSnap.TreeOID)
 	if diffErr != nil {
-		return "HEAD", headTrim, "", fmt.Errorf("git diff against HEAD failed: %w", diffErr)
+		return "HEAD", curSnap.HeadCommit, "", nil, fmt.Errorf("git diff against HEAD failed: %w", diffErr)
 	}
-	return "HEAD", headTrim, out, nil
+	return "HEAD", curSnap.HeadCommit, dText, files, nil
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {

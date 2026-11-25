@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/ScWen7/AgentPlatform/internal/checker"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
@@ -24,12 +26,16 @@ var ErrStaleReceipt = errors.New("delivery receipt is stale or has unverified ac
 // Engine orchestrates native Tasks, Runs, NodeActivations, NodeAttempts,
 // HumanGates, DeliveryReceipts, AcceptanceDecisions, and evidence staleness.
 type Engine struct {
-	store     repo.Store
-	executor  runtime.AgentExecutor
-	knowledge *knowledge.Service
-	aliases   runtime.AliasConfig
-	hub       *EventHub
-	eventSeq  atomic.Int64
+	store            repo.Store
+	executor         runtime.AgentExecutor
+	knowledge        *knowledge.Service
+	aliases          runtime.AliasConfig
+	hub              *EventHub
+	eventSeq         atomic.Int64
+	mu               sync.Mutex
+	activeRuns       map[string]struct{}
+	activeWorkspaces map[string]string
+	WorktreeRoot     string // optional override for isolated git worktree root
 }
 
 // NewEngine wires the core workflow orchestration engine.
@@ -47,11 +53,13 @@ func NewEngine(
 		executor = &runtime.MockExecutor{}
 	}
 	return &Engine{
-		store:     store,
-		executor:  executor,
-		knowledge: knowledgeSvc,
-		aliases:   aliases,
-		hub:       hub,
+		store:            store,
+		executor:         executor,
+		knowledge:        knowledgeSvc,
+		aliases:          aliases,
+		hub:              hub,
+		activeRuns:       make(map[string]struct{}),
+		activeWorkspaces: make(map[string]string),
 	}
 }
 
@@ -199,19 +207,33 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 
 // ExecuteNodeInput controls execution of a single node activation/attempt.
 type ExecuteNodeInput struct {
-	RunID          string
-	NodeKey        string
-	BranchKey      string
-	TriggeredBy    string
-	ModelAlias     string
-	ModelOverride  *domain.ModelSpec
-	PromptOverride string
-	HeadCommit     string
+	RunID           string
+	NodeKey         string
+	BranchKey       string
+	ActivationID    string // optional: claim a specific pending activation (e.g. acceptance_reject)
+	TriggeredBy     string
+	ModelAlias      string
+	ModelOverride   *domain.ModelSpec
+	PromptOverride  string
+	HeadCommit      string
+	ChangedPaths    []string
+	PlanSummary     string
+	ReviewDiff      string
+	CheckerReport   *domain.CheckerReport
+	SkipAutoReceipt bool
 }
 
-// ExecuteNode runs one node attempt, binding (Task.AgreementVersion, HeadCommit),
-// performing forced knowledge pre-injection where applicable, streaming events, and handling Gate results.
+// ExecuteNode acquires the per-Run lock and executes one node attempt.
 func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.NodeAttempt, error) {
+	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+		return domain.NodeAttempt{}, err
+	}
+	defer e.releaseRunLock(in.RunID)
+	return e.executeNodeLocked(ctx, in)
+}
+
+// executeNodeLocked runs one node attempt while the caller holds the per-Run lock.
+func (e *Engine) executeNodeLocked(ctx context.Context, in ExecuteNodeInput) (domain.NodeAttempt, error) {
 	run, err := e.store.GetRun(ctx, in.RunID)
 	if err != nil {
 		return domain.NodeAttempt{}, err
@@ -251,7 +273,10 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 			if a.Round >= round {
 				round = a.Round + 1
 			}
-			if a.Status == domain.NodeStatusPending && triggeredBy == "initial" {
+			if in.ActivationID != "" && a.ID == in.ActivationID && a.Status == domain.NodeStatusPending {
+				act = a
+				foundPending = true
+			} else if in.ActivationID == "" && a.Status == domain.NodeStatusPending && triggeredBy == "initial" {
 				act = a
 				foundPending = true
 			}
@@ -275,6 +300,7 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 			return domain.NodeAttempt{}, err
 		}
 	} else {
+		act.WorkspacePath = run.WorkspacePath
 		act.Status = domain.NodeStatusRunning
 		act.UpdatedAt = now
 		_ = e.store.UpdateNodeActivation(ctx, act)
@@ -336,41 +362,40 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 
 	run.Status = domain.RunStatusRunning
 	run.UpdatedAt = now
-	if nodeSpec.Kind == "clarify" {
+	switch nodeSpec.Kind {
+	case "clarify":
 		task.Status = domain.TaskStatusClarifying
-		task.UpdatedAt = now
-		_ = e.store.UpdateTask(ctx, task)
+	case "plan":
+		task.Status = domain.TaskStatusPlanning
+	case "implement":
+		task.Status = domain.TaskStatusImplementing
+	case "review":
+		task.Status = domain.TaskStatusReviewing
 	}
+	task.UpdatedAt = now
+	_ = e.store.UpdateTask(ctx, task)
 	_ = e.store.UpdateRun(ctx, run)
 
 	emitSystem := func(attemptID string, payload map[string]any) {
-		raw, _ := json.Marshal(payload)
-		ev := domain.AttemptEvent{
-			ID:          uuid.NewString(),
-			AttemptID:   attemptID,
-			RunID:       run.ID,
-			Seq:         e.eventSeq.Add(1),
-			Type:        domain.EventTypeSystem,
-			PayloadJSON: string(raw),
-			CreatedAt:   time.Now().UTC(),
-		}
-		_ = e.store.AppendAttemptEvent(ctx, ev)
-		e.hub.Publish(ev)
+		e.emitRunSystemEvent(ctx, run.ID, attemptID, payload)
 	}
 
-	// Triggered progressive knowledge recall on clarify & plan nodes (bounded budget; 0 hits -> silent).
+	// Triggered progressive knowledge recall:
+	// - clarify & plan: query by task symptom/title
+	// - implement & review: query by changed paths + task symptom (phase-2 path-triggered recall)
 	var injectedSection string
-	if e.knowledge != nil && (nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan") {
+	if e.knowledge != nil && (nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" || nodeSpec.Kind == "implement" || nodeSpec.Kind == "review") {
 		queryText := strings.TrimSpace(task.Title + "\n" + task.BusinessSymptom + "\n" + in.PromptOverride)
-		bundle, err := e.knowledge.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
-			ProjectID: proj.ID,
-			QueryText: queryText,
-			TaskID:    task.ID,
-			RunID:     run.ID,
-			AttemptID: attempt.ID,
-			NodeKey:   nodeSpec.Key,
+		bundle, kErr := e.knowledge.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
+			ProjectID:    proj.ID,
+			QueryText:    queryText,
+			ChangedPaths: in.ChangedPaths,
+			TaskID:       task.ID,
+			RunID:        run.ID,
+			AttemptID:    attempt.ID,
+			NodeKey:      nodeSpec.Key,
 		})
-		if err == nil {
+		if kErr == nil {
 			injectedSection = bundle.PromptSection
 			msg := "本轮未命中特定项目经验（已静音，未额外注入上下文）"
 			if len(bundle.Receipt.InjectedItems) > 0 {
@@ -385,7 +410,7 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 		}
 	}
 
-	prompt := buildNodePrompt(task, nodeSpec, injectedSection, in.PromptOverride)
+	prompt := buildNodePrompt(task, nodeSpec, injectedSection, in)
 	readOnly := nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" || nodeSpec.Kind == "review" || nodeSpec.Kind == "distill"
 
 	execRes, execErr := e.executor.Execute(ctx, runtime.ExecuteRequest{
@@ -398,18 +423,7 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 		ReadOnly:       readOnly,
 		MaxGateRetries: 2,
 		OnEvent: func(se runtime.StreamEvent) {
-			rawPayload, _ := json.Marshal(se.Payload)
-			ev := domain.AttemptEvent{
-				ID:          uuid.NewString(),
-				AttemptID:   attempt.ID,
-				RunID:       run.ID,
-				Seq:         e.eventSeq.Add(1),
-				Type:        se.Type,
-				PayloadJSON: string(rawPayload),
-				CreatedAt:   time.Now().UTC(),
-			}
-			_ = e.store.AppendAttemptEvent(ctx, ev)
-			e.hub.Publish(ev)
+			e.emitAttemptEvent(ctx, run.ID, attempt.ID, se.Type, se.Payload)
 		},
 	})
 
@@ -442,27 +456,40 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 			run.Status = domain.RunStatusWaitingHuman
 			task.Status = domain.TaskStatusWaitingHuman
 			_ = e.createHumanGateFromPayload(ctx, task, run, attempt, execRes.GateSubmission.Payload)
+		case "rework":
+			// Explicitly handle rework verdict (never fall into succeeded!).
+			attempt.Status = domain.NodeStatusFailed
+			attempt.ErrorMessage = fmt.Sprintf("节点 %s 给出 rework 裁决，需要返工修复", nodeSpec.Key)
+			act.Status = domain.NodeStatusFailed
+			run.Status = domain.RunStatusFailed
 		case "fail":
 			attempt.Status = domain.NodeStatusFailed
+			attempt.ErrorMessage = fmt.Sprintf("节点 %s 给出 fail 裁决", nodeSpec.Key)
 			act.Status = domain.NodeStatusFailed
 			run.Status = domain.RunStatusFailed
 		default:
 			attempt.Status = domain.NodeStatusSucceeded
 			act.Status = domain.NodeStatusSucceeded
-			if nodeSpec.Kind == "clarify" && hasQuestionsInPayload(execRes.GateSubmission.Payload) {
+			if (nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan") && hasQuestionsInPayload(execRes.GateSubmission.Payload) {
 				attempt.Status = domain.NodeStatusWaitingHuman
 				act.Status = domain.NodeStatusWaitingHuman
 				run.Status = domain.RunStatusWaitingHuman
 				task.Status = domain.TaskStatusWaitingHuman
 				_ = e.createHumanGateFromPayload(ctx, task, run, attempt, execRes.GateSubmission.Payload)
-			} else if nodeSpec.Kind == "clarify" {
+			} else if nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan" {
 				run.Status = domain.RunStatusPending
 				task.Status = domain.TaskStatusPlanning
-			} else if nodeSpec.Kind == "review" && execRes.GateSubmission.Verdict == "pass" {
-				_ = e.publishDeliveryReceipt(ctx, proj, task, run, attempt, execRes.GateSubmission.Payload)
-				run.Status = domain.RunStatusReadyForAccept
-				task.Status = domain.TaskStatusAccept
-				task.ReadyForAcceptAt = &finished
+			} else if nodeSpec.Kind == "review" && execRes.GateSubmission.Verdict == "pass" && !in.SkipAutoReceipt {
+				if pubErr := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, execRes.GateSubmission.Payload, in.CheckerReport); pubErr != nil {
+					attempt.Status = domain.NodeStatusFailed
+					attempt.ErrorMessage = "发布交付回执失败：" + pubErr.Error()
+					act.Status = domain.NodeStatusFailed
+					run.Status = domain.RunStatusFailed
+				} else {
+					run.Status = domain.RunStatusReadyForAccept
+					task.Status = domain.TaskStatusAccept
+					task.ReadyForAcceptAt = &finished
+				}
 			}
 		}
 	} else {
@@ -492,36 +519,46 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 	return attempt, execErr
 }
 
-// StartNodeAsync launches ExecuteNode in a background goroutine with timeout and panic protection.
-func (e *Engine) StartNodeAsync(in ExecuteNodeInput) {
+// StartNodeAsync acquires the per-Run lock synchronously and launches ExecuteNode in a background goroutine.
+func (e *Engine) StartNodeAsync(in ExecuteNodeInput) error {
+	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+		return err
+	}
 	go func() {
+		defer e.releaseRunLock(in.RunID)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("panic in StartNodeAsync", "runId", in.RunID, "nodeKey", in.NodeKey, "panic", r)
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		if _, err := e.ExecuteNode(ctx, in); err != nil {
+		if _, err := e.executeNodeLocked(ctx, in); err != nil {
 			slog.Warn("async node execution finished with error", "runId", in.RunID, "nodeKey", in.NodeKey, "err", err)
 		}
 	}()
+	return nil
 }
 
-// StartRetryAsync launches RetryNode in a background goroutine with timeout and panic protection.
-func (e *Engine) StartRetryAsync(in RetryNodeInput) {
+// StartRetryAsync acquires the per-Run lock synchronously and launches RetryNode in a background goroutine.
+func (e *Engine) StartRetryAsync(in RetryNodeInput) error {
+	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+		return err
+	}
 	go func() {
+		defer e.releaseRunLock(in.RunID)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("panic in StartRetryAsync", "runId", in.RunID, "nodeKey", in.NodeKey, "panic", r)
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer cancel()
-		if _, err := e.RetryNode(ctx, in); err != nil {
+		if _, err := e.retryNodeLocked(ctx, in); err != nil {
 			slog.Warn("async node retry finished with error", "runId", in.RunID, "nodeKey", in.NodeKey, "err", err)
 		}
 	}()
+	return nil
 }
 
 // RetryMode determines whether retry affects only the target node or replays downstream.
@@ -548,6 +585,14 @@ type RetryNodeInput struct {
 // When headCommit changes or replay_from is requested, downstream attempts and prior receipts
 // are preserved for inspection and marked stale.
 func (e *Engine) RetryNode(ctx context.Context, in RetryNodeInput) (domain.NodeAttempt, error) {
+	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+		return domain.NodeAttempt{}, err
+	}
+	defer e.releaseRunLock(in.RunID)
+	return e.retryNodeLocked(ctx, in)
+}
+
+func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain.NodeAttempt, error) {
 	run, err := e.store.GetRun(ctx, in.RunID)
 	if err != nil {
 		return domain.NodeAttempt{}, err
@@ -573,9 +618,36 @@ func (e *Engine) RetryNode(ctx context.Context, in RetryNodeInput) (domain.NodeA
 	} else if mode == RetryModeReplayFrom && len(downstream) > 0 {
 		reason := fmt.Sprintf("上游节点 %s 已触发级联重跑（replay_from）", in.NodeKey)
 		_ = e.store.MarkAttemptsStale(ctx, run.ID, downstream, reason)
+		if receipts, listErr := e.store.ListDeliveryReceiptsByTask(ctx, run.TaskID); listErr == nil {
+			for _, rc := range receipts {
+				if rc.RunID == run.ID && !rc.Stale {
+					rc.Stale = true
+					rc.StaleReason = reason
+					_ = e.store.UpdateDeliveryReceipt(ctx, rc)
+				}
+			}
+		}
 	}
 
-	return e.ExecuteNode(ctx, ExecuteNodeInput{
+	// When retrying implement (single or replay_from), run the full implement->checker->review pipeline
+	// so deterministic checks and fresh receipts stay strictly in sync.
+	if in.NodeKey == "implement" {
+		return e.runDeliveryPipeline(ctx, run.ID, AdvancePlan{
+			TargetNodeKey:       "implement",
+			RunDeliveryPipeline: true,
+			PromptOverride:      in.PromptOverride,
+			ModelAlias:          in.ModelAlias,
+		})
+	}
+	// When retrying review in a real git repo (without explicit ModelOverride in unit tests),
+	// re-run deterministic Checker so fresh evidence backs the new DeliveryReceipt.
+	if in.NodeKey == "review" && in.ModelOverride == nil {
+		if snap, snapErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); snapErr == nil && snap.IsGitRepo {
+			return e.runReviewWithRealEvidence(ctx, run.ID, in.ModelAlias, in.PromptOverride)
+		}
+	}
+
+	return e.executeNodeLocked(ctx, ExecuteNodeInput{
 		RunID:          in.RunID,
 		NodeKey:        in.NodeKey,
 		TriggeredBy:    string(mode),
@@ -860,13 +932,18 @@ type DecideAcceptanceInput struct {
 	Reason            string                   `json:"reason,omitempty"`
 	TargetReworkNode  string                   `json:"targetReworkNode,omitempty"`
 	DecidedBy         string                   `json:"decidedBy,omitempty"`
+	AutoStartRework   bool                     `json:"autoStartRework,omitempty"`
 }
 
-// DecideAcceptance enforces evidence freshness (no stale acceptance!) and completes or routes rework.
+// DecideAcceptance enforces evidence freshness (including real-time git working tree snapshot check),
+// prevents duplicate verdicts on the same receipt, and completes or routes rework.
 func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput) (domain.AcceptanceDecision, error) {
 	task, err := e.store.GetTask(ctx, in.TaskID)
 	if err != nil {
 		return domain.AcceptanceDecision{}, err
+	}
+	if task.Status == domain.TaskStatusAccepted {
+		return domain.AcceptanceDecision{}, fmt.Errorf("任务已验收通过，不能重复裁决")
 	}
 	receipt, err := e.store.GetDeliveryReceipt(ctx, in.DeliveryReceiptID)
 	if err != nil {
@@ -882,7 +959,24 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 
 	now := time.Now().UTC()
 	if in.Outcome == domain.AcceptanceOutcomeAccepted {
-		if ok, reason := receipt.CanAccept(task, run.CurrentHeadCommit); !ok {
+		// Real-time git workspace snapshot check at the exact moment of clicking "Accept":
+		// detects manual edits in IDE or untracked files added after review!
+		effectiveHead := run.CurrentHeadCommit
+		if snap, snapErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); snapErr == nil && snap.IsGitRepo && snap.Token != "" {
+			effectiveHead = snap.Token
+			if receipt.HeadCommit != "" && snap.Token != receipt.HeadCommit && !receipt.Stale {
+				reason := fmt.Sprintf("检测到你在审查后修改了工作区代码（回执快照 %s，当前 %s），请重跑审查补齐证据后再验收",
+					runtime.FormatSnapshotShort(receipt.HeadCommit), runtime.FormatSnapshotShort(snap.Token))
+				receipt.Stale = true
+				receipt.StaleReason = reason
+				_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+				run.CurrentHeadCommit = snap.Token
+				run.UpdatedAt = now
+				_ = e.store.UpdateRun(ctx, run)
+			}
+		}
+
+		if ok, reason := receipt.CanAccept(task, effectiveHead); !ok {
 			return domain.AcceptanceDecision{}, fmt.Errorf("%w: %s", ErrStaleReceipt, reason)
 		}
 		decision := domain.AcceptanceDecision{
@@ -891,7 +985,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			RunID:             run.ID,
 			DeliveryReceiptID: receipt.ID,
 			AgreementVersion:  task.AgreementVersion,
-			HeadCommit:        run.CurrentHeadCommit,
+			HeadCommit:        effectiveHead,
 			Outcome:           domain.AcceptanceOutcomeAccepted,
 			Reason:            in.Reason,
 			DecidedBy:         in.DecidedBy,
@@ -909,10 +1003,18 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		run.CompletedAt = &now
 		run.UpdatedAt = now
 		_ = e.store.UpdateRun(ctx, run)
+
+		e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
+			"event":   "acceptance_passed",
+			"message": fmt.Sprintf("业务验收已通过（口径 v%d @ %s）", task.AgreementVersion, runtime.FormatSnapshotShort(effectiveHead)),
+		})
 		return decision, nil
 	}
 
 	if in.Outcome == domain.AcceptanceOutcomeRejected {
+		if receipt.Stale {
+			return domain.AcceptanceDecision{}, fmt.Errorf("%w: 该回执已过期或已退回，不能重复裁决", ErrStaleReceipt)
+		}
 		if strings.TrimSpace(in.Reason) == "" {
 			return domain.AcceptanceDecision{}, fmt.Errorf("rejection reason is required")
 		}
@@ -920,6 +1022,27 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		if targetNode == "" {
 			targetNode = "implement"
 		}
+		if _, ok := run.TemplateSnapshot.NodeByKey(targetNode); !ok {
+			return domain.AcceptanceDecision{}, fmt.Errorf("invalid target rework node %q", targetNode)
+		}
+
+		// Compute next round properly instead of hardcoding Round: 2.
+		nextRound := 1
+		if acts, listErr := e.store.ListNodeActivations(ctx, run.ID); listErr == nil {
+			for _, a := range acts {
+				if a.NodeKey == targetNode && a.Round >= nextRound {
+					nextRound = a.Round + 1
+				}
+			}
+		}
+
+		// If autoStartRework is requested, acquire Run lock BEFORE mutating state so conflicts return 409 cleanly.
+		if in.AutoStartRework {
+			if err := e.acquireRunLock(run.ID, ""); err != nil {
+				return domain.AcceptanceDecision{}, err
+			}
+		}
+
 		decision := domain.AcceptanceDecision{
 			ID:                uuid.NewString(),
 			TaskID:            task.ID,
@@ -934,30 +1057,47 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			CreatedAt:         now,
 		}
 		if err := e.store.CreateAcceptanceDecision(ctx, decision); err != nil {
+			if in.AutoStartRework {
+				e.releaseRunLock(run.ID)
+			}
 			return domain.AcceptanceDecision{}, err
+		}
+
+		// Invalidate the rejected receipt so it can never be accepted later.
+		receipt.Stale = true
+		receipt.StaleReason = "业务验收已退回返工：" + decision.Reason
+		_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+
+		// Also mark downstream attempts of targetNode stale.
+		downstream := run.TemplateSnapshot.DownstreamKeys(targetNode)
+		if len(downstream) > 0 {
+			_ = e.store.MarkAttemptsStale(ctx, run.ID, downstream, receipt.StaleReason)
 		}
 
 		task.Status = domain.TaskStatusRejected
 		task.UpdatedAt = now
 		_ = e.store.UpdateTask(ctx, task)
 
-		run.Status = domain.RunStatusRunning
+		run.Status = domain.RunStatusPending
+		if in.AutoStartRework {
+			run.Status = domain.RunStatusRunning
+		}
 		run.UpdatedAt = now
 		_ = e.store.UpdateRun(ctx, run)
 
-		// Queue a rework activation on targetNode.
-		_ = e.store.CreateNodeActivation(ctx, domain.NodeActivation{
+		reworkAct := domain.NodeActivation{
 			ID:            uuid.NewString(),
 			RunID:         run.ID,
 			NodeKey:       targetNode,
 			BranchKey:     "main",
 			WorkspacePath: run.WorkspacePath,
-			Round:         2,
+			Round:         nextRound,
 			Status:        domain.NodeStatusPending,
 			TriggeredBy:   "acceptance_reject",
 			CreatedAt:     now,
 			UpdatedAt:     now,
-		})
+		}
+		_ = e.store.CreateNodeActivation(ctx, reworkAct)
 
 		_ = e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
 			ID:        uuid.NewString(),
@@ -965,10 +1105,39 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			RunID:     run.ID,
 			NodeKey:   targetNode,
 			Kind:      domain.BreakpointAcceptanceReject,
-			Summary:   fmt.Sprintf("业务验收退回至 %s", targetNode),
+			Summary:   fmt.Sprintf("业务验收退回至 %s（第 %d 轮）", targetNode, nextRound),
 			Detail:    decision.Reason,
 			CreatedAt: now,
 		})
+
+		e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
+			"event":      "acceptance_rejected",
+			"targetNode": targetNode,
+			"message":    fmt.Sprintf("业务验收已退回至 %s：%s", targetNode, decision.Reason),
+		})
+
+		if in.AutoStartRework {
+			reworkPlan := AdvancePlan{
+				TargetNodeKey:       targetNode,
+				RunDeliveryPipeline: targetNode == "implement",
+				ClaimedActivationID: reworkAct.ID,
+				PromptOverride:      fmt.Sprintf("业务验收退回返工意见（最高优先级，必须针对性解决）：\n%s", decision.Reason),
+			}
+			go func() {
+				defer e.releaseRunLock(run.ID)
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Error("panic in acceptance rework", "runId", run.ID, "target", targetNode, "panic", r)
+					}
+				}()
+				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+				defer cancel()
+				if _, execErr := e.executeAdvancePlan(bgCtx, run.ID, reworkPlan); execErr != nil {
+					slog.Warn("acceptance rework finished with error", "runId", run.ID, "target", targetNode, "err", execErr)
+				}
+			}()
+		}
+
 		return decision, nil
 	}
 
@@ -1014,7 +1183,15 @@ func (e *Engine) createHumanGateFromPayload(ctx context.Context, task domain.Tas
 	})
 }
 
-func (e *Engine) publishDeliveryReceipt(ctx context.Context, proj domain.Project, task domain.Task, run domain.Run, attempt domain.NodeAttempt, raw json.RawMessage) error {
+func (e *Engine) publishDeliveryReceiptWithReport(
+	ctx context.Context,
+	proj domain.Project,
+	task domain.Task,
+	run domain.Run,
+	attempt domain.NodeAttempt,
+	raw json.RawMessage,
+	report *domain.CheckerReport,
+) error {
 	var parsed struct {
 		ReviewSummary      string                        `json:"review_summary"`
 		VerifiableVersion  string                        `json:"verifiable_version"`
@@ -1026,9 +1203,21 @@ func (e *Engine) publishDeliveryReceipt(ctx context.Context, proj domain.Project
 	}
 	_ = json.Unmarshal(raw, &parsed)
 
+	headCommit := attempt.HeadCommit
+	if report != nil && report.HeadCommit != "" {
+		headCommit = report.HeadCommit
+	}
+	if headCommit == "" {
+		headCommit = run.CurrentHeadCommit
+	}
+
 	verifiable := parsed.VerifiableVersion
 	if verifiable == "" {
-		verifiable = strings.TrimSpace(run.WorktreeBranch + " " + shortCommit(attempt.HeadCommit))
+		branch := run.WorktreeBranch
+		if branch == "" {
+			branch = "workspace"
+		}
+		verifiable = strings.TrimSpace(branch + " @ " + runtime.FormatSnapshotShort(headCommit))
 	}
 	expEntry := parsed.ExperienceEntry
 	if expEntry == "" {
@@ -1062,31 +1251,64 @@ func (e *Engine) publishDeliveryReceipt(ctx context.Context, proj domain.Project
 		coverage = parsed.ACCoverage
 	}
 
+	// Deterministic backend facts override model self-report so receipts can never fake green checks.
+	checkerPassed := true
+	var checkerResultsJSON string
+	var changeScope []string
+	manualSet := make(map[string]bool)
+	var manualItems []string
+	addManual := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !manualSet[s] {
+			manualSet[s] = true
+			manualItems = append(manualItems, s)
+		}
+	}
+
+	if report != nil {
+		checkerPassed = report.Passed
+		if b, err := json.Marshal(report); err == nil {
+			checkerResultsJSON = string(b)
+		}
+		changeScope = append(changeScope, report.ChangedFiles...)
+		for _, m := range report.ManualConfirmItems {
+			addManual(m)
+		}
+	}
+	for _, m := range parsed.ManualConfirmItems {
+		addManual(m)
+	}
+
 	receipt := domain.DeliveryReceipt{
 		ID:                 uuid.NewString(),
 		TaskID:             task.ID,
 		RunID:              run.ID,
 		AttemptID:          attempt.ID,
 		AgreementVersion:   task.AgreementVersion,
-		HeadCommit:         attempt.HeadCommit,
+		HeadCommit:         headCommit,
 		VerifiableVersion:  verifiable,
 		ExperienceEntry:    expEntry,
 		ReviewSummary:      parsed.ReviewSummary,
-		CheckerPassed:      true,
+		ChangeScope:        changeScope,
+		CheckerResultsJSON: checkerResultsJSON,
+		CheckerPassed:      checkerPassed,
 		ACCoverage:         coverage,
 		SecurityChecks:     parsed.SecurityChecks,
 		FoundButUntouched:  parsed.FoundButUntouched,
-		ManualConfirmItems: parsed.ManualConfirmItems,
+		ManualConfirmItems: manualItems,
 		CreatedAt:          time.Now().UTC(),
 	}
 	return e.store.CreateDeliveryReceipt(ctx, receipt)
 }
 
-func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSection, override string) string {
+func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSection string, in ExecuteNodeInput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 任务：%s（当前工作约定口径 v%d）\n\n", task.Title, task.AgreementVersion)
 	if task.BusinessSymptom != "" {
 		fmt.Fprintf(&b, "## 业务现象 / 需求描述\n%s\n\n", task.BusinessSymptom)
+	}
+	if task.Agreement.Summary != "" && task.Agreement.Summary != task.BusinessSymptom {
+		fmt.Fprintf(&b, "## 当前核心目标摘要\n%s\n\n", task.Agreement.Summary)
 	}
 	if len(task.Agreement.ACs) > 0 {
 		b.WriteString("## 当前工作约定 AC 列表（含历史冻结项）\n")
@@ -1110,8 +1332,30 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 		b.WriteString(knowledgeSection)
 		b.WriteString("\n")
 	}
+	if in.PlanSummary != "" && (node.Kind == "implement" || node.Kind == "review") {
+		fmt.Fprintf(&b, "## 已批准的施工方案\n%s\n\n", in.PlanSummary)
+	}
+	if node.Kind == "review" {
+		if in.CheckerReport != nil {
+			b.WriteString("## 确定性机器自检与增量红线实测报告（客观事实，不可篡改）\n")
+			b.WriteString(checker.FormatReceiptMarkdown(*in.CheckerReport))
+			b.WriteString("\n")
+		}
+		if len(in.ChangedPaths) > 0 {
+			b.WriteString("## 实际变更文件清单\n")
+			for _, f := range in.ChangedPaths {
+				fmt.Fprintf(&b, "- %s\n", f)
+			}
+			b.WriteString("\n")
+		}
+		if strings.TrimSpace(in.ReviewDiff) != "" {
+			fmt.Fprintf(&b, "## 本次任务真实增量 Git Diff\n```diff\n%s\n```\n\n", in.ReviewDiff)
+		}
+	}
+
 	fmt.Fprintf(&b, "## 当前节点：%s（%s）\n", node.Name, node.Key)
-	if node.Kind == "clarify" {
+	switch node.Kind {
+	case "clarify":
 		b.WriteString(`
 ### 本节点执行纪律（只读需求澄清）
 1. **严格只读**：本节点严禁修改、新建或删除工作目录中的任何文件；仅按需快速查看少量关键目录或文件核对现状，不做全仓地毯式扫描。
@@ -1123,11 +1367,42 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
    - questions：**不要为了凑数提问**。如果需求已经足够清晰，questions 可以为空数组 [] 并直接设置 verdict="pass"；仅当存在真正影响业务后果的取舍时提出 1-3 个问题（仅在选项有限互斥时用 kind="choice"，否则用 kind="open"）；若缺失客观事实/样例，请用 kind="open" 索取脱敏材料，不要逼迫业务方用选择题盲猜事实。
 4. **必须调用内置 Gate 工具**：请务必调用内置 MCP 工具 ` + "`submit_clarify_result`" + ` 提交结构化结果（若存在需要人确认或补充材料的问题，verdict 设为 "need_human"；若无须追问则设为 "pass"），切勿仅以纯文本结束。
 `)
-	} else if node.GateTool != "" {
-		fmt.Fprintf(&b, "完成后必须调用内置 Gate MCP 工具 `%s` 提交结构化结果。\n", node.GateTool)
+	case "plan":
+		b.WriteString(`
+### 本节点执行纪律（只读施工图方案与对抗自审）
+1. **严格只读**：严禁修改仓库代码；快速核对实际代码结构，产出可直接指导最小改动的施工方案。
+2. **方案结构要求**：
+   - summary：一句话说清实现方案与核心影响面；
+   - steps：按依赖自底向上拆分 1-5 个清晰步骤，每步列出具体涉及文件（files）和验证检查点（checkpoint）；
+   - adversarial_self_review：做一次简洁的对抗自审，列出 1-3 条最需要警惕的风险/边界（如接口契约、DDL、向后兼容、空值/异常路径）；
+   - questions：仅当存在必须由人拍板的技术路线取舍时提 1-2 个问题并设 verdict="need_human"；若路线明确，questions 留空并设 verdict="pass"，交由人类在方案审批卡一键批准。
+3. **必须调用内置 Gate 工具**：完成后务必调用 ` + "`submit_plan_result`" + ` 提交结构化结果。
+`)
+	case "implement":
+		b.WriteString(`
+### 本节点执行纪律（手术刀式编码实现）
+1. **严格按冻结口径与已批准方案施工**：仅改动任务直接相关的文件，严禁顺手重构无关历史代码；如发现顺带问题但不在范围内，记录在 found_but_untouched 中。
+2. **自测闭环**：修改完成后尽量在工作区运行与本次改动直接相关的测试/编译检查确认无低级错误；提交后平台还会自动运行确定性自检与增量红线扫描。
+3. **按需查经验**：如修改中遇到拿不准的仓库约定，可调用 ` + "`search_knowledge`" + ` / ` + "`read_knowledge`" + ` 查询项目经验。
+4. **必须调用内置 Gate 工具**：完成后务必调用 ` + "`submit_implement_result`" + `，如实填写 summary、changed_files、found_but_untouched（以及如有的话 verifiable_version / experience_entry），verdict 设为 "pass"（仅在确定无法继续时设 "fail"）。
+`)
+	case "review":
+		b.WriteString(`
+### 本节点执行纪律（异构模型独立审查与交付回执）
+1. **严格只读、以实证为准**：严禁修改任何文件；对照上方「当前工作约定 AC 列表」「真实增量 Git Diff」与「确定性机器自检实测报告」进行客观审查，遵循「改善即批准」原则，不吹毛求疵。
+2. **逐条核对 AC（禁止口头放水）**：
+   - ac_coverage 必须覆盖每一条当前 AC：只有在 Diff 或单测结果中有明确证据支撑时才标 status="verified" 并写明具体证据（文件/函数/测试名）；否则诚实标为 "pending_verification" 或 "failed"；
+   - 若发现阻塞性 Bug、遗漏核心 AC、严重安全隐患或破坏性回归：将 verdict 设为 "rework"，并在 blocking_issues 中列出具体文件、行号与修复要求（平台将自动回灌给编码模型修复）；
+   - 若核心改动正确且无阻塞项：将 verdict 设为 "pass"，同时在 manual_confirm_items 列出仍需人工体验或核对的事项。
+3. **必须调用内置 Gate 工具**：完成后务必调用 ` + "`submit_review_result`" + ` 提交结构化审查结果。
+`)
+	default:
+		if node.GateTool != "" {
+			fmt.Fprintf(&b, "完成后必须调用内置 Gate MCP 工具 `%s` 提交结构化结果。\n", node.GateTool)
+		}
 	}
-	if override != "" {
-		fmt.Fprintf(&b, "\n## 本轮人工补充指令 / 变更说明（最高优先级）\n%s\n", override)
+	if in.PromptOverride != "" {
+		fmt.Fprintf(&b, "\n## 本轮人工补充指令 / 返工意见（最高优先级）\n%s\n", in.PromptOverride)
 	}
 	return b.String()
 }
