@@ -23,7 +23,7 @@
 - **前端工作台**：React + TypeScript + Vite（`web/`），开发期独立热更新，构建期通过 `go:embed` 嵌入 Go 单二进制。
 - **领域隔离**：核心领域逻辑放在 `internal/domain`、`internal/workflow`、`internal/runtime`、`internal/knowledge`、`internal/repo`，HTTP/SSE 入口放在 `internal/httpapi`，外部工具集成全部隔离在 `internal/adapter/`。
 - **外部系统去强耦合**：AgentPlatform 自身拥有原生 Task / Workflow / Run / Knowledge 领域；Multica CLI、飞书 CLI 等仅作为 `internal/adapter/` 下的**可选可插拔适配器**（例如 M1 快速验证期临时回写），严禁将其 CLI 协议或私有数据结构渗入核心领域与数据库模型。
-- **宿主机零污染**：调用本机 `codebuddy` / `codex` CLI 时必须隔离运行配置，绝不修改用户宿主机 `~/.codebuddy/settings.json` 或 `~/.codex/config.toml`。
+- **底层执行层复用**：`internal/runtime` 通过极薄接口直接复用 `multica/server/pkg/agent`（27+ 本地 CLI 适配、零宿主机配置污染、MCP 注入与会话续跑），不从零重复手写各家 CLI 协议适配；组织内部自用遵循 Multica License（不对外提供托管 SaaS）。
 
 ## 3. 验证与变更规则
 

@@ -6,7 +6,7 @@
 
 - **语言与交付形态**：Go（核心服务端 + CLI + 内置 Gate MCP + 流式 SSE/WebSocket）+ React / TypeScript / Vite（`web/`，构建产物经 `go:embed` 嵌入单个可执行文件）。
 - **持久化策略**：`internal/repo` 面向接口编程，M1 默认使用 SQLite（单文件零运维，支持 WAL 并发），M3 通过新增 PostgreSQL 仓储实现平滑切换，不改核心业务层。
-- **本地执行层**：直接调用宿主机已认证的 `codebuddy` / `codex` CLI，通过独立临时配置目录隔离运行参数与 MCP 注入，确保宿主机 `~/.codebuddy` 与 `~/.codex` 零变更。
+- **本地执行层**：`internal/runtime` 通过极薄的 `AgentBackend` 接口**直接复用 `multica/server/pkg/agent`**（已支持 `claude`、`codebuddy`、`codex`、`qoder`、`cursor`、`copilot`、`opencode`、`antigravity`、`traecli` 等 27+ 本地 CLI，天然具备零宿主机配置污染、临时 MCP 注入、流式消息、优雅停机、Token 用量与 `ResumeSessionID` 续跑；注意 Multica License 仅限组织内部自用，不对外售卖托管 SaaS）。
 
 ## 2. 目标代码目录结构
 
@@ -18,7 +18,7 @@ AgentPlatform/
 │   ├── domain/               # 纯领域模型：Project, Task, WorkflowTemplate, Run, NodeActivation, NodeAttempt, KnowledgeItem, CheckerProfile
 │   ├── repo/                 # 仓储接口 + sqlite 实现（预留 postgres 实现目录）
 │   ├── workflow/             # 核心编排引擎：DAG 调度、单节点灵活重试、条件分支（含 skipped 收敛）、动态扇出接口、HumanGate 挂起唤醒
-│   ├── runtime/              # 本地执行原语：ModelAlias 解析、CodeBuddy/Codex CLI 适配、Built-in Gate MCP 托管、流式事件采集、worktree 管理
+│   ├── runtime/              # 本地执行原语：ModelAlias 解析、薄包装复用 multica/server/pkg/agent（27+ CLI）、Built-in Gate MCP 托管、流式事件采集、worktree 管理
 │   ├── checker/              # 分仓确定性检查执行器（编译/单测/Lint/增量 diff 红线）与结构化 DeliveryReceipt 汇总
 │   ├── knowledge/            # 知识飞轮：前置强注入检索、ContextReceipt、交付后轻量蒸馏、TTL 与 knowledge_feedback 衰减
 │   ├── adapter/              # 可插拔外部适配器（tracker/multica_cli 仅作 M1 可选桥接；后续可扩展标准 HTTP/Webhook/Git/飞书）
@@ -63,15 +63,15 @@ AgentPlatform/
 
 让强模型（方案设计 / 异构交叉 Review）与快模型（需求访谈 / 知识蒸馏 / 常规实现）随时可一键切换与对照，不把具体模型名硬编码在流程定义里。
 
-## 4. 底层单节点执行原语（吸收 LoopForge S1 实证）
+## 4. 底层单节点执行原语（复用 `multica/pkg/agent` + 内置 Gate MCP）
 
-1. **内置 Gate MCP（`agentplatform gate-mcp`）**：
-   - 作为同二进制子命令随 Agent 节点自动挂载，暴露强 Schema 工具（如 `submit_clarify_result`、`submit_plan_result`、`submit_review_result`、`submit_distill_result`）；
-   - 节点退出时若未收到结构化 Gate 提交，引擎自动复用本次 `session_id` 发起同会话续跑追讨，避免纯 Prompt JSON 截断/漂移导致的流程失败。
-2. **本机 CLI 零污染适配**：
-   - **CodeBuddy CLI**：隔离临时配置与 MCP 文件，流式解析 `stream-json` 工具轨迹与思考过程；
-   - **Codex CLI**：自动附加 `-c mcp_servers.<id>.default_tools_approval_mode="approve"` 放行内置 Gate MCP，通过 `workspace-write` 限制写入范围在目标工作目录内；
-   - 任何时候绝不修改用户宿主机全局配置文件，支持进程组优雅停机与凭证脱敏。
+1. **多宿主本地执行后端（直接复用 `multica/server/pkg/agent`，不重复造轮子）**：
+   - `internal/runtime` 定义极薄的内部 `AgentBackend` 接口，底层直接复用/封装 `multica/server/pkg/agent` 提供的统一 `Backend.Execute(ctx, prompt, opts) (*Session, error)`；
+   - 直接继承其已验证的 27+ 本地 CLI 适配能力（`claude`、`codebuddy`、`codex`、`qoder`、`cursor`、`antigravity`、`traecli` 等）、零宿主机配置污染（临时 `--mcp-config` / 隔离 `$CODEX_HOME/config.toml`）、无头卡死工具屏蔽、进程组优雅停机、流式事件与原生用量统计；
+   - 不在 `AgentPlatform` 内重复手写各家 CLI 的协议解析代码。
+2. **内置 Gate MCP（`agentplatform gate-mcp`）**：
+   - 作为同二进制子命令，通过 `ExecOptions.McpConfig` 注入到 Agent 节点运行环境中，暴露强 Schema 工具（如 `submit_clarify_result`、`submit_plan_result`、`submit_review_result`、`submit_distill_result`）；
+   - 节点退出时若未收到结构化 Gate 提交，引擎直接复用 `ExecOptions.ResumeSessionID` 发起同会话续跑追讨，避免纯 Prompt JSON 截断/漂移导致的流程失败。
 3. **本机目录与 Worktree 直连**：
    - 支持直接作用于本机已有目录，或自动基于当前分支创建轻量 `git worktree`；前端直接显示绝对目录路径与分支名，开发者随时可在 IDE 中打开手改，改动自动被后续节点与 Checker 感知。
 
