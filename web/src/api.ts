@@ -63,6 +63,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ answers, addAcs }),
     }),
+  updateAgreement: (
+    taskId: string,
+    body: {
+      summary?: string
+      addAcs?: Partial<AcceptanceCriterion>[]
+    },
+  ) =>
+    req<Task>(`/api/tasks/${encodeURIComponent(taskId)}/agreement`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   decideAcceptance: (
     taskId: string,
     body: {
