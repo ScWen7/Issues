@@ -1,6 +1,11 @@
 .tmp/
+.agentplatform/
+*.db
+*.db-shm
+*.db-wal
 .DS_Store
 node_modules/
+web/dist/
 dist/
 build/
 .env

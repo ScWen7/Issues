@@ -1,8 +1,8 @@
 # 上游底座实测与端到端实践吸收（2026-11-25）
 
 - 记录日期：2026-11-25
-- 服务设计：[S1 本地端到端闭环最小执行引擎](../architecture/s1-local-runner-mvp.md) · [首期最小纵向闭环](../architecture/mvp-vertical-slice.md)
-- 说明：汇总 2026-11-23 至 2026-11-25 对 LoopForge 本机直跑闭环（S1 真机验证）、TeamAI、Multica 源码实测，以及外部端到端 AI 研发实战案例（OK 平台九阶段与知识飞轮）的关键结论，作为 AgentPlatform 放弃“魔改全量 LoopForge”、转向“极轻本地单进程内核（CLI + 本地单页 Web）+ 复用 Multica”的决策证据。
+- 服务设计：[01 产品定位与工程不变量](../architecture/01-product-and-invariants.md) · [02 系统架构与模块蓝图](../architecture/02-system-architecture.md) · [03 里程碑路线与当前 M1 目标](../architecture/03-roadmap.md)
+- 说明：汇总 2026-11-23 至 2026-11-25 对 LoopForge 本机直跑闭环（S1 真机验证）、TeamAI、Multica 源码实测，以及外部端到端 AI 研发实战案例（OK 平台九阶段与知识飞轮）的关键结论，作为 AgentPlatform 确立“自主可演进 Go + SQLite/PG + React/TS 内核、去 Multica CLI 长期强耦合、不以全量 LoopForge 作总底座”的决策证据。
 
 ---
 
@@ -42,11 +42,11 @@
    - `aliases.yaml`（`strong / fast` 等别名）+ 多层级覆盖清晰优雅；支持单节点灵活重试、条件分支、清晰 YAML 接口与独立 git worktree；
    - 但实战中暴露执行层不可靠：依赖 Prompt 写 JSON 封套交接易被 Schema 裁剪、无头 CLI 黑盒难以观测过程、部分审批恢复路径存在断裂。
 
-结论：**不把任何单一上游当作全能黑盒**——协作主线复用 Multica，编排语义与模型配置借鉴 TeamAI，单节点确定性执行原语（Built-in Gate MCP + 本机 CLI 流式适配）吸收 LoopForge S1 实证。
+结论：**不把任何单一上游当作全能黑盒，也不把核心控制面长期绑定在外部 CLI 上**——借鉴 Multica 的轻量流程模板心智（Multica CLI 仅在 M1 作为可选外部桥接适配器，长期演进为自主原生 Task/Workflow 与标准 API/Webhook 集成）、借鉴 TeamAI 的编排语义与模型别名、吸收 LoopForge S1 实证的单节点确定性执行原语（Built-in Gate MCP + 本机 CLI 流式适配）。
 
 ---
 
-## 3. 端到端研发实践（OK 平台案例）对 S1 的直接补强
+## 3. 端到端研发实践（OK 平台案例）对 M1 的直接补强
 
 2026 年公开的腾讯 OK 平台端到端研发实践（254 条需求中 172 条端到端自动完成、51% 在 2 小时内完成、547 条知识资产）从生产数据侧面印证了 AgentPlatform“双飞轮 + 门禁前置”的核心假设，并提供了可直接装入 S1 的 5 条实操纪律：
 
@@ -60,4 +60,4 @@
 
 ## 4. 下一步实证计划
 
-基于以上全部证据，S1 在 `/Users/scwen/AgentPlatform` 落地极轻本地单进程引擎（CLI + 本地单页 Web UI），并以 `/Users/scwen/ReportExcel`（ReportHub）作为首次真实测验靶子，跑通 5 步闭环（`clarify → plan → implement → review → distill`）并回写 Multica 测试 Issue。具体设计与验收标准见 [S1 本地端到端闭环最小执行引擎](../architecture/s1-local-runner-mvp.md)。
+基于以上全部证据，M1 在 `/Users/scwen/AgentPlatform` 按长期可演进的 Go + SQLite/PG + React/TS 架构落地本地端到端可观测内核，并以 `/Users/scwen/ReportExcel`（ReportHub）作为首次真实测验靶子，跑通 5 步闭环（`clarify → plan → implement → review → distill`）。具体架构与验收标准见 [02 系统架构与模块蓝图](../architecture/02-system-architecture.md) 与 [03 里程碑路线与当前 M1 目标](../architecture/03-roadmap.md)。

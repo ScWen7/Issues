@@ -1,7 +1,7 @@
 # S0 · 现有底座通道核验与试点项目只读基线盘点
 
 - 核验日期：2026-11-19
-- 对应切片：[首期最小纵向闭环（MVP Vertical Slice）](../architecture/mvp-vertical-slice.md) · S0 / P0
+- 对应主线：[03 里程碑路线与当前 M1 目标](../architecture/03-roadmap.md)（历史归档切片见 [mvp-vertical-slice.md](../archive/architecture/mvp-vertical-slice.md)）
 - 核验边界：全程只读探查，不修改外部服务端状态、不改动试点项目任何文件；敏感凭据、账号与主机地址均已脱敏。
 
 ---

@@ -1,10 +1,32 @@
-# AgentPlatform 仓库维护
+# AGENTS.md
 
-`master` 是发布产品设计的默认分支。从 [README](README.md) 进入[架构总览](docs/architecture/overview.md)，按问题找到负责的专题。对象关系在 [核心对象模型](docs/architecture/core-object-model.md) 维护，生命周期和事件语义在 [统一生命周期、状态机与事件模型](docs/architecture/lifecycle-state-event-model.md) 维护，并发写入、结果消费和恢复规则在 [核心协作一致性与并发控制模型](docs/architecture/core-consistency-concurrency.md) 维护，跨层业务契约在 [跨层业务契约与协作协议](docs/architecture/cross-layer-contracts.md) 维护；术语在 [CONTEXT.md](CONTEXT.md) 维护，Multica 固定版本的覆盖范围见[底座能力与边界](docs/architecture/governance-baseline.md)。
+本文件面向在 `AgentPlatform` 仓库内工作的 AI Agent 与人类贡献者。
 
-- 直接更新定义该行为的正文。写清谁在什么情形下可以采取什么行动、结果记录在哪里、谁能接着工作。总览只维护跨专题关系；其他文档引用原定义。
-- 设计与实现以架构总览和对应专题的通用规则为准。案例专用的人名、业务术语、样本数据、演练流程及期望输出随研究或测试材料维护。研究材料用于解释证据与适用边界。系统字段、角色、默认流程、必填项和完成条件须能追溯到正式设计或实际项目配置。
-- 提出产品扩展时，先对照 Multica 的实际入口、配置、源码或测试，说明哪个成员的具体工作仍缺支持。已有机制直接沿用。团队资料与代码说明根据工作需要接入。
-- 产品设计放在 `docs/architecture/`。带版本的源码观察、实验方法和结果放在 `docs/research/`，复跑工具和原始回执分别归 `prototypes/` 与 `artifacts/`。用例标明假设。能力覆盖按实际入口记录，缺少回执的字段标为未知。
-- 工作从最新 `master` 开始。需要分支时围绕一项具体改动使用短期分支，合回后核对全部独有提交和打开的 PR，再清理分支。已经发布的方案就地维护，讨论和修订过程由 Git 或 PR 记录。
-- 修改名称、路径或标题时同步检查引用。运行 `python3 .github/scripts/check_design_links.py` 检查仓库内的链接和设计入口。合入前核对专题间的对象含义，以及源码或实验引用的版本。
+## 1. 权威设计入口（防跑偏规则）
+
+当前仓库**仅以下文档为生效基线**，严禁以 `docs/archive/` 中的历史约束（如旧版 `VS0–VS5`、`D5–D11`、`E0–E4`、“禁止自建执行内核 / 一切 Run 归 Multica”等）推导或限制当前实现：
+
+- [README.md](README.md)：项目总览与目录入口
+- [CONTEXT.md](CONTEXT.md)：代码级核心术语
+- [docs/architecture/01-product-and-invariants.md](docs/architecture/01-product-and-invariants.md)：产品定位、双飞轮与不可动摇的工程不变量
+- [docs/architecture/02-system-architecture.md](docs/architecture/02-system-architecture.md)：长期可演进的系统架构、技术栈与模块边界
+- [docs/architecture/03-roadmap.md](docs/architecture/03-roadmap.md)：统一里程碑路线（`M0 → M1 → M2 → M3`）与当前 M1 验收标准
+
+`docs/research/` 仅保留当前在用的实证基线（试点项目盘点、上游实测结论），用于支撑设计决策，不替代架构契约。
+
+## 2. 长期技术栈与工程纪律
+
+绝不为早期验证编写“后期必须推翻重写”的一次性玩具架构；所有代码按长期可演进底座组织：
+
+- **核心后端与编排执行引擎**：Go（单进程启动、单二进制分发、内置 Gate MCP 与流式事件总线）。
+- **持久化存储**：领域仓储接口抽象（`internal/repo`），默认 SQLite（零依赖单文件），保持 SQL 与模型可平滑切换 PostgreSQL。
+- **前端工作台**：React + TypeScript + Vite（`web/`），开发期独立热更新，构建期通过 `go:embed` 嵌入 Go 单二进制。
+- **领域隔离**：核心领域逻辑放在 `internal/domain`、`internal/workflow`、`internal/runtime`、`internal/knowledge`、`internal/repo`，HTTP/SSE 入口放在 `internal/httpapi`，外部工具集成全部隔离在 `internal/adapter/`。
+- **外部系统去强耦合**：AgentPlatform 自身拥有原生 Task / Workflow / Run / Knowledge 领域；Multica CLI、飞书 CLI 等仅作为 `internal/adapter/` 下的**可选可插拔适配器**（例如 M1 快速验证期临时回写），严禁将其 CLI 协议或私有数据结构渗入核心领域与数据库模型。
+- **宿主机零污染**：调用本机 `codebuddy` / `codex` CLI 时必须隔离运行配置，绝不修改用户宿主机 `~/.codebuddy/settings.json` 或 `~/.codex/config.toml`。
+
+## 3. 验证与变更规则
+
+- 写代码前先对齐目标模块边界与接口契约，优先按垂直切片交付可运行、可观测的功能。
+- 不做形式化文档仪式（已移除 `check_design_links.py` 等文档强检脚本）；质量验证以真实的 `go test ./...`、前端构建/测试和端到端实测为准。
+- 不向仓库提交任何密钥、Token、个人账号或私有内网敏感数据。
