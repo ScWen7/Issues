@@ -12,7 +12,7 @@
 - [docs/architecture/02-system-architecture.md](docs/architecture/02-system-architecture.md)：长期可演进的系统架构、技术栈与模块边界
 - [docs/architecture/03-roadmap.md](docs/architecture/03-roadmap.md)：统一里程碑路线（`M0 → M1 → M2 → M3`）与当前 M1 验收标准
 
-`docs/research/` 仅保留当前在用的实证基线（试点项目盘点、上游实测结论），用于支撑设计决策，不替代架构契约。
+`docs/research/` 仅保留当前在用的实证基线（试点项目盘点、上游实测结论、以及从历史 78 份归档调研中浓缩出的 [empirical-evidence-digest.md](docs/research/empirical-evidence-digest.md) 工程避坑清单），用于支撑设计决策与规避已知反例，不替代上述 3 份架构契约。
 
 ## 2. 长期技术栈与工程纪律
 

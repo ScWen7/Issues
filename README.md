@@ -20,5 +20,5 @@ AgentPlatform 是一个面向研发团队的 **本地优先、可平滑演进为
 
 辅助材料：
 - [核心术语表](CONTEXT.md) · [开发规范](AGENTS.md)
-- 当前在用实证：[试点项目只读基线（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与端到端实践吸收](docs/research/upstream-runtime-and-e2e-findings.md)
+- 当前在用实证：[试点项目只读基线（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与端到端实践吸收](docs/research/upstream-runtime-and-e2e-findings.md) · [历史 78 份深度调研实证精华（工程避坑）](docs/research/empirical-evidence-digest.md)
 - 历史演进归档：[docs/archive/](docs/archive/README.md)（仅供查阅历史脉络，不再约束当前实现）
