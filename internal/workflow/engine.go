@@ -358,17 +358,29 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 		e.hub.Publish(ev)
 	}
 
-	// Forced knowledge pre-injection on clarify & plan nodes.
+	// Triggered progressive knowledge recall on clarify & plan nodes (bounded budget; 0 hits -> silent).
 	var injectedSection string
 	if e.knowledge != nil && (nodeSpec.Kind == "clarify" || nodeSpec.Kind == "plan") {
-		bundle, err := e.knowledge.PrepareInjection(ctx, proj.ID, "", nil, task.ID, run.ID, attempt.ID, nodeSpec.Key)
+		queryText := strings.TrimSpace(task.Title + "\n" + task.BusinessSymptom + "\n" + in.PromptOverride)
+		bundle, err := e.knowledge.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
+			ProjectID: proj.ID,
+			QueryText: queryText,
+			TaskID:    task.ID,
+			RunID:     run.ID,
+			AttemptID: attempt.ID,
+			NodeKey:   nodeSpec.Key,
+		})
 		if err == nil {
 			injectedSection = bundle.PromptSection
+			msg := "本轮未命中特定项目经验（已静音，未额外注入上下文）"
+			if len(bundle.Receipt.InjectedItems) > 0 {
+				msg = fmt.Sprintf("按触发条件命中并注入 %d 条相关经验（已写入 ContextReceipt）", len(bundle.Receipt.InjectedItems))
+			}
 			emitSystem(attempt.ID, map[string]any{
 				"event":         "knowledge_injected",
 				"nodeKey":       nodeSpec.Key,
 				"injectedCount": len(bundle.Receipt.InjectedItems),
-				"message":       fmt.Sprintf("已前置强注入 %d 条项目知识并写入 ContextReceipt", len(bundle.Receipt.InjectedItems)),
+				"message":       msg,
 			})
 		}
 	}
@@ -378,6 +390,7 @@ func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.N
 
 	execRes, execErr := e.executor.Execute(ctx, runtime.ExecuteRequest{
 		AttemptID:      attempt.ID,
+		ProjectID:      proj.ID,
 		WorkspacePath:  act.WorkspacePath,
 		Model:          resolved.Spec,
 		Prompt:         prompt,
@@ -576,17 +589,19 @@ func (e *Engine) RetryNode(ctx context.Context, in RetryNodeInput) (domain.NodeA
 // UpdateAgreementInput modifies a Task's frozen WorkAgreement, bumping agreementVersion
 // and automatically marking prior attempts and DeliveryReceipts as stale.
 type UpdateAgreementInput struct {
-	TaskID          string                       `json:"taskId"`
-	Summary         string                       `json:"summary,omitempty"`
-	AddACs          []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
-	ReplaceACs      []domain.AcceptanceCriterion `json:"replaceAcs,omitempty"`
-	ConfirmAllACs   bool                         `json:"confirmAllAcs,omitempty"`
-	AddDecisions    []domain.DecisionRecord      `json:"addDecisions,omitempty"`
-	Scope           []string                     `json:"scope,omitempty"`
-	OutOfScope      []string                     `json:"outOfScope,omitempty"`
-	UpstreamSamples []string                     `json:"upstreamSamples,omitempty"`
-	SourceNodeKey   string                       `json:"-"`
-	SourceAttemptID string                       `json:"-"`
+	TaskID             string                       `json:"taskId"`
+	Summary            string                       `json:"summary,omitempty"`
+	AddACs             []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
+	ReplaceACs         []domain.AcceptanceCriterion `json:"replaceAcs,omitempty"`
+	ConfirmAllACs      bool                         `json:"confirmAllAcs,omitempty"`
+	ConfirmOriginalACs bool                         `json:"confirmOriginalAcs,omitempty"`
+	ConfirmedACIDs     []string                     `json:"confirmedAcIds,omitempty"`
+	AddDecisions       []domain.DecisionRecord      `json:"addDecisions,omitempty"`
+	Scope              []string                     `json:"scope,omitempty"`
+	OutOfScope         []string                     `json:"outOfScope,omitempty"`
+	UpstreamSamples    []string                     `json:"upstreamSamples,omitempty"`
+	SourceNodeKey      string                       `json:"-"`
+	SourceAttemptID    string                       `json:"-"`
 }
 
 // UpdateAgreement bumps Task.AgreementVersion and marks stale attempts & delivery receipts
@@ -630,6 +645,24 @@ func (e *Engine) UpdateAgreement(ctx context.Context, in UpdateAgreementInput) (
 		for i := range task.Agreement.ACs {
 			task.Agreement.ACs[i].Confirmed = true
 			task.Agreement.ACs[i].UpdatedInVersion = nextVersion
+		}
+	} else if len(in.ConfirmedACIDs) > 0 {
+		confirmedSet := make(map[string]bool, len(in.ConfirmedACIDs))
+		for _, id := range in.ConfirmedACIDs {
+			confirmedSet[id] = true
+		}
+		for i := range task.Agreement.ACs {
+			if confirmedSet[task.Agreement.ACs[i].ID] {
+				task.Agreement.ACs[i].Confirmed = true
+				task.Agreement.ACs[i].UpdatedInVersion = nextVersion
+			}
+		}
+	} else if in.ConfirmOriginalACs {
+		for i := range task.Agreement.ACs {
+			if task.Agreement.ACs[i].Source != "inferred" {
+				task.Agreement.ACs[i].Confirmed = true
+				task.Agreement.ACs[i].UpdatedInVersion = nextVersion
+			}
 		}
 	}
 	for _, ac := range in.AddACs {
@@ -714,9 +747,10 @@ func (e *Engine) UpdateAgreement(ctx context.Context, in UpdateAgreementInput) (
 
 // ResolveHumanGateInput submits human answers to a pending DecisionCard.
 type ResolveHumanGateInput struct {
-	GateID  string                       `json:"gateId"`
-	Answers map[string]string            `json:"answers"`
-	AddACs  []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
+	GateID         string                       `json:"gateId"`
+	Answers        map[string]string            `json:"answers"`
+	AddACs         []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
+	ConfirmedACIDs []string                     `json:"confirmedAcIds,omitempty"`
 }
 
 // ResolveHumanGate records human answers, freezes them into Task.Agreement (bumping AgreementVersion),
@@ -756,14 +790,15 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 	}
 
 	var newAgreementVersion int
-	if gate.ResolvesAgreement || len(in.AddACs) > 0 || len(decisions) > 0 {
+	if gate.ResolvesAgreement || len(in.AddACs) > 0 || len(decisions) > 0 || len(in.ConfirmedACIDs) > 0 {
 		updatedTask, err := e.UpdateAgreement(ctx, UpdateAgreementInput{
-			TaskID:          gate.TaskID,
-			AddACs:          in.AddACs,
-			AddDecisions:    decisions,
-			ConfirmAllACs:   true,
-			SourceNodeKey:   gate.NodeKey,
-			SourceAttemptID: gate.AttemptID,
+			TaskID:             gate.TaskID,
+			AddACs:             in.AddACs,
+			AddDecisions:       decisions,
+			ConfirmedACIDs:     in.ConfirmedACIDs,
+			ConfirmOriginalACs: len(in.ConfirmedACIDs) == 0,
+			SourceNodeKey:      gate.NodeKey,
+			SourceAttemptID:    gate.AttemptID,
 		})
 		if err != nil {
 			return domain.HumanGate{}, err
@@ -1079,14 +1114,14 @@ func buildNodePrompt(task domain.Task, node domain.WorkflowNodeSpec, knowledgeSe
 	if node.Kind == "clarify" {
 		b.WriteString(`
 ### 本节点执行纪律（只读需求澄清）
-1. **严格只读**：本节点严禁修改、新建或删除工作目录中的任何文件；你只需按需快速查看少量关键目录或文件核对架构与现状，不要全仓慢速地毯式扫描。
-2. **前置知识核对**：请结合上方平台前置强注入的项目知识（如上游响应样例先行、CORS 归属、WASM MIME、Vite 7.x 兼容等）识别隐性风险；若发现某条注入知识与当前代码冲突，请在 knowledge_feedback 中上报。
-3. **三段式澄清输出**：
-   - restatement：用清晰大白话复述你对业务现象和目标的核心理解；
-   - acs：拆出简洁、可验证的验收标准，区分原文依据（source="original"）与推断待确认（source="inferred"）；
-   - inferred_assumptions & upstream_samples：显式列出待确认假设以及需要业务/上游提供的真实样例；
-   - questions：把需要人类拍板的边界、取舍或样例诉求整理为 2-4 个结构化问题（优先使用 kind="choice" 并给出 2-4 个清晰 options 和 recommended，必要时补充 1 个 kind="open"）。
-4. **必须调用内置 Gate 工具**：请务必调用内置 MCP 工具 ` + "`submit_clarify_result`" + ` 提交结构化结果（若存在需要人拍板的问题，verdict 设为 "need_human"；若已全部拍板清晰则设为 "pass"），切勿仅以纯文本结束。
+1. **严格只读**：本节点严禁修改、新建或删除工作目录中的任何文件；仅按需快速查看少量关键目录或文件核对现状，不做全仓地毯式扫描。
+2. **按需查阅项目经验**：若上方命中了相关项目经验，请优先核对；如需查阅更多历史经验，可按需调用内置 ` + "`search_knowledge`" + ` / ` + "`read_knowledge`" + ` 工具；若发现某条经验过时或与代码冲突，请在 knowledge_feedback 中上报。
+3. **口径草案优先、区分「业务决策」与「客观事实」**：
+   - restatement：用清晰大白话复述核心目标与范围；
+   - acs：给出简洁、可验证的验收标准草案，严格区分原文依据（source="original"）与你的推断待确认项（source="inferred"）；
+   - inferred_assumptions & upstream_samples：显式列出待确认假设，以及仍缺失的客观材料（如真实报文、错误现场、目标配置等）；
+   - questions：**不要为了凑数提问**。如果需求已经足够清晰，questions 可以为空数组 [] 并直接设置 verdict="pass"；仅当存在真正影响业务后果的取舍时提出 1-3 个问题（仅在选项有限互斥时用 kind="choice"，否则用 kind="open"）；若缺失客观事实/样例，请用 kind="open" 索取脱敏材料，不要逼迫业务方用选择题盲猜事实。
+4. **必须调用内置 Gate 工具**：请务必调用内置 MCP 工具 ` + "`submit_clarify_result`" + ` 提交结构化结果（若存在需要人确认或补充材料的问题，verdict 设为 "need_human"；若无须追问则设为 "pass"），切勿仅以纯文本结束。
 `)
 	} else if node.GateTool != "" {
 		fmt.Fprintf(&b, "完成后必须调用内置 Gate MCP 工具 `%s` 提交结构化结果。\n", node.GateTool)

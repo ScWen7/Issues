@@ -41,6 +41,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	kSvc := knowledge.NewService(store)
 	_, err = kSvc.CreateItem(ctx, domain.KnowledgeItem{
 		ProjectID:      proj.ID,
+		Tags:           []string{"上游", "分页"},
 		Kind:           domain.KnowledgeKindPitfall,
 		Title:          "上游响应样例先行",
 		Content:        "开工前必须确认上游响应 data 字段是数组还是对象",
@@ -318,6 +319,15 @@ func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	taskV2, _ := store.GetTask(ctx, created.Task.ID)
 	if taskV2.AgreementVersion != 2 || len(taskV2.Agreement.Decisions) != 1 || len(taskV2.Agreement.ACs) != 3 {
 		t.Fatalf("expected agreement v2 with 1 decision and 3 ACs, got %+v", taskV2)
+	}
+	// AC-1 (original) is confirmed, AC-2 (inferred) must NOT be silently auto-confirmed!
+	for _, ac := range taskV2.Agreement.ACs {
+		if ac.ID == "AC-1" && !ac.Confirmed {
+			t.Fatalf("expected original AC-1 to be confirmed")
+		}
+		if ac.ID == "AC-2" && ac.Confirmed {
+			t.Fatalf("expected inferred AC-2 NOT to be silently auto-confirmed without explicit confirmedAcIds")
+		}
 	}
 	att1After, err := store.GetNodeAttempt(ctx, att1.ID)
 	if err != nil {

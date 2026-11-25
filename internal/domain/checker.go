@@ -66,14 +66,18 @@ type DiffFinding struct {
 	Message  string           `json:"message"`
 }
 
-// CheckerReport aggregates command and diff redline results for a commit.
+// CheckerReport aggregates command and diff redline results for a commit range.
 type CheckerReport struct {
 	ProfileID          string                 `json:"profileId"`
-	HeadCommit         string                 `json:"headCommit,omitempty"`
 	BaseRef            string                 `json:"baseRef,omitempty"`
+	BaseCommit         string                 `json:"baseCommit,omitempty"`
+	HeadCommit         string                 `json:"headCommit,omitempty"`
+	DiffScanned        bool                   `json:"diffScanned"`
+	DiffError          string                 `json:"diffError,omitempty"`
 	Passed             bool                   `json:"passed"`
 	CommandResults     []CheckerCommandResult `json:"commandResults,omitempty"`
 	DiffFindings       []DiffFinding          `json:"diffFindings,omitempty"`
 	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`
+	SkippedChecks      []string               `json:"skippedChecks,omitempty"`
 	RanAt              time.Time              `json:"ranAt"`
 }

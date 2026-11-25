@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/bootstrap"
+	"github.com/ScWen7/AgentPlatform/internal/checker"
+	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/httpapi"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo/sqlite"
@@ -34,6 +37,8 @@ func main() {
 		err = runServe(os.Args[2:])
 	case "gate-mcp":
 		err = runGateMCP(os.Args[2:])
+	case "check":
+		err = runCheck(os.Args[2:])
 	case "run":
 		err = runCLI(os.Args[2:])
 	case "version", "-v", "--version":
@@ -59,7 +64,8 @@ func printUsage() {
 
 Usage:
   agentplatform serve [flags]      Start HTTP API, SSE bus, and embedded Web UI
-  agentplatform gate-mcp [flags]   Run built-in Gate MCP JSON-RPC server over stdio
+  agentplatform check [flags]      Run deterministic checks & incremental diff redlines, printing receipt
+  agentplatform gate-mcp [flags]   Run built-in Gate & Knowledge MCP JSON-RPC server over stdio
   agentplatform run [flags]        Create and start a Task/Run from CLI
   agentplatform version            Print version`)
 }
@@ -93,7 +99,9 @@ func runServe(args []string) error {
 	case "mock":
 		execImpl = &runtime.MockExecutor{}
 	default:
-		execImpl = runtime.NewGateEnforcingExecutor(runtime.NewMulticaAgentBackend(slog.Default()), "")
+		ge := runtime.NewGateEnforcingExecutor(runtime.NewMulticaAgentBackend(slog.Default()), "")
+		ge.DBPath = *dbPath
+		execImpl = ge
 	}
 
 	knowledgeSvc := knowledge.NewService(store)
@@ -133,10 +141,56 @@ func runServe(args []string) error {
 	return nil
 }
 
+type sqliteKnowledgeReader struct {
+	svc       *knowledge.Service
+	projectID string
+}
+
+func (r *sqliteKnowledgeReader) Search(ctx context.Context, query string, limit int) ([]runtime.KnowledgeSummary, error) {
+	items, err := r.svc.SearchItems(ctx, r.projectID, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]runtime.KnowledgeSummary, 0, len(items))
+	for _, it := range items {
+		out = append(out, runtime.KnowledgeSummary{
+			ID:             it.ID,
+			Title:          it.Title,
+			Kind:           string(it.Kind),
+			Repo:           it.Repo,
+			Tags:           it.Tags,
+			EvidenceAnchor: it.EvidenceAnchor,
+			Version:        it.Version,
+		})
+	}
+	return out, nil
+}
+
+func (r *sqliteKnowledgeReader) Read(ctx context.Context, id string) (runtime.KnowledgeDetail, error) {
+	it, err := r.svc.GetItem(ctx, id)
+	if err != nil {
+		return runtime.KnowledgeDetail{}, err
+	}
+	return runtime.KnowledgeDetail{
+		KnowledgeSummary: runtime.KnowledgeSummary{
+			ID:             it.ID,
+			Title:          it.Title,
+			Kind:           string(it.Kind),
+			Repo:           it.Repo,
+			Tags:           it.Tags,
+			EvidenceAnchor: it.EvidenceAnchor,
+			Version:        it.Version,
+		},
+		Content: it.Content,
+	}, nil
+}
+
 func runGateMCP(args []string) error {
 	fs := flag.NewFlagSet("gate-mcp", flag.ExitOnError)
 	tool := fs.String("tool", "", "Restrict MCP server to a single gate tool name")
 	output := fs.String("output", "", "File path where validated GateSubmission JSON is persisted")
+	dbPath := fs.String("db", "", "Optional SQLite path to enable on-demand search_knowledge/read_knowledge tools")
+	projectID := fs.String("project", "", "Optional Project ID scoping knowledge lookup")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -145,7 +199,65 @@ func runGateMCP(args []string) error {
 	defer stop()
 
 	mcp := runtime.NewGateMCPServer(*tool, *output)
+	if *dbPath != "" {
+		store, err := sqlite.Open(ctx, *dbPath)
+		if err == nil {
+			defer store.Close()
+			mcp.Knowledge = &sqliteKnowledgeReader{
+				svc:       knowledge.NewService(store),
+				projectID: *projectID,
+			}
+		}
+	}
 	return mcp.ServeStdio(ctx, os.Stdin, os.Stdout)
+}
+
+func runCheck(args []string) error {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	dir := fs.String("dir", ".", "Target git repository workspace path")
+	baseRef := fs.String("base", "", "Explicit base git ref/commit (default: auto merge-base or HEAD)")
+	profileArg := fs.String("profile", "reporthub", "Checker profile: reporthub or path to checker YAML file")
+	format := fs.String("format", "markdown", "Output format: markdown | json")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var (
+		profile domain.CheckerProfile
+		err     error
+	)
+	if *profileArg == "" || *profileArg == "reporthub" {
+		profile = checker.ReportHubDefaultProfile("reporthub")
+	} else {
+		profile, err = checker.LoadProfileYAML(*profileArg)
+		if err != nil {
+			return err
+		}
+	}
+	if *baseRef != "" {
+		profile.BaseRef = *baseRef
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	report, err := checker.RunProfile(ctx, *dir, profile)
+	if err != nil {
+		return err
+	}
+
+	if *format == "json" {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+	} else {
+		fmt.Print(checker.FormatReceiptMarkdown(report))
+	}
+
+	if !report.Passed {
+		return fmt.Errorf("checker failed (see report above)")
+	}
+	return nil
 }
 
 func runCLI(args []string) error {

@@ -73,7 +73,7 @@ export function ComposeView({
               <span>只读分析目录：{project.repoPath}</span>
               <span>·</span>
               <button type="button" className="link-btn" onClick={onOpenKnowledge}>
-                开工自动强注入 {activeKnowledgeCount} 条项目避坑知识
+                按需知识库已就绪（{activeKnowledgeCount} 条，仅命中时注入）
               </button>
             </>
           ) : (

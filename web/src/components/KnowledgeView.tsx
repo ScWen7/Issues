@@ -11,7 +11,7 @@ interface KnowledgeViewProps {
 function statusBadge(status: string): { label: string; tone: string } {
   switch (status) {
     case 'active':
-      return { label: '生效中（自动强注入）', tone: 'success' }
+      return { label: '生效中（按需触发）', tone: 'success' }
     case 'candidate':
       return { label: '待采纳候选', tone: 'warning' }
     case 'needs_review':
@@ -54,7 +54,7 @@ export function KnowledgeView({
           {projectName ? `${projectName} · 团队知识库` : '团队知识库'}
         </h1>
         <p className="muted" style={{ marginTop: 4 }}>
-          开工前由平台主动前置强注入到 AI 上下文并留存 ContextReceipt；若发现某条知识已过时，可一键标为待复核停止注入。
+          按任务需求词与改动路径精准触发（未命中时静音不浪费上下文，并支持 Agent 按需调用 read_knowledge 展开全文）；发现过时可一键标为待复核。
         </p>
       </div>
 

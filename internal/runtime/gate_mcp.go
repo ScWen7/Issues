@@ -188,6 +188,29 @@ func knowledgeFeedbackSchema() map[string]any {
 	}
 }
 
+// KnowledgeReader enables progressive on-demand knowledge lookup through the built-in MCP server.
+type KnowledgeReader interface {
+	Search(ctx context.Context, query string, limit int) ([]KnowledgeSummary, error)
+	Read(ctx context.Context, id string) (KnowledgeDetail, error)
+}
+
+// KnowledgeSummary is a compact 1-line index entry returned by search_knowledge.
+type KnowledgeSummary struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Kind           string   `json:"kind"`
+	Repo           string   `json:"repo,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	EvidenceAnchor string   `json:"evidenceAnchor,omitempty"`
+	Version        int      `json:"version"`
+}
+
+// KnowledgeDetail is the full knowledge entry returned on demand by read_knowledge.
+type KnowledgeDetail struct {
+	KnowledgeSummary
+	Content string `json:"content"`
+}
+
 // GateMCPServer serves newline-delimited JSON-RPC 2.0 MCP requests over stdio.
 // When a tool call is validated, it writes the GateSubmission to OutputPath (if set)
 // and invokes OnSubmit (if set).
@@ -195,6 +218,7 @@ type GateMCPServer struct {
 	AllowedTool string // optional: restrict to the active node's gate tool
 	OutputPath  string
 	OnSubmit    func(GateSubmission) error
+	Knowledge   KnowledgeReader
 	tools       map[string]GateToolDefinition
 }
 
@@ -211,6 +235,33 @@ func NewGateMCPServer(allowedTool, outputPath string) *GateMCPServer {
 		AllowedTool: allowedTool,
 		OutputPath:  outputPath,
 		tools:       m,
+	}
+}
+
+func knowledgeMCPTools() []GateToolDefinition {
+	return []GateToolDefinition{
+		{
+			Name:        "search_knowledge",
+			Description: "按关键词检索项目知识库目录（仅返回 1 行索引与 ID，不返回正文）",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string"},
+					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
+				},
+			},
+		},
+		{
+			Name:        "read_knowledge",
+			Description: "按知识条目 ID 按需展开完整正文与证据锚点",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"id"},
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string"},
+				},
+			},
+		},
 	}
 }
 
@@ -292,11 +343,14 @@ func (s *GateMCPServer) handleRequest(req rpcRequest) rpcResponse {
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "tools/list":
-		list := make([]GateToolDefinition, 0, len(s.tools))
+		list := make([]GateToolDefinition, 0, len(s.tools)+2)
 		for _, def := range BuiltInGateTools() {
 			if _, ok := s.tools[def.Name]; ok {
 				list = append(list, def)
 			}
+		}
+		if s.Knowledge != nil {
+			list = append(list, knowledgeMCPTools()...)
 		}
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -325,6 +379,9 @@ func (s *GateMCPServer) handleToolCall(req rpcRequest) rpcResponse {
 			ID:      req.ID,
 			Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 		}
+	}
+	if s.Knowledge != nil && (params.Name == "search_knowledge" || params.Name == "read_knowledge") {
+		return s.handleKnowledgeToolCall(req.ID, params.Name, params.Arguments)
 	}
 	def, ok := s.tools[params.Name]
 	if !ok {
@@ -388,6 +445,78 @@ func (s *GateMCPServer) handleToolCall(req rpcRequest) rpcResponse {
 				{"type": "text", "text": fmt.Sprintf("Gate submission accepted: tool=%s verdict=%s", sub.ToolName, sub.Verdict)},
 			},
 		},
+	}
+}
+
+func (s *GateMCPServer) handleKnowledgeToolCall(id any, toolName string, rawArgs json.RawMessage) rpcResponse {
+	ctx := context.Background()
+	switch toolName {
+	case "search_knowledge":
+		var args struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		_ = json.Unmarshal(rawArgs, &args)
+		items, err := s.Knowledge.Search(ctx, args.Query, args.Limit)
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				},
+			}
+		}
+		b, _ := json.MarshalIndent(items, "", "  ")
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"isError": false,
+				"content": []map[string]any{{"type": "text", "text": string(b)}},
+			},
+		}
+	case "read_knowledge":
+		var args struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.ID) == "" {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": "missing required field \"id\""}},
+				},
+			}
+		}
+		item, err := s.Knowledge.Read(ctx, args.ID)
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				},
+			}
+		}
+		b, _ := json.MarshalIndent(item, "", "  ")
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Result: map[string]any{
+				"isError": false,
+				"content": []map[string]any{{"type": "text", "text": string(b)}},
+			},
+		}
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      id,
+			Error:   &rpcError{Code: -32602, Message: "unknown knowledge tool"},
+		}
 	}
 }
 

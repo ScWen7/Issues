@@ -29,7 +29,7 @@ interface TaskWorkspaceProps {
   elapsedSec: number
   gateAnswers: Record<string, string>
   onChangeGateAnswer: (questionID: string, value: string) => void
-  onResolveGate: (gate: HumanGate, extraACText: string) => Promise<void>
+  onResolveGate: (gate: HumanGate, extraACText: string, confirmedAcIds: string[]) => Promise<void>
   onAddAC: (text: string) => Promise<void>
   onOpenRetry: () => void
   onOpenHistory: () => void
@@ -71,6 +71,23 @@ export function TaskWorkspace({
   const [copiedPath, setCopiedPath] = useState(false)
   const [submittingGate, setSubmittingGate] = useState(false)
   const [addingAC, setAddingAC] = useState(false)
+  const [checkedACs, setCheckedACs] = useState<Record<string, boolean>>({})
+
+  // Initialize explicit per-AC confirmation state: original/decision default checked, inferred default UNCHECKED!
+  useEffect(() => {
+    if (!pendingGate) return
+    setCheckedACs((prev) => {
+      const next: Record<string, boolean> = {}
+      for (const ac of task.agreement.acs ?? []) {
+        if (ac.id in prev) {
+          next[ac.id] = prev[ac.id]
+        } else {
+          next[ac.id] = ac.confirmed || ac.source !== 'inferred'
+        }
+      }
+      return next
+    })
+  }, [pendingGate?.id, task.agreement.acs?.length])
 
   const prevRunningRef = useRef(isRunning)
   const logBottomRef = useRef<HTMLDivElement | null>(null)
@@ -127,7 +144,10 @@ export function TaskWorkspace({
     if (!pendingGate || submittingGate) return
     setSubmittingGate(true)
     try {
-      await onResolveGate(pendingGate, gateExtraAC)
+      const confirmedIds = Object.entries(checkedACs)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id)
+      await onResolveGate(pendingGate, gateExtraAC, confirmedIds)
       setGateExtraAC('')
       setShowAddACInGate(false)
     } finally {
@@ -278,14 +298,18 @@ export function TaskWorkspace({
 
             {traceOpen && (
               <div className="trace-body">
-                {latestContext && latestContext.injectedItems.length > 0 && (
+                {latestContext && (
                   <div className="injected-row">
-                    <span className="muted">前置强注入知识：</span>
-                    {latestContext.injectedItems.map((it) => (
-                      <span key={it.knowledgeItemId} className="pill">
-                        {it.title} (v{it.version})
-                      </span>
-                    ))}
+                    <span className="muted">按触发条件命中的项目经验：</span>
+                    {latestContext.injectedItems.length === 0 ? (
+                      <span className="pill">未命中特定经验（已静音，零多余上下文）</span>
+                    ) : (
+                      latestContext.injectedItems.map((it) => (
+                        <span key={it.knowledgeItemId} className="pill">
+                          {it.title} (v{it.version})
+                        </span>
+                      ))
+                    )}
                   </div>
                 )}
 
@@ -352,19 +376,32 @@ export function TaskWorkspace({
 
               {(task.agreement.acs?.length ?? 0) > 0 && (
                 <div>
-                  <div className="section-title">初步拆解的验收标准（AC 草稿）</div>
+                  <div className="section-title">逐条确认验收标准（推断项默认不勾选，避免误签）</div>
                   <div className="ac-list">
-                    {task.agreement.acs!.map((ac) => (
-                      <div key={ac.id} className="ac-item">
-                        <div className="ac-item-left">
-                          <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>{ac.id}</span>
-                          <span>{ac.text}</span>
-                        </div>
-                        <span className={`pill ${ac.source === 'inferred' ? 'warning' : 'success'}`}>
-                          {ac.source === 'inferred' ? '推断待确认' : ac.source === 'decision' ? '拍板补充' : '原文依据'}
-                        </span>
-                      </div>
-                    ))}
+                    {task.agreement.acs!.map((ac) => {
+                      const isChecked = Boolean(checkedACs[ac.id])
+                      return (
+                        <label key={ac.id} className="ac-item" style={{ cursor: 'pointer' }}>
+                          <span className="ac-item-left">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={(e) =>
+                                setCheckedACs((prev) => ({ ...prev, [ac.id]: e.target.checked }))
+                              }
+                              style={{ marginTop: 3 }}
+                            />
+                            <span>
+                              <strong style={{ color: 'var(--text-muted)', marginRight: 6 }}>{ac.id}</strong>
+                              {ac.text}
+                            </span>
+                          </span>
+                          <span className={`pill ${ac.source === 'inferred' ? 'warning' : 'success'}`}>
+                            {ac.source === 'inferred' ? '推断待确认' : ac.source === 'decision' ? '拍板补充' : '原文依据'}
+                          </span>
+                        </label>
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -403,10 +440,16 @@ export function TaskWorkspace({
                               />
                               <span>{opt}</span>
                             </span>
-                            {isRec && <span className="pill success">推荐</span>}
+                            {isRec && <span className="pill success">建议参考</span>}
                           </label>
                         )
                       })}
+                      <input
+                        className="field-input"
+                        value={q.options.includes(gateAnswers[q.id] ?? '') ? '' : (gateAnswers[q.id] ?? '')}
+                        onChange={(e) => onChangeGateAnswer(q.id, e.target.value)}
+                        placeholder="或直接输入你的自由回复 / 改写方案（留空则采用上方所选）"
+                      />
                     </div>
                   ) : (
                     <textarea
@@ -477,17 +520,26 @@ export function TaskWorkspace({
 
               {(task.agreement.acs?.length ?? 0) > 0 && (
                 <div>
-                  <div className="section-title">已确认的验收标准 ({task.agreement.acs!.length})</div>
+                  <div className="section-title">验收标准清单 ({task.agreement.acs!.length})</div>
                   <div className="ac-list">
                     {task.agreement.acs!.map((ac) => (
                       <div key={ac.id} className="ac-item">
                         <div className="ac-item-left">
-                          <IconCheckCircle size={15} className="ac-check" />
+                          <IconCheckCircle
+                            size={15}
+                            className="ac-check"
+                            style={{ color: ac.confirmed ? 'var(--success)' : 'var(--warning)' }}
+                          />
                           <span>
                             <strong>{ac.id}</strong> {ac.text}
                           </span>
                         </div>
-                        <span className="pill">v{ac.updatedInVersion}</span>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          <span className={`pill ${ac.confirmed ? 'success' : 'warning'}`}>
+                            {ac.confirmed ? '已确认' : '待确认/待取样'}
+                          </span>
+                          <span className="pill">v{ac.updatedInVersion}</span>
+                        </div>
                       </div>
                     ))}
                   </div>

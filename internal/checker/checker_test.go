@@ -1,6 +1,11 @@
 package checker_test
 
 import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ScWen7/AgentPlatform/internal/checker"
@@ -75,5 +80,74 @@ diff --git a/src/main/java/com/rh/OrderController.java b/src/main/java/com/rh/Or
 
 	if len(manualItems) != 2 {
 		t.Fatalf("expected 2 manual confirm items (R4 & R7), got %d: %+v", len(manualItems), manualItems)
+	}
+}
+
+func TestRunProfileFailClosedOnDiffError(t *testing.T) {
+	ctx := context.Background()
+	profile := checker.ReportHubDefaultProfile("p1")
+	profile.BaseRef = "nonexistent-ref-xyz"
+
+	report, err := checker.RunProfile(ctx, t.TempDir(), profile)
+	if err != nil {
+		t.Fatalf("RunProfile returned unexpected error: %v", err)
+	}
+	if report.Passed || report.DiffScanned || report.DiffError == "" || len(report.SkippedChecks) == 0 {
+		t.Fatalf("expected fail-closed report on diff error, got %+v", report)
+	}
+}
+
+func TestRunProfileMultiCommitRangeCatchesEarlierCommitRedline(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "OrderServiceImpl.java"), []byte("class OrderServiceImpl {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+
+	runGit("checkout", "-b", "feat/multi-commit")
+	// Commit 1 introduces R1 violation.
+	if err := os.WriteFile(filepath.Join(dir, "OrderServiceImpl.java"), []byte("class OrderServiceImpl {\n  void f(){ throw new RuntimeException(\"bad\"); }\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "commit 1 with R1 violation")
+
+	// Commit 2 touches an unrelated file (HEAD~1 alone would MISS commit 1!).
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "commit 2 unrelated doc")
+
+	profile := checker.ReportHubDefaultProfile("p1")
+	report, err := checker.RunProfile(ctx, dir, profile)
+	if err != nil {
+		t.Fatalf("RunProfile failed: %v", err)
+	}
+	if !report.DiffScanned || report.Passed {
+		t.Fatalf("expected multi-commit auto merge-base scan to block on commit 1 R1 violation, got %+v", report)
+	}
+	md := checker.FormatReceiptMarkdown(report)
+	if !strings.Contains(md, "R1") || !strings.Contains(md, "未通过") {
+		t.Fatalf("expected receipt markdown to include R1 blocker, got:\n%s", md)
 	}
 }

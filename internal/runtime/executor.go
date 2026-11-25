@@ -21,6 +21,7 @@ type StreamSink func(StreamEvent)
 // ExecuteRequest defines the isolated parameters for running a single node attempt.
 type ExecuteRequest struct {
 	AttemptID      string
+	ProjectID      string
 	WorkspacePath  string
 	Model          domain.ModelSpec
 	Prompt         string

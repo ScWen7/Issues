@@ -58,10 +58,11 @@ export const api = {
     gateId: string,
     answers: Record<string, string>,
     addAcs?: Partial<AcceptanceCriterion>[],
+    confirmedAcIds?: string[],
   ) =>
     req(`/api/human-gates/${encodeURIComponent(gateId)}/resolve`, {
       method: 'POST',
-      body: JSON.stringify({ answers, addAcs }),
+      body: JSON.stringify({ answers, addAcs, confirmedAcIds }),
     }),
   updateAgreement: (
     taskId: string,

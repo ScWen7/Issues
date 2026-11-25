@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -11,17 +12,33 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
-// ReportHubDefaultProfile returns the M1 empirical CheckerProfile for ReportHub
+// LoadProfileYAML loads a repository-local .agentplatform/checker.yaml profile.
+func LoadProfileYAML(path string) (domain.CheckerProfile, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return domain.CheckerProfile{}, err
+	}
+	var p domain.CheckerProfile
+	if err := yaml.Unmarshal(raw, &p); err != nil {
+		return domain.CheckerProfile{}, fmt.Errorf("parse checker profile %q: %w", path, err)
+	}
+	return p, nil
+}
+
+// ReportHubDefaultProfile returns the empirical CheckerProfile for ReportHub
 // based on S0 baseline (R1/R8/R9 incremental diff blockers + R4/R7 manual confirm triggers).
+// BaseRef is intentionally empty so RunProfile resolves the full task range (explicit base or merge-base)
+// instead of blindly using HEAD~1 and missing earlier commits.
 func ReportHubDefaultProfile(projectID string) domain.CheckerProfile {
 	return domain.CheckerProfile{
 		ID:        "reporthub-default",
 		ProjectID: projectID,
 		Name:      "ReportHub 默认确定性检查与增量红线",
-		BaseRef:   "HEAD~1",
 		DiffRules: []domain.DiffRedlineRule{
 			{
 				ID:             "R1",
@@ -166,6 +183,7 @@ func matchesAnyGlob(path string, globs []string) bool {
 }
 
 // RunProfile executes deterministic commands and incremental diff redline checks in workspacePath.
+// It fails closed when incremental diff collection fails so unverified diffs never report Passed=true.
 func RunProfile(ctx context.Context, workspacePath string, profile domain.CheckerProfile) (domain.CheckerReport, error) {
 	report := domain.CheckerReport{
 		ProfileID: profile.ID,
@@ -179,6 +197,10 @@ func RunProfile(ctx context.Context, workspacePath string, profile domain.Checke
 		report.HeadCommit = strings.TrimSpace(head)
 	}
 
+	if len(profile.Commands) == 0 {
+		report.SkippedChecks = append(report.SkippedChecks, "未配置仓库编译/单测命令检查项")
+	}
+
 	// Run configured deterministic commands.
 	for _, cmdSpec := range profile.Commands {
 		res := runCommandCheck(ctx, workspacePath, cmdSpec)
@@ -190,11 +212,22 @@ func RunProfile(ctx context.Context, workspacePath string, profile domain.Checke
 
 	// Run incremental diff rules if configured.
 	if len(profile.DiffRules) > 0 {
-		diffText, err := collectIncrementalDiff(ctx, workspacePath, profile.BaseRef)
-		if err == nil && diffText != "" {
-			findings, manualItems, err := EvaluateUnifiedDiff(diffText, profile.DiffRules)
-			if err != nil {
-				return report, err
+		resolvedBaseRef, resolvedBaseCommit, diffText, err := collectIncrementalDiff(ctx, workspacePath, profile.BaseRef)
+		report.BaseRef = resolvedBaseRef
+		report.BaseCommit = resolvedBaseCommit
+		if err != nil {
+			report.DiffScanned = false
+			report.DiffError = err.Error()
+			report.SkippedChecks = append(report.SkippedChecks, fmt.Sprintf("增量 diff 红线扫描失败（%s）", err.Error()))
+			report.Passed = false
+			return report, nil
+		}
+		report.DiffScanned = true
+		if diffText != "" {
+			findings, manualItems, evalErr := EvaluateUnifiedDiff(diffText, profile.DiffRules)
+			if evalErr != nil {
+				report.Passed = false
+				return report, evalErr
 			}
 			report.DiffFindings = findings
 			report.ManualConfirmItems = manualItems
@@ -207,6 +240,67 @@ func RunProfile(ctx context.Context, workspacePath string, profile domain.Checke
 	}
 
 	return report, nil
+}
+
+// FormatReceiptMarkdown renders an honest, paste-ready Markdown delivery receipt from CheckerReport.
+func FormatReceiptMarkdown(r domain.CheckerReport) string {
+	var b strings.Builder
+	verdict := "通过"
+	if !r.Passed {
+		verdict = "未通过（存在阻塞项或检查失败）"
+	}
+	fmt.Fprintf(&b, "## 确定性检查回执（%s）\n\n", r.ProfileID)
+	fmt.Fprintf(&b, "- **检查结论**：%s\n", verdict)
+	if r.BaseCommit != "" || r.HeadCommit != "" {
+		fmt.Fprintf(&b, "- **检查区间**：`%s` (%s) → `%s`\n", shortSHA(r.BaseCommit), r.BaseRef, shortSHA(r.HeadCommit))
+	}
+	fmt.Fprintf(&b, "- **增量红线扫描**：%v\n", r.DiffScanned)
+	if r.DiffError != "" {
+		fmt.Fprintf(&b, "- **扫描错误**：%s\n", r.DiffError)
+	}
+
+	if len(r.CommandResults) > 0 {
+		b.WriteString("\n### 已执行命令检查\n")
+		for _, c := range r.CommandResults {
+			st := "PASS"
+			if !c.Passed {
+				st = fmt.Sprintf("FAIL (exit=%d)", c.ExitCode)
+			}
+			fmt.Fprintf(&b, "- [%s] **%s** (`%s`, %dms)\n", st, c.Name, c.Command, c.DurationMS)
+		}
+	}
+
+	if len(r.DiffFindings) > 0 {
+		b.WriteString("\n### 增量 Diff 红线命中\n")
+		for _, f := range r.DiffFindings {
+			fmt.Fprintf(&b, "- [%s][%s] %s `%s:%d` — `%s`\n", f.Severity, f.RuleID, f.RuleName, f.File, f.Line, f.Snippet)
+		}
+	}
+
+	if len(r.ManualConfirmItems) > 0 {
+		b.WriteString("\n### 需人工核对项\n")
+		for _, m := range r.ManualConfirmItems {
+			fmt.Fprintf(&b, "- %s\n", m)
+		}
+	}
+
+	if len(r.SkippedChecks) > 0 {
+		b.WriteString("\n### 未执行 / 跳过项\n")
+		for _, s := range r.SkippedChecks {
+			fmt.Fprintf(&b, "- %s\n", s)
+		}
+	}
+	return b.String()
+}
+
+func shortSHA(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }
 
 func runCommandCheck(ctx context.Context, workspacePath string, spec domain.CheckerCommand) domain.CheckerCommandResult {
@@ -250,13 +344,55 @@ func runCommandCheck(ctx context.Context, workspacePath string, spec domain.Chec
 	}
 }
 
-func collectIncrementalDiff(ctx context.Context, workspacePath, baseRef string) (string, error) {
+func collectIncrementalDiff(ctx context.Context, workspacePath, baseRef string) (resolvedRef string, baseCommit string, diffText string, err error) {
+	if _, gitErr := gitOutput(ctx, workspacePath, "rev-parse", "--git-dir"); gitErr != nil {
+		return baseRef, "", "", fmt.Errorf("workspace is not a git repository: %w", gitErr)
+	}
+
 	if baseRef != "" {
-		if out, err := gitOutput(ctx, workspacePath, "diff", "-U0", baseRef); err == nil {
-			return out, nil
+		sha, revErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", baseRef)
+		if revErr != nil {
+			return baseRef, "", "", fmt.Errorf("invalid base ref %q: %w", baseRef, revErr)
+		}
+		baseCommit = strings.TrimSpace(sha)
+		out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", baseCommit)
+		if diffErr != nil {
+			return baseRef, baseCommit, "", fmt.Errorf("git diff against %s failed: %w", baseRef, diffErr)
+		}
+		return baseRef, baseCommit, out, nil
+	}
+
+	// Auto-detect merge-base against common default branches so multi-commit feature branches scan all commits.
+	headSHA, headErr := gitOutput(ctx, workspacePath, "rev-parse", "HEAD")
+	if headErr != nil {
+		return "", "", "", fmt.Errorf("resolve HEAD: %w", headErr)
+	}
+	headTrim := strings.TrimSpace(headSHA)
+
+	for _, candidate := range []string{"origin/main", "origin/master", "main", "master"} {
+		if _, verifyErr := gitOutput(ctx, workspacePath, "rev-parse", "--verify", candidate); verifyErr != nil {
+			continue
+		}
+		mb, mbErr := gitOutput(ctx, workspacePath, "merge-base", "HEAD", candidate)
+		if mbErr != nil {
+			continue
+		}
+		mbTrim := strings.TrimSpace(mb)
+		if mbTrim != "" && mbTrim != headTrim {
+			out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", mbTrim)
+			if diffErr != nil {
+				return candidate, mbTrim, "", fmt.Errorf("git diff against merge-base %s failed: %w", candidate, diffErr)
+			}
+			return candidate, mbTrim, out, nil
 		}
 	}
-	return gitOutput(ctx, workspacePath, "diff", "-U0", "HEAD")
+
+	// Fallback: uncommitted working tree changes against HEAD.
+	out, diffErr := gitOutput(ctx, workspacePath, "diff", "-U0", "HEAD")
+	if diffErr != nil {
+		return "HEAD", headTrim, "", fmt.Errorf("git diff against HEAD failed: %w", diffErr)
+	}
+	return "HEAD", headTrim, out, nil
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {

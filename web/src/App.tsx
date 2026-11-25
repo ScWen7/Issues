@@ -17,7 +17,6 @@ import type {
   Task,
   WorkflowTemplate,
 } from './types'
-import { resolveRecommendedOption } from './utils'
 
 type ActiveView = 'compose' | 'task' | 'knowledge'
 
@@ -70,18 +69,6 @@ export function App() {
       const detail = await api.getRun(id)
       setRunDetail(detail)
       setLiveEvents(detail.events)
-      const pending = detail.humanGates.find((g) => g.status === 'pending')
-      if (pending) {
-        setGateAnswers((prev) => {
-          const next = { ...prev }
-          for (const q of pending.questions) {
-            if (!next[q.id] && q.recommended) {
-              next[q.id] = resolveRecommendedOption(q.options, q.recommended)
-            }
-          }
-          return next
-        })
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
@@ -204,13 +191,13 @@ export function App() {
     }
   }
 
-  async function handleResolveGate(gate: HumanGate, extraACText: string) {
+  async function handleResolveGate(gate: HumanGate, extraACText: string, confirmedAcIds: string[]) {
     setError('')
     try {
       const addAcs = extraACText.trim()
         ? [{ text: extraACText.trim(), source: 'decision', confirmed: true }]
         : undefined
-      await api.resolveHumanGate(gate.id, gateAnswers, addAcs)
+      await api.resolveHumanGate(gate.id, gateAnswers, addAcs, confirmedAcIds)
       if (activeRunId) await refreshRun(activeRunId)
       await refreshBase()
     } catch (err) {

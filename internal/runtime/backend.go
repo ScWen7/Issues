@@ -64,6 +64,7 @@ type AgentBackend interface {
 type GateEnforcingExecutor struct {
 	Backend        AgentBackend
 	SelfBinaryPath string // path to `agentplatform` executable; defaults to os.Executable()
+	DBPath         string // optional SQLite path forwarded to `gate-mcp` for on-demand knowledge lookup
 }
 
 // NewGateEnforcingExecutor creates an AgentExecutor backed by the given AgentBackend.
@@ -100,7 +101,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 				selfBin = "agentplatform"
 			}
 		}
-		mcpConfig, err = buildGateMCPConfig(selfBin, req.GateTool, gateOutPath)
+		mcpConfig, err = buildGateMCPConfig(selfBin, req.GateTool, gateOutPath, e.DBPath, req.ProjectID)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build gate mcp config: %w", err)
 		}
@@ -290,12 +291,19 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}, fmt.Errorf("required gate tool %q was not called after %d same-session retries", req.GateTool, maxRetries)
 }
 
-func buildGateMCPConfig(selfBin, gateTool, outputPath string) (json.RawMessage, error) {
+func buildGateMCPConfig(selfBin, gateTool, outputPath, dbPath, projectID string) (json.RawMessage, error) {
+	args := []string{"gate-mcp", "--tool", gateTool, "--output", outputPath}
+	if dbPath != "" && dbPath != ":memory:" {
+		args = append(args, "--db", dbPath)
+		if projectID != "" {
+			args = append(args, "--project", projectID)
+		}
+	}
 	cfg := map[string]any{
 		"mcpServers": map[string]any{
 			"agentplatform-gate": map[string]any{
 				"command": selfBin,
-				"args":    []string{"gate-mcp", "--tool", gateTool, "--output", outputPath},
+				"args":    args,
 			},
 		},
 	}
