@@ -34,6 +34,7 @@ type Server struct {
 	chat          *chat.Service
 	appEvents     *appEventHub
 	copilotTokens *copilotTokenStore
+	contextTokens *contextTokenStore
 	webFS         fs.FS
 	mux           *http.ServeMux
 }
@@ -53,6 +54,7 @@ func NewServer(store repo.Store, engine *workflow.Engine, knowledgeSvc *knowledg
 		harness:       harnessSvc,
 		appEvents:     newAppEventHub(),
 		copilotTokens: newCopilotTokenStore(),
+		contextTokens: newContextTokenStore(),
 		webFS:         webFS,
 		mux:           http.NewServeMux(),
 	}
@@ -76,6 +78,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/events", s.handleAppEventsSSE)
 	s.mux.HandleFunc("POST /api/copilot/tool", s.handleCopilotTool)
+	s.mux.HandleFunc("POST /api/context-mcp/tool", s.handleContextMCPTool)
 
 	// Layer-1 Delivery Flows & Layer-2 Stage SOPs
 	s.mux.HandleFunc("GET /api/flows", s.handleListFlows)
@@ -128,6 +131,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
 	s.mux.HandleFunc("POST /api/runs/{id}/stop", s.handleStopRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/takeover", s.handleTakeoverRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/handback", s.handleHandbackRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/steer", s.handleSteerRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/open-workspace", s.handleOpenWorkspace)
+	s.mux.HandleFunc("POST /api/runs/{id}/context-token", s.handleMintContextToken)
 	s.mux.HandleFunc("PATCH /api/runs/{id}/workflow", s.handleSwitchRunWorkflow)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/reply", s.handleReplyStage)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/confirm", s.handleConfirmStage)
@@ -662,6 +670,7 @@ func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.contextTokens.RevokeByTask(id)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
@@ -752,7 +761,7 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 	}
 	in.TaskID = r.PathValue("id")
 	decision, err := s.engine.DecideAcceptance(r.Context(), in)
-	if errors.Is(err, workflow.ErrStaleReceipt) || errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) {
+	if errors.Is(err, workflow.ErrStaleReceipt) || errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -763,6 +772,9 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	if decision.Outcome == domain.AcceptanceOutcomeAccepted {
+		s.contextTokens.RevokeByTask(in.TaskID)
 	}
 	writeJSON(w, http.StatusOK, decision)
 }
@@ -818,7 +830,7 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, harness.ErrConflict) {
+		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, workflow.ErrHumanTakeoverActive) || errors.Is(err, harness.ErrConflict) {
 			writeErr(w, http.StatusConflict, err)
 			return
 		}
@@ -840,7 +852,7 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, harness.ErrConflict) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, workflow.ErrHumanTakeoverActive) || errors.Is(err, harness.ErrConflict) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -1487,7 +1499,7 @@ func (s *Server) handleSignalPlanNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -1515,7 +1527,7 @@ func (s *Server) handleRetryPlanNode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -1702,7 +1714,7 @@ func writeStageMutationErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrWaiveConflict) || errors.Is(err, harness.ErrConflict) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrHumanTakeoverActive) || errors.Is(err, workflow.ErrWaiveConflict) || errors.Is(err, harness.ErrConflict) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}

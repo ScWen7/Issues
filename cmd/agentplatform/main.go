@@ -50,6 +50,8 @@ func main() {
 		err = runGateMCP(os.Args[2:])
 	case "copilot-mcp":
 		err = runCopilotMCP(os.Args[2:])
+	case "context-mcp":
+		err = runContextMCP(os.Args[2:])
 	case "check":
 		err = runCheck(os.Args[2:])
 	case "run":
@@ -80,6 +82,7 @@ Usage:
   agentplatform plugin-serve [flags] Start headless Multica Plugin HTTPS Hook server + loopback admin API
   agentplatform check [flags]        Run deterministic checks & incremental diff redlines, printing receipt
   agentplatform gate-mcp [flags]     Run built-in Gate & Knowledge MCP JSON-RPC server over stdio
+  agentplatform context-mcp [flags]  Run read-only Context & Knowledge MCP over stdio (for human takeover)
   agentplatform run [flags]          Create and start a Task/Run from CLI
   agentplatform migrate-from-sqlite [flags] Import an existing SQLite database into PostgreSQL
   agentplatform version              Print version`)
@@ -378,6 +381,23 @@ func runCopilotMCP(args []string) error {
 	defer stop()
 
 	mcp := runtime.NewCopilotMCPServer(*apiURL, *token, *projectID, *sessionID)
+	return mcp.ServeStdio(ctx, os.Stdin, os.Stdout)
+}
+
+func runContextMCP(args []string) error {
+	fs := flag.NewFlagSet("context-mcp", flag.ExitOnError)
+	apiURL := fs.String("api", "http://127.0.0.1:8090", "Base URL of the running AgentPlatform HTTP API")
+	token := fs.String("token", "", "Run-scoped read-only bearer token minted by POST /api/runs/{id}/context-token")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*token) == "" {
+		return errors.New("缺少 --token 参数（请在页面「人工接手」横幅复制 MCP 配置或通过 /api/runs/{id}/context-token 签发）")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mcp := runtime.NewContextMCPServer(*apiURL, *token)
 	return mcp.ServeStdio(ctx, os.Stdin, os.Stdout)
 }
 

@@ -719,6 +719,57 @@ export function App() {
                   notify(err instanceof Error ? err.message : '停止执行失败', true)
                 }
               }}
+              onTakeoverRun={async (reason) => {
+                try {
+                  const res = await api.takeoverRun(runDetail.run.id, { reason })
+                  await loadTaskRunDetail(runDetail.task.id)
+                  if (selectedProjectId) void loadProjectData(selectedProjectId)
+                  notify(
+                    res.wasRunning
+                      ? '已暂停 AI 并进入人工接手模式，可直接在本地编辑器修改代码'
+                      : '已进入人工接手模式，修改完成后点击「交还并重审」即可',
+                  )
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '进入人工接手失败', true)
+                  throw err
+                }
+              }}
+              onHandbackRun={async (input) => {
+                const targetTaskId = runDetail.task.id
+                try {
+                  const res = await api.handbackRun(runDetail.run.id, { ...input, async: true })
+                  await loadTaskRunDetail(targetTaskId)
+                  window.setTimeout(() => {
+                    void loadTaskRunDetail(targetTaskId)
+                  }, 1500)
+                  if (selectedProjectId) void loadProjectData(selectedProjectId)
+                  if (res.action === 'refresh_receipt') {
+                    notify('已刷新交付回执，可直接核对并验收')
+                  } else if (res.action === 'continue_agent') {
+                    notify('已交还 AI 继续编码，完成后将自动重跑验证')
+                  } else {
+                    notify('已交还工作区并启动自动检查与代码审查')
+                  }
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '交还工作区失败', true)
+                  throw err
+                }
+              }}
+              onSteerRun={async (input) => {
+                const targetTaskId = runDetail.task.id
+                try {
+                  await api.steerRun(runDetail.run.id, { ...input, async: true })
+                  await loadTaskRunDetail(targetTaskId)
+                  window.setTimeout(() => {
+                    void loadTaskRunDetail(targetTaskId)
+                  }, 1500)
+                  notify('已发送中途纠偏指令，AI 正按新要求继续执行')
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '发送纠偏指令失败', true)
+                  throw err
+                }
+              }}
+              onNotify={notify}
               onRetryStageStep={async (input) => {
                 const targetTaskId = runDetail.task.id
                 try {

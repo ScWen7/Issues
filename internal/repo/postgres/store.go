@@ -424,13 +424,13 @@ func (s *Store) ListLatestRunsByProject(ctx context.Context, projectID string) (
 		rows, err = s.db.Query(ctx, `
 			SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 				workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-				model_overrides_json, status, created_at, updated_at, completed_at
+				model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 			FROM runs WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
 	} else {
 		rows, err = s.db.Query(ctx, `
 			SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 				workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-				model_overrides_json, status, created_at, updated_at, completed_at
+				model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 			FROM runs ORDER BY created_at DESC`)
 	}
 	if err != nil {

@@ -46,6 +46,20 @@ type RepoWorkspace struct {
 	HeadCommit    string `json:"headCommit,omitempty"`
 }
 
+// HumanTakeoverState records an active human takeover of an implement Run
+// so engineers can safely edit the local worktree and hand back for re-verification.
+type HumanTakeoverState struct {
+	Active       bool              `json:"active"`
+	TakenOverAt  time.Time         `json:"takenOverAt"`
+	TakenOverBy  string            `json:"takenOverBy,omitempty"`
+	Reason       string            `json:"reason,omitempty"`
+	StageKey     StageKey          `json:"stageKey"`
+	ActivationID string            `json:"activationId,omitempty"`
+	PlanNodeKey  string            `json:"planNodeKey,omitempty"`
+	StepKey      string            `json:"stepKey,omitempty"`
+	PreSnapshots map[string]string `json:"preSnapshots,omitempty"`
+}
+
 // Run is a managed execution of a Task using a frozen L1 DeliveryFlow snapshot (and legacy TemplateSnapshot fallback).
 type Run struct {
 	ID                 string                   `json:"id"`
@@ -60,10 +74,16 @@ type Run struct {
 	BaseCommit         string                   `json:"baseCommit,omitempty"`
 	CurrentHeadCommit  string                   `json:"currentHeadCommit,omitempty"`
 	ModelOverrides     map[string]ModelSpec     `json:"modelOverrides,omitempty"`
+	HumanTakeover      *HumanTakeoverState      `json:"humanTakeover,omitempty"`
 	Status             RunStatus                `json:"status"`
 	CreatedAt          time.Time                `json:"createdAt"`
 	UpdatedAt          time.Time                `json:"updatedAt"`
 	CompletedAt        *time.Time               `json:"completedAt,omitempty"`
+}
+
+// IsHumanTakeoverActive reports whether a human currently holds takeover control of this Run.
+func (r Run) IsHumanTakeoverActive() bool {
+	return r.HumanTakeover != nil && r.HumanTakeover.Active
 }
 
 // EffectiveFlow returns the frozen L1 DeliveryFlow for this Run, falling back to

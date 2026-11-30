@@ -9,14 +9,17 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  ExternalLink,
   FileDiff,
   FolderGit2,
+  Hand,
   History,
   Link2,
   MessageSquare,
   PanelRight,
   Play,
   RotateCcw,
+  Send,
   ShieldCheck,
   Square,
   Terminal,
@@ -97,6 +100,18 @@ interface TaskWorkspaceProps {
     promptOverride?: string
   }) => Promise<void>
   onStopRun: () => Promise<void>
+  onTakeoverRun?: (reason?: string) => Promise<void>
+  onHandbackRun?: (input: {
+    mode: 'resubmit' | 'continue_agent'
+    note?: string
+    planNodeKey?: string
+  }) => Promise<void>
+  onSteerRun?: (input: {
+    instruction: string
+    planNodeKey?: string
+    stepKey?: string
+  }) => Promise<void>
+  onNotify?: (msg: string, isError?: boolean) => void
   onRetryStageStep: (input: {
     stageKey: StageKey
     stepKey: string
@@ -153,7 +168,29 @@ const CTX_ASIDE_STORAGE_KEY = 'ap.ws.ctxAside'
 const PKG_TRACK_STORAGE_KEY = 'ap.ws.pkgTrack'
 const INSP_TAB_STORAGE_KEY = 'ap.ws.insp.tab'
 const INSP_WIDTH_STORAGE_KEY = 'ap.ws.insp.width'
+const OPEN_TOOL_STORAGE_KEY = 'ap.ws.openTool'
 const DEFAULT_INSP_WIDTH = 400
+
+type LocalOpenTool = 'finder' | 'vscode' | 'cursor' | 'terminal'
+
+const LOCAL_OPEN_TOOLS: { id: LocalOpenTool; label: string }[] = [
+  { id: 'vscode', label: 'VS Code' },
+  { id: 'cursor', label: 'Cursor' },
+  { id: 'finder', label: 'Finder' },
+  { id: 'terminal', label: 'Terminal' },
+]
+
+function readStoredOpenTool(): LocalOpenTool {
+  try {
+    const raw = window.localStorage.getItem(OPEN_TOOL_STORAGE_KEY)
+    if (raw === 'finder' || raw === 'vscode' || raw === 'cursor' || raw === 'terminal') {
+      return raw
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'vscode'
+}
 
 function readStoredBool(key: string, defaultValue: boolean): boolean {
   try {
@@ -285,6 +322,10 @@ export function TaskWorkspace({
   onConfirmStage,
   onAdvanceRun,
   onStopRun,
+  onTakeoverRun,
+  onHandbackRun,
+  onSteerRun,
+  onNotify,
   onRetryStageStep,
   onWaiveStageStep,
   onSignalPlanNode,
@@ -318,6 +359,10 @@ export function TaskWorkspace({
   )
 
   const isRunning = run.status === 'running'
+  const isTakeover = Boolean(run.humanTakeover?.active)
+  const isLocalClient =
+    typeof window !== 'undefined' &&
+    ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)
   const canStopRun =
     isRunning ||
     progress.stages.some((s) => s.status === 'running') ||
@@ -362,6 +407,20 @@ export function TaskWorkspace({
   const [reworkOpen, setReworkOpen] = useState(false)
   const [reworkReason, setReworkReason] = useState('')
   const [reworking, setReworking] = useState(false)
+
+  const [takingOver, setTakingOver] = useState(false)
+  const [handingBack, setHandingBack] = useState(false)
+  const [handbackExpanded, setHandbackExpanded] = useState(false)
+  const [handbackNote, setHandbackNote] = useState('')
+  const [handbackPlanNodeKey, setHandbackPlanNodeKey] = useState('')
+  const [steerOpen, setSteerOpen] = useState(false)
+  const [steerText, setSteerText] = useState('')
+  const [steering, setSteering] = useState(false)
+  const [preferredOpenTool, setPreferredOpenTool] = useState<LocalOpenTool>(() => readStoredOpenTool())
+  const [openToolMenuOpen, setOpenToolMenuOpen] = useState(false)
+  const [openingWorkspace, setOpeningWorkspace] = useState(false)
+  const [mcpCopying, setMcpCopying] = useState(false)
+  const [mcpCopiedMask, setMcpCopiedMask] = useState('')
 
   const [planKickoffNote, setPlanKickoffNote] = useState('')
   const [planBindRepoInput, setPlanBindRepoInput] = useState('')
@@ -629,7 +688,7 @@ export function TaskWorkspace({
         setSelectedPlanNodeKey('')
         setUserPinnedPlanNode(false)
         setSelectedAttemptId(null)
-        if (activeStageKey === 'accept') {
+        if (activeStageKey === 'accept' && !isTakeover) {
           setActiveTab('verify')
         }
       }
@@ -894,13 +953,143 @@ export function TaskWorkspace({
   const sourceChatId =
     task.externalRef?.adapter === 'chat_session' ? task.externalRef.externalId : undefined
 
-  async function handleCopyPath() {
+  async function handleCopyPath(customPath?: string) {
+    const target = customPath || run.workspacePath
+    if (!target) return
     try {
-      await navigator.clipboard.writeText(run.workspacePath)
+      await navigator.clipboard.writeText(target)
       setCopiedPath(true)
       setTimeout(() => setCopiedPath(false), 1500)
     } catch {
       // Ignore clipboard failures
+    }
+  }
+
+  const implementPlanNodes = useMemo(
+    () => (implementStage?.planNodes ?? []).filter((n) => !n.isFinalGate && !n.isForEachParent),
+    [implementStage?.planNodes],
+  )
+  const hasWorkspaceDir = Boolean(
+    run.workspacePath || (run.repoWorkspaces && Object.keys(run.repoWorkspaces).length > 0),
+  )
+  const canTakeover =
+    !isTakeover &&
+    Boolean(onTakeoverRun) &&
+    task.status !== 'accepted' &&
+    hasWorkspaceDir &&
+    (Boolean(implementStage?.activationId) ||
+      run.status === 'ready_for_accept' ||
+      activeStageKey === 'implement' ||
+      activeStageKey === 'accept')
+  const canSteer =
+    !isTakeover &&
+    Boolean(onSteerRun) &&
+    !isViewingOther &&
+    task.status !== 'accepted' &&
+    viewingStage?.key === 'implement' &&
+    Boolean(implementStage?.activationId)
+
+  async function handleTakeoverClick() {
+    if (!onTakeoverRun || takingOver) return
+    if (isRunning) {
+      const ok = window.confirm('当前 AI 正在运行，接手将立即暂停 AI 执行并保留当前工作区，确认接手？')
+      if (!ok) return
+    }
+    setTakingOver(true)
+    try {
+      await onTakeoverRun()
+      setSteerOpen(false)
+      setReworkOpen(false)
+    } finally {
+      setTakingOver(false)
+    }
+  }
+
+  async function handleHandbackSubmit(mode: 'resubmit' | 'continue_agent') {
+    if (!onHandbackRun || handingBack) return
+    if (mode === 'continue_agent' && implementPlanNodes.length > 1 && !handbackPlanNodeKey) {
+      onNotify?.('当前包含多个并行工作包，请先在下拉框中选择要让 AI 继续的工作包', true)
+      return
+    }
+    setHandingBack(true)
+    try {
+      await onHandbackRun({
+        mode,
+        note: handbackNote.trim() || undefined,
+        planNodeKey: handbackPlanNodeKey || undefined,
+      })
+      setHandbackNote('')
+      setHandbackExpanded(false)
+      setHandbackPlanNodeKey('')
+    } finally {
+      setHandingBack(false)
+    }
+  }
+
+  async function handleSteerSubmit() {
+    const instruction = steerText.trim()
+    if (!onSteerRun || !instruction || steering) return
+    const targetPlanNodeKey =
+      activePlanNode && !activePlanNode.isFinalGate && !activePlanNode.isForEachParent
+        ? activePlanNode.nodeKey
+        : implementPlanNodes.length === 1
+          ? implementPlanNodes[0].nodeKey
+          : undefined
+    if (implementPlanNodes.length > 1 && !targetPlanNodeKey) {
+      onNotify?.('当前有多个并行工作包，请先点击选中要纠偏的具体工作包卡片', true)
+      return
+    }
+    setSteering(true)
+    try {
+      await onSteerRun({
+        instruction,
+        planNodeKey: targetPlanNodeKey,
+      })
+      setSteerText('')
+      setSteerOpen(false)
+    } finally {
+      setSteering(false)
+    }
+  }
+
+  async function handleOpenWorkspaceWith(tool: LocalOpenTool, repoKey?: string) {
+    if (openingWorkspace) return
+    setPreferredOpenTool(tool)
+    try {
+      window.localStorage.setItem(OPEN_TOOL_STORAGE_KEY, tool)
+    } catch {
+      // Ignore storage errors
+    }
+    setOpenToolMenuOpen(false)
+    setOpeningWorkspace(true)
+    try {
+      const res = await api.openWorkspace(run.id, { tool, repoKey })
+      const label = LOCAL_OPEN_TOOLS.find((t) => t.id === tool)?.label || tool
+      onNotify?.(`已在 ${label} 中打开 ${res.path}`)
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : '打开本地工作区失败', true)
+    } finally {
+      setOpeningWorkspace(false)
+    }
+  }
+
+  async function handleCopyContextMCP() {
+    if (mcpCopying) return
+    setMcpCopying(true)
+    try {
+      const res = await api.mintContextToken(run.id)
+      const ok = await copyTextToClipboard(res.mcpConfigJson)
+      setMcpCopiedMask(res.maskedToken)
+      setTimeout(() => setMcpCopiedMask(''), 4000)
+      if (ok) {
+        onNotify?.(`已复制只读 MCP 配置（凭证 ${res.maskedToken}，8 小时内有效，验收后自动撤销）`)
+      } else {
+        onNotify?.('复制失败，请检查浏览器剪贴板权限', true)
+      }
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : '生成只读 MCP 凭证失败', true)
+    } finally {
+      setMcpCopying(false)
     }
   }
 
@@ -1599,6 +1788,32 @@ export function TaskWorkspace({
                       )}
                     </div>
                   )}
+                  {run.workspacePath && (
+                    <div className="insp-ws-actions">
+                      <button
+                        type="button"
+                        className="btn secondary xs"
+                        onClick={() => void handleCopyPath(run.workspacePath)}
+                        title={run.workspacePath}
+                      >
+                        {copiedPath ? <Check size={11} /> : <Copy size={11} />}
+                        <span>{copiedPath ? '已复制路径' : '复制路径'}</span>
+                      </button>
+                      {isLocalClient && (
+                        <button
+                          type="button"
+                          className="btn secondary xs"
+                          disabled={openingWorkspace}
+                          onClick={() => void handleOpenWorkspaceWith(preferredOpenTool)}
+                        >
+                          <ExternalLink size={11} />
+                          <span>
+                            在 {LOCAL_OPEN_TOOLS.find((t) => t.id === preferredOpenTool)?.label ?? 'VS Code'} 打开
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="link-btn insp-diff-link"
@@ -1705,11 +1920,23 @@ export function TaskWorkspace({
               <button
                 type="button"
                 className="path-chip"
-                onClick={handleCopyPath}
+                onClick={() => void handleCopyPath()}
                 title={`点击复制工作目录：${run.workspacePath}`}
               >
                 {copiedPath ? <Check size={12} /> : <Copy size={12} />}
                 <span>{copiedPath ? '已复制' : shortWorkspaceLabel}</span>
+              </button>
+            )}
+            {canTakeover && (
+              <button
+                type="button"
+                className="btn secondary sm"
+                disabled={takingOver}
+                onClick={() => void handleTakeoverClick()}
+                title="暂停或锁定当前工作区，由人工在本地编辑器修改后交还重审"
+              >
+                <Hand size={12} />
+                <span>{takingOver ? '接手中…' : '我来接手'}</span>
               </button>
             )}
             {canStopRun && (
@@ -1801,6 +2028,147 @@ export function TaskWorkspace({
           isExecBody ? 'is-exec' : ''
         }`}
       >
+        {isTakeover && (
+          <div className="takeover-banner" role="region" aria-label="人工接手控制条">
+            <div className="takeover-banner-row">
+              <span className="takeover-banner-badge">
+                <span className="takeover-banner-dot" />
+                <span>人工接手中</span>
+              </span>
+              {run.workspacePath && (
+                <button
+                  type="button"
+                  className="takeover-banner-path"
+                  onClick={() => void handleCopyPath(run.workspacePath)}
+                  title={`点击复制工作区路径：${run.workspacePath}`}
+                >
+                  {copiedPath ? <Check size={11} /> : <Copy size={11} />}
+                  <span>{copiedPath ? '已复制路径' : shortWorkspaceLabel}</span>
+                </button>
+              )}
+              {isLocalClient && hasWorkspaceDir && (
+                <div className="open-tool-menu-wrap">
+                  <button
+                    type="button"
+                    className="btn secondary xs"
+                    disabled={openingWorkspace}
+                    onClick={() => void handleOpenWorkspaceWith(preferredOpenTool)}
+                  >
+                    <ExternalLink size={11} />
+                    <span>
+                      打开于 {LOCAL_OPEN_TOOLS.find((t) => t.id === preferredOpenTool)?.label ?? 'VS Code'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary xs"
+                    aria-label="切换本地打开工具"
+                    style={{ marginLeft: 2, padding: '0 5px' }}
+                    onClick={() => setOpenToolMenuOpen((v) => !v)}
+                  >
+                    <ChevronDown size={11} />
+                  </button>
+                  {openToolMenuOpen && (
+                    <div className="open-tool-dropdown">
+                      {LOCAL_OPEN_TOOLS.map((tool) => (
+                        <button
+                          key={tool.id}
+                          type="button"
+                          className={`open-tool-option ${preferredOpenTool === tool.id ? 'active' : ''}`}
+                          onClick={() => void handleOpenWorkspaceWith(tool.id)}
+                        >
+                          <span>{tool.label}</span>
+                          {preferredOpenTool === tool.id && <Check size={11} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+              {isLocalClient && (
+                <button
+                  type="button"
+                  className="btn secondary xs"
+                  disabled={mcpCopying}
+                  onClick={() => void handleCopyContextMCP()}
+                  title="复制只读 Context MCP 配置到外部工具（Claude Code / Codex / Cursor），包含 8 小时可撤销凭证"
+                >
+                  {mcpCopiedMask ? <Check size={11} /> : <Terminal size={11} />}
+                  <span>{mcpCopying ? '签发中…' : mcpCopiedMask ? `已复制 (${mcpCopiedMask})` : '复制 MCP'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn ghost xs"
+                onClick={() => setActiveTab('diff')}
+                title="查看本地代码变更"
+              >
+                <FileDiff size={11} />
+                <span className="tabular-nums">变更 {changedFileCount} 文件</span>
+              </button>
+
+              <div className="takeover-banner-spacer" />
+
+              <div className="takeover-banner-actions">
+                <button
+                  type="button"
+                  className="btn ghost xs"
+                  aria-expanded={handbackExpanded}
+                  onClick={() => setHandbackExpanded((v) => !v)}
+                >
+                  {handbackExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                  <span>附言 / 让 AI 继续</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn primary xs"
+                  disabled={handingBack}
+                  onClick={() => void handleHandbackSubmit('resubmit')}
+                >
+                  <ShieldCheck size={12} />
+                  <span>{handingBack ? '交还中…' : '交还并重审'}</span>
+                </button>
+              </div>
+            </div>
+
+            {handbackExpanded && (
+              <div className="takeover-subrow">
+                <input
+                  className="field-input"
+                  value={handbackNote}
+                  onChange={(e) => setHandbackNote(e.target.value)}
+                  placeholder="可选：说明你的手动修改点，或给 AI 继续编码的补充要求…"
+                />
+                {implementPlanNodes.length > 1 && (
+                  <select
+                    className="field-select"
+                    value={handbackPlanNodeKey}
+                    onChange={(e) => setHandbackPlanNodeKey(e.target.value)}
+                    aria-label="选择交还目标工作包"
+                  >
+                    <option value="">（重审自动按改动的仓库识别）</option>
+                    {implementPlanNodes.map((pn) => (
+                      <option key={pn.nodeKey} value={pn.nodeKey}>
+                        工作包：{pn.title || pn.nodeKey}
+                        {pn.repoKey ? ` (${pn.repoKey})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  className="btn secondary xs"
+                  disabled={handingBack}
+                  onClick={() => void handleHandbackSubmit('continue_agent')}
+                >
+                  <Play size={11} />
+                  <span>{handingBack ? '提交中…' : '交还让 AI 继续'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Multi-step inline strip for clarify/plan when extra SOP steps exist */}
         {activeTab === 'flow' && isAlignmentStage && viewingStage && viewingStage.steps.length > 1 && (
           <div className="align-step-strip">
@@ -2427,11 +2795,27 @@ export function TaskWorkspace({
                         </button>
                       </>
                     )}
-                    {!isRunning && task.status !== 'accepted' && viewingStage.activationId && (
+                    {canSteer && (
+                      <button
+                        type="button"
+                        className={`btn ghost xs ${steerOpen ? 'active-ring' : ''}`}
+                        onClick={() => {
+                          setSteerOpen((v) => !v)
+                          setReworkOpen(false)
+                        }}
+                      >
+                        <Send size={12} />
+                        <span>纠偏</span>
+                      </button>
+                    )}
+                    {!isRunning && !isTakeover && task.status !== 'accepted' && viewingStage.activationId && (
                       <button
                         type="button"
                         className="btn ghost xs"
-                        onClick={() => setReworkOpen((v) => !v)}
+                        onClick={() => {
+                          setReworkOpen((v) => !v)
+                          setSteerOpen(false)
+                        }}
                       >
                         <RotateCcw size={12} />
                         <span>重新进入本阶段</span>
@@ -2449,7 +2833,47 @@ export function TaskWorkspace({
                   </div>
                 </div>
 
-                {reworkOpen && !isRunning && (
+                {steerOpen && canSteer && (
+                  <div className="rework-inline-bar in-band">
+                    <input
+                      className="field-input"
+                      value={steerText}
+                      onChange={(e) => setSteerText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey && steerText.trim() && !steering) {
+                          e.preventDefault()
+                          void handleSteerSubmit()
+                        }
+                      }}
+                      placeholder={
+                        isRunning
+                          ? '输入中途纠偏要求（将立即暂停当前 AI 并按此要求继续编码）…'
+                          : '输入纠偏要求（将带着当前工作区改动按此要求继续编码并重跑验证）…'
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => {
+                        setSteerOpen(false)
+                        setSteerText('')
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={!steerText.trim() || steering}
+                      onClick={() => void handleSteerSubmit()}
+                    >
+                      <Send size={12} />
+                      <span>{steering ? '发送中…' : '发送纠偏'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {reworkOpen && !isRunning && !isTakeover && (
                   <div className="rework-inline-bar in-band">
                     <input
                       className="field-input"
@@ -2488,7 +2912,7 @@ export function TaskWorkspace({
                     selectedKey={activePlanNode?.nodeKey || ''}
                     userPinnedSelection={userPinnedPlanNode}
                     implementTemplates={implementTemplates}
-                    canRetry={!isRunning && task.status !== 'accepted' && Boolean(onRetryPlanNode)}
+                    canRetry={!isRunning && !isTakeover && task.status !== 'accepted' && Boolean(onRetryPlanNode)}
                     retryingNodeKey={retryingNodeKey}
                     isRunRunning={isRunning}
                     onSelect={(nodeKey) => {
@@ -2653,11 +3077,12 @@ export function TaskWorkspace({
                         downstreamStepNames={downstreamStepNames}
                         aliases={aliases}
                         isRunRunning={isRunning}
+                        isTakeover={isTakeover}
                         elapsedSec={effectiveElapsedSec}
                         changedFileCount={changedFileCount}
                         onOpenDiff={() => setActiveTab('diff')}
                         onStartStage={
-                          viewingStage.status === 'pending' && viewingStage.key === activeStageKey
+                          !isTakeover && viewingStage.status === 'pending' && viewingStage.key === activeStageKey
                             ? () => handleAdvanceClick()
                             : undefined
                         }
@@ -2836,7 +3261,7 @@ export function TaskWorkspace({
                   planNodes={implementStage?.planNodes}
                   distill={progress.distill}
                   distillAfterAccept={progress.distillAfterAccept}
-                  busy={isRunning || advancing}
+                  busy={isRunning || advancing || isTakeover}
                   onAccept={({ receiptId, confirmedAcIds, confirmAllAcs }) =>
                     onDecideAcceptance({
                       deliveryReceiptId: receiptId,
@@ -2930,14 +3355,27 @@ export function TaskWorkspace({
                     <AlertCircle size={17} />
                     <span>开发实现阶段「{blockedImplementStep.name}」未通过，暂未生成交付回执</span>
                   </h2>
-                  <button
-                    type="button"
-                    className="btn primary sm"
-                    onClick={() => handleSelectStep('implement', blockedImplementStep.key)}
-                  >
-                    <span>前往处理「{blockedImplementStep.name}」</span>
-                    <ArrowRight size={13} />
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {canTakeover && (
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        disabled={takingOver}
+                        onClick={() => void handleTakeoverClick()}
+                      >
+                        <Hand size={13} />
+                        <span>{takingOver ? '接手中…' : '我来接手修复'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      onClick={() => handleSelectStep('implement', blockedImplementStep.key)}
+                    >
+                      <span>前往处理「{blockedImplementStep.name}」</span>
+                      <ArrowRight size={13} />
+                    </button>
+                  </div>
                 </div>
                 <p className="muted" style={{ margin: 0, fontSize: 13 }}>
                   {blockedImplementStep.errorMessage || '请在「开发实现」阶段查看失败详情、重跑检查或退回编码步骤修复。'}

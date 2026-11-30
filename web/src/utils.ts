@@ -1226,6 +1226,43 @@ export function buildTimelineFromAttemptEvents(
         }
         // Keep only high-signal system milestones (knowledge injection hits, fallback notices);
         // drop repetitive status pings and startup boilerplate.
+        if (p.event === 'human_takeover_started') {
+          const reason = String(p.reason ?? '').trim()
+          steps.push({
+            id: ev.id,
+            kind: 'milestone',
+            title: reason ? `人工接手工作区：${reason}` : '人工接手工作区（暂停 AI 执行）',
+            status: 'done',
+          })
+          break
+        }
+        if (p.event === 'human_handback_submitted') {
+          const note = String(p.note ?? '').trim()
+          const action = String(p.action ?? '')
+          const actionLabel =
+            action === 'continue_agent'
+              ? '交还让 AI 继续'
+              : action === 'refresh_receipt'
+                ? '交还并刷新回执'
+                : '交还并重审'
+          steps.push({
+            id: ev.id,
+            kind: 'milestone',
+            title: note ? `人工${actionLabel}：${note}` : `人工${actionLabel}`,
+            status: 'done',
+          })
+          break
+        }
+        if (p.event === 'human_steer_submitted') {
+          const instruction = String(p.instruction ?? '').trim()
+          steps.push({
+            id: ev.id,
+            kind: 'milestone',
+            title: instruction ? `人工中途纠偏：${instruction}` : '人工发送中途纠偏指令',
+            status: 'done',
+          })
+          break
+        }
         if (p.event === 'knowledge_injected') {
           const count = Number(p.injectedCount ?? 0)
           if (count > 0) {

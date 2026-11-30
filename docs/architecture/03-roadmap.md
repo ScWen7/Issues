@@ -12,17 +12,17 @@
   - **R1**：强制新 Run 走通 `clarify → plan → implement → accept` 四阶段并禁用跳过，封堵绕过 `plan` 或方案审查的路径，支持工作包内 AI `review` 阻塞在确定性检查绿灯且无漂移前提下带理由人工放行（`waive`）；
   - **R2**：`stage_sops` 升级为 `(project_id, stage_key, sop_key)` 多开发模板目录与 `_final_gate`，落地 `ExecutionPlan` 静态准入校验、`stage_plan_nodes` 持久化、`DAGStageExecutor`（支持 `needs` / `checkpoint` / `when` / `continueOnFailure` / `forEach` / 有界 `loop`）、工作包与步骤级隔离重试及前端 `PlanNodeTrack`；
   - **R3**：落地多仓 `RepoWorkspaces` 与 per-repo `git worktree` 跨仓并发调度（同仓严格互斥串行）、根 Context 取消排空、多仓 Diff 查看器及 `RepoSnapshots` 联合防漂移。
+- **单机「人在环中」与开放只读上下文 MCP（L4 契约 2）已落地**：
+  - **`implement` 一等「我来接手 / 交还并重审 / 交还让 AI 继续」与中途纠偏（Steer）**：`runs.human_takeover_json` 持久化状态与全量防并发门禁，支持运行中安全停机接手、跨仓改动精准识别（仅重跑改动的仓库包校验及下游）、原地纠偏与时间线留痕；
+  - **本机一键打开工作区 & 只读 `agentplatform context-mcp`**：支持 loopback+同源校验一键在 VS Code / Cursor / Finder / Terminal 打开 worktree，支持签发 8 小时可撤销 Run 级只读 Bearer Token（验收或删除任务自动撤销），暴露 `get_task_context` / `get_latest_feedback` / `search_knowledge` / `read_knowledge` 四个只读工具供外部工具辅助接手。
 
 ---
 
-## 当前重点 · 单机「人在环中」体验收口 + 真实需求闭环验证
+## 当前重点 · 真机需求闭环验证 → 内网团队试跑准备
 
-1. **单机「人在环中」高杠杆缺口补齐**：
-   - **`implement` 一等「我来接手 / 交还并重新送审」与中途纠偏（Steer）**：编码运行中或阻塞/待验收时，支持暂停并切到本地工具在 worktree 中人工微调，交还后自动重扫全触达仓库快照、将受影响旧证据标 `stale` 并一键重查/重新送审；运行中支持带纠偏说明原地重启当前步骤而不丢 worktree 现场；
-   - **开放任务上下文 MCP（L4 契约 2）**：提供只读辅助的 `agentplatform context-mcp`，供研发在个人 IDE / Cursor / T3 Code / 终端接手深改时按需拉取冻结 AC、批准方案、失败反馈与团队知识，绝不替代平台主 Workflow 编排。
-2. **真机连续跑通 Step 2 → Step 3 → Step 4 闭环**：在 ReportHub 连续吃 3–5 条不同规模真需求，完整验证交付验收、防漂移、`distill` 沉淀到下一单 MCP 检索起效的正反馈，按真实体感卡点收敛打磨。
+1. **真机连续跑通 Step 2 → Step 3 → Step 4 闭环**：在 ReportHub 连续吃 3–5 条不同规模真需求，完整验证澄清拍板、实施/人工接手交还重审、交付验收、防漂移、`distill` 沉淀到下一单 MCP 检索起效的正反馈，按真实体感卡点收敛打磨。
+2. **下一大步（Step 5a）· 内网团队化试跑**：单机跑顺后，依托已落地的 PostgreSQL，补齐一次性 Token HTTP Gate 回调、同二进制极轻 `agentplatform runner` 与轻量成员身份。
 3. **R4（明确延后）· 同仓多工作包并行写入与自动合并冲突解决**：待跨仓并行与多子 SOP 编排稳定运行后再视真实需求评估。
-4. **下一大步（Step 5a）· 内网团队化试跑**：单机跑顺后，依托已落地的 PostgreSQL，补齐一次性 Token HTTP Gate 回调、同二进制极轻 `agentplatform runner` 与轻量成员身份。
 
 ---
 

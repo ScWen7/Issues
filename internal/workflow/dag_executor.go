@@ -66,6 +66,9 @@ func (e *Engine) SignalPlanNode(ctx context.Context, in SignalPlanNodeInput) (do
 	if err != nil {
 		return domain.StagePlanNode{}, err
 	}
+	if run.IsHumanTakeoverActive() {
+		return domain.StagePlanNode{}, ErrHumanTakeoverActive
+	}
 	implAct, ok := e.latestStageActivation(ctx, run.ID, domain.StageImplement)
 	if !ok {
 		return domain.StagePlanNode{}, fmt.Errorf("%w: 当前尚未激活开发实现阶段", ErrInvalidAdvance)
@@ -204,6 +207,9 @@ func (e *Engine) RetryPlanNode(ctx context.Context, in RetryPlanNodeInput) (doma
 	run, err := e.store.GetRun(ctx, in.RunID)
 	if err != nil {
 		return domain.NodeAttempt{}, err
+	}
+	if run.IsHumanTakeoverActive() {
+		return domain.NodeAttempt{}, ErrHumanTakeoverActive
 	}
 	task, err := e.store.GetTask(ctx, run.TaskID)
 	if err != nil {
@@ -668,6 +674,10 @@ func (e *Engine) executeImplementDAGLocked(
 						actionToRun = in.Action
 						stepKeyToRun = in.TargetStepKey
 						stepRetryConsumed = true
+					} else if stepKey, ok := in.PlanNodeTargetSteps[target.NodeKey]; ok && stepKey != "" {
+						actionToRun = StageActionReplayFromStep
+						stepKeyToRun = stepKey
+						delete(in.PlanNodeTargetSteps, target.NodeKey)
 					}
 					promptOvr := nodePromptOverrides[target.NodeKey]
 					delete(nodePromptOverrides, target.NodeKey)

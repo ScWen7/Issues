@@ -509,6 +509,29 @@ export interface ReviewPayload {
   waived_blocking_issues?: string[]
 }
 
+export interface HumanTakeoverState {
+  active: boolean
+  takenOverAt: string
+  takenOverBy?: string
+  reason?: string
+  prevStatus?: string
+  preSnapshots?: Record<string, string>
+}
+
+export interface ContextTokenResponse {
+  runId: string
+  taskId: string
+  projectId: string
+  token: string
+  maskedToken: string
+  expiresAt: string
+  apiBaseUrl: string
+  command: string
+  args: string[]
+  mcpConfigJson: string
+  claudeAddCmd: string
+}
+
 export interface Run {
   id: string
   taskId: string
@@ -521,6 +544,7 @@ export interface Run {
   baseCommit?: string
   currentHeadCommit?: string
   repoWorkspaces?: Record<string, { repoKey: string; repoPath: string; workspacePath: string; branch?: string; baseCommit?: string; headCommit?: string }>
+  humanTakeover?: HumanTakeoverState
   status: string
   createdAt: string
 }

@@ -29,15 +29,19 @@ func (s *Store) CreateRun(ctx context.Context, r domain.Run) error {
 	if r.FlowSnapshot != nil {
 		flowSnapJSON = mustJSON(r.FlowSnapshot)
 	}
+	humanTakeoverJSON := "null"
+	if r.HumanTakeover != nil {
+		humanTakeoverJSON = mustJSON(r.HumanTakeover)
+	}
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO runs (
 			id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, status, created_at, updated_at, completed_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+			model_overrides_json, human_takeover_json, status, created_at, updated_at, completed_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
 		r.ID, r.TaskID, r.ProjectID, r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
 		r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
-		mustJSON(overrides), string(r.Status), r.CreatedAt, r.UpdatedAt,
+		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.CreatedAt, r.UpdatedAt,
 		r.CompletedAt,
 	)
 	return err
@@ -56,15 +60,19 @@ func (s *Store) UpdateRun(ctx context.Context, r domain.Run) error {
 	if r.FlowSnapshot != nil {
 		flowSnapJSON = mustJSON(r.FlowSnapshot)
 	}
+	humanTakeoverJSON := "null"
+	if r.HumanTakeover != nil {
+		humanTakeoverJSON = mustJSON(r.HumanTakeover)
+	}
 	res, err := s.db.Exec(ctx, `
 		UPDATE runs SET
 			workflow_template_id = $1, template_snapshot_json = $2, flow_snapshot_json = $3,
 			workspace_path = $4, repo_workspaces_json = $5, worktree_branch = $6, base_commit = $7, current_head_commit = $8,
-			model_overrides_json = $9, status = $10, updated_at = $11, completed_at = $12
-		WHERE id = $13`,
+			model_overrides_json = $9, human_takeover_json = $10, status = $11, updated_at = $12, completed_at = $13
+		WHERE id = $14`,
 		r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
 		r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
-		mustJSON(overrides), string(r.Status), r.UpdatedAt, r.CompletedAt,
+		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.UpdatedAt, r.CompletedAt,
 		r.ID,
 	)
 	if err != nil {
@@ -81,7 +89,7 @@ func (s *Store) GetRun(ctx context.Context, id string) (domain.Run, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, status, created_at, updated_at, completed_at
+			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 		FROM runs WHERE id = $1`, id)
 	return scanRun(row)
 }
@@ -90,7 +98,7 @@ func (s *Store) ListRunsByTask(ctx context.Context, taskID string) ([]domain.Run
 	rows, err := s.db.Query(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, status, created_at, updated_at, completed_at
+			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 		FROM runs WHERE task_id = $1 ORDER BY created_at DESC`, taskID)
 	if err != nil {
 		return nil, err
@@ -109,13 +117,13 @@ func (s *Store) ListRunsByTask(ctx context.Context, taskID string) ([]domain.Run
 
 func scanRun(sc scanner) (domain.Run, error) {
 	var r domain.Run
-	var snapJSON, flowSnapJSON, repoWorkspacesJSON, overridesJSON, status string
+	var snapJSON, flowSnapJSON, repoWorkspacesJSON, overridesJSON, humanTakeoverJSON, status string
 	var createdAt, updatedAt time.Time
 	var completedAt *time.Time
 	err := sc.Scan(
 		&r.ID, &r.TaskID, &r.ProjectID, &r.WorkflowTemplateID, &snapJSON, &flowSnapJSON,
 		&r.WorkspacePath, &repoWorkspacesJSON, &r.WorktreeBranch, &r.BaseCommit, &r.CurrentHeadCommit,
-		&overridesJSON, &status, &createdAt, &updatedAt, &completedAt,
+		&overridesJSON, &humanTakeoverJSON, &status, &createdAt, &updatedAt, &completedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, repo.ErrNotFound
@@ -135,6 +143,12 @@ func scanRun(sc scanner) (domain.Run, error) {
 	}
 	if overridesJSON != "" {
 		_ = json.Unmarshal([]byte(overridesJSON), &r.ModelOverrides)
+	}
+	if humanTakeoverJSON != "" && humanTakeoverJSON != "null" && humanTakeoverJSON != "{}" {
+		var ht domain.HumanTakeoverState
+		if json.Unmarshal([]byte(humanTakeoverJSON), &ht) == nil && ht.Active {
+			r.HumanTakeover = &ht
+		}
 	}
 	r.Status = domain.RunStatus(status)
 	r.CreatedAt = createdAt

@@ -7,6 +7,7 @@ import type {
   ChatMessage,
   ChatSession,
   ChatSessionDetail,
+  ContextTokenResponse,
   DeliveryFlow,
   ExecutionPlan,
   HarnessAsset,
@@ -17,6 +18,7 @@ import type {
   HarnessKind,
   HarnessPublishResponse,
   HarnessStepSnapshot,
+  HumanTakeoverState,
   KnowledgeItem,
   KnowledgeKind,
   KnowledgeStatus,
@@ -221,6 +223,52 @@ export const api = {
   getRunDiff: (id: string) => req<RunDiffResponse>(`/api/runs/${encodeURIComponent(id)}/diff`),
   stopRun: (runId: string) =>
     req<{ stopped: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
+  takeoverRun: (runId: string, body?: { reason?: string }) =>
+    req<{ run: Run; takeover: HumanTakeoverState; wasRunning: boolean }>(
+      `/api/runs/${encodeURIComponent(runId)}/takeover`,
+      { method: 'POST', body: JSON.stringify(body ?? {}) },
+    ),
+  handbackRun: (
+    runId: string,
+    body?: { mode?: 'resubmit' | 'continue_agent'; note?: string; planNodeKey?: string; async?: boolean },
+  ) =>
+    req<{
+      run: Run
+      mode: string
+      action: string
+      changedRepos?: string[]
+      targetStep?: string
+      targetNode?: string
+    }>(`/api/runs/${encodeURIComponent(runId)}/handback`, {
+      method: 'POST',
+      body: JSON.stringify({ async: true, ...(body ?? {}) }),
+    }),
+  steerRun: (
+    runId: string,
+    body: { instruction: string; planNodeKey?: string; stepKey?: string; async?: boolean },
+  ) =>
+    req<{
+      run: Run
+      wasRunning: boolean
+      targetNode?: string
+      targetStep?: string
+    }>(`/api/runs/${encodeURIComponent(runId)}/steer`, {
+      method: 'POST',
+      body: JSON.stringify({ async: true, ...body }),
+    }),
+  openWorkspace: (
+    runId: string,
+    body: { tool: 'finder' | 'vscode' | 'cursor' | 'terminal'; repoKey?: string },
+  ) =>
+    req<{ opened: boolean; tool: string; path: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/open-workspace`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  mintContextToken: (runId: string) =>
+    req<ContextTokenResponse>(`/api/runs/${encodeURIComponent(runId)}/context-token`, {
+      method: 'POST',
+      body: '{}',
+    }),
   switchRunWorkflow: (runId: string, workflowTemplateId: string) =>
     req<Run>(`/api/runs/${encodeURIComponent(runId)}/workflow`, {
       method: 'PATCH',

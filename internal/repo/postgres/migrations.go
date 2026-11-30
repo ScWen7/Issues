@@ -467,6 +467,7 @@ CREATE TABLE IF NOT EXISTS knowledge_access_logs (
 CREATE INDEX IF NOT EXISTS idx_knowledge_access_created ON knowledge_access_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_knowledge_access_item ON knowledge_access_logs(knowledge_item_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_knowledge_access_run ON knowledge_access_logs(run_id, created_at ASC);
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS human_takeover_json JSONB NOT NULL DEFAULT 'null';
 
 CREATE INDEX IF NOT EXISTS idx_knowledge_items_trgm ON knowledge_items USING gin ((title || ' ' || content) public.gin_trgm_ops);
 `

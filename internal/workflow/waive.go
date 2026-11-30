@@ -132,6 +132,9 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 	if err != nil {
 		return waivePrepResult{}, err
 	}
+	if run.IsHumanTakeoverActive() {
+		return waivePrepResult{}, fmt.Errorf("%w: %v", ErrWaiveConflict, ErrHumanTakeoverActive)
+	}
 	task, err := e.store.GetTask(ctx, run.TaskID)
 	if err != nil {
 		return waivePrepResult{}, err

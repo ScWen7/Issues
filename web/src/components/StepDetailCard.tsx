@@ -68,6 +68,7 @@ interface StepDetailCardProps {
   downstreamStepNames: string[]
   aliases: string[]
   isRunRunning: boolean
+  isTakeover?: boolean
   elapsedSec: number
   changedFileCount: number
   onOpenDiff: () => void
@@ -120,6 +121,7 @@ export function StepDetailCard({
   downstreamStepNames,
   aliases,
   isRunRunning,
+  isTakeover = false,
   elapsedSec,
   changedFileCount,
   onOpenDiff,
@@ -1046,7 +1048,7 @@ export function StepDetailCard({
                           {reviewPayload.blocking_issues!.map((issue, idx) => (
                             <div key={idx} className="review-issue-row">
                               <span className="review-issue-text">{issue}</span>
-                              {!isRunRunning && isLatestAttemptSelected && (
+                              {!isRunRunning && !isTakeover && isLatestAttemptSelected && (
                                 <button
                                   type="button"
                                   className="btn ghost xs review-issue-inject-btn"
@@ -1141,6 +1143,7 @@ export function StepDetailCard({
 
       {/* Sticky Footer Actions: unified minimal surface */}
       {!isRunRunning &&
+        !isTakeover &&
         isLatestAttemptSelected &&
         (step.attemptCount > 0 || (stage.status === 'pending' && Boolean(onStartStage))) && (
           <div className="step-detail-footer-wrap">

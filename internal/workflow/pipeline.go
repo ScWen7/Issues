@@ -34,6 +34,8 @@ var (
 	// ErrCheckFailedNeedsAction indicates the deterministic check node failed and awaits explicit human action
 	// ("return to implement" or "re-check"), never silently auto-restarting coding.
 	ErrCheckFailedNeedsAction = errors.New("确定性检查未通过，请查看失败原因后手动点击「退回编码修复」或「重新检查」")
+	// ErrHumanTakeoverActive indicates a human currently owns the implement workspace and must hand back first.
+	ErrHumanTakeoverActive = errors.New("当前任务正处于人工接手状态，请先交还后再继续")
 )
 
 // AdvanceRunInput drives the Run forward to its next stage along its SOP template.
@@ -83,6 +85,7 @@ type RunStageInput struct {
 	Action              StageActionKind
 	PlanNodeKey         string
 	TargetStepKey       string
+	PlanNodeTargetSteps map[string]string
 	ModelAlias          string
 	ModelOverride       *domain.ModelSpec
 	PromptOverride      string
@@ -284,6 +287,9 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 	run, err := e.store.GetRun(ctx, in.RunID)
 	if err != nil {
 		return AdvancePlan{}, domain.Run{}, err
+	}
+	if run.IsHumanTakeoverActive() {
+		return AdvancePlan{}, run, ErrHumanTakeoverActive
 	}
 	task, err := e.store.GetTask(ctx, run.TaskID)
 	if err != nil {
@@ -654,6 +660,9 @@ func (e *Engine) prepareReturnToImplementLocked(ctx context.Context, in ReturnTo
 		return RunStageInput{}, err
 	}
 	flow := run.EffectiveFlow()
+	if run.IsHumanTakeoverActive() {
+		return RunStageInput{}, ErrHumanTakeoverActive
+	}
 	if !flow.HasStage(domain.StageImplement) {
 		return RunStageInput{}, fmt.Errorf("%w: 当前研发流程不包含开发实现阶段", ErrInvalidAdvance)
 	}
@@ -866,6 +875,9 @@ func (e *Engine) prepareRetryStageStepLocked(ctx context.Context, in RetryStageS
 	if err != nil {
 		return RunStageInput{}, err
 	}
+	if run.IsHumanTakeoverActive() {
+		return RunStageInput{}, ErrHumanTakeoverActive
+	}
 	if !run.EffectiveFlow().HasStage(in.StageKey) {
 		return RunStageInput{}, fmt.Errorf("当前研发流程不包含阶段 %s", in.StageKey)
 	}
@@ -977,6 +989,9 @@ func (e *Engine) prepareReworkStageLocked(ctx context.Context, in ReworkStageInp
 	}
 	if task.Status == domain.TaskStatusAccepted {
 		return RunStageInput{}, fmt.Errorf("%w: 任务已验收通过，不能直接退回主线返工", ErrInvalidAdvance)
+	}
+	if run.IsHumanTakeoverActive() {
+		return RunStageInput{}, ErrHumanTakeoverActive
 	}
 	flow := run.EffectiveFlow()
 	if !flow.HasStage(in.StageKey) {

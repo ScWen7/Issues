@@ -1602,6 +1602,9 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 	if err != nil {
 		return domain.NodeAttempt{}, err
 	}
+	if run.IsHumanTakeoverActive() {
+		return domain.NodeAttempt{}, ErrHumanTakeoverActive
+	}
 	mode := in.Mode
 	if mode == "" {
 		mode = RetryModeSingle
@@ -2125,6 +2128,9 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 	run, err := e.store.GetRun(ctx, receipt.RunID)
 	if err != nil {
 		return domain.AcceptanceDecision{}, err
+	}
+	if run.IsHumanTakeoverActive() {
+		return domain.AcceptanceDecision{}, ErrHumanTakeoverActive
 	}
 
 	now := time.Now().UTC()
