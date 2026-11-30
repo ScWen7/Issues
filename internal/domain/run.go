@@ -60,6 +60,20 @@ type HumanTakeoverState struct {
 	PreSnapshots map[string]string `json:"preSnapshots,omitempty"`
 }
 
+// WorkspaceMode controls which local directory a Run uses for implementation.
+type WorkspaceMode string
+
+const (
+	WorkspaceModeLocal            WorkspaceMode = "local"
+	WorkspaceModeNewWorktree      WorkspaceMode = "new_worktree"
+	WorkspaceModeExistingWorktree WorkspaceMode = "existing_worktree"
+)
+
+// IsValid reports whether m is empty (legacy/unspecified) or one of the supported workspace modes.
+func (m WorkspaceMode) IsValid() bool {
+	return m == "" || m == WorkspaceModeLocal || m == WorkspaceModeNewWorktree || m == WorkspaceModeExistingWorktree
+}
+
 // Run is a managed execution of a Task using a frozen L1 DeliveryFlow snapshot (and legacy TemplateSnapshot fallback).
 type Run struct {
 	ID                 string                   `json:"id"`
@@ -68,6 +82,7 @@ type Run struct {
 	WorkflowTemplateID string                   `json:"workflowTemplateId"`
 	TemplateSnapshot   WorkflowTemplate         `json:"templateSnapshot"`
 	FlowSnapshot       *DeliveryFlow            `json:"flowSnapshot,omitempty"`
+	WorkspaceMode      WorkspaceMode            `json:"workspaceMode,omitempty"`
 	WorkspacePath      string                   `json:"workspacePath"`
 	RepoWorkspaces     map[string]RepoWorkspace `json:"repoWorkspaces,omitempty"`
 	WorktreeBranch     string                   `json:"worktreeBranch,omitempty"`

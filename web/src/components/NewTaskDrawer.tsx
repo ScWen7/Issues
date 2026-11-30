@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, Copy, FileText, Play, Sparkles, Upload, X } from 'lucide-react'
 import { api } from '../api'
-import type { DeliveryFlow, Project, ProjectStageSOPItem, WorkflowTemplate } from '../types'
+import type { DeliveryFlow, Project, ProjectStageSOPItem, WorkflowTemplate, WorkspaceMode } from '../types'
 import { PopoverSelect, type PopoverOption } from './PopoverSelect'
+import { WorkspaceModePicker } from './WorkspaceModePicker'
 
 interface Props {
   open: boolean
@@ -55,6 +56,8 @@ export function NewTaskDrawer({
   const [copiedTemplate, setCopiedTemplate] = useState(false)
   const [workflowId, setWorkflowId] = useState('')
   const [workspacePath, setWorkspacePath] = useState('')
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('local')
+  const [existingWorktreePath, setExistingWorktreePath] = useState('')
   const [autoStart, setAutoStart] = useState(true)
   const [submitting, setSubmitting] = useState(false)
 
@@ -63,6 +66,8 @@ export function NewTaskDrawer({
       const defId = project?.defaultWorkflowId
       const validDefault = flows.find((f) => f.id === defId && f.stages.length === 4)?.id
       setWorkflowId(validDefault || flows[0]?.id || 'standard-delivery')
+      setWorkspaceMode('local')
+      setExistingWorktreePath('')
       const repoCount = project?.repos?.length ?? 0
       if (repoCount > 1) {
         setWorkspacePath('')
@@ -89,7 +94,7 @@ export function NewTaskDrawer({
         value: '',
         label: '自动（由技术方案按需分配涉及仓库）',
         meta: '推荐 · 多仓',
-        description: '技术方案阶段可跨仓探索全部仓库，开发实现时仅为实际涉及的仓库按需创建独立 Worktree',
+        description: '技术方案阶段可跨仓探索全部仓库，开发实现时按所选工作目录模式在涉及仓库中执行',
       },
       ...items,
     ]
@@ -134,6 +139,14 @@ export function NewTaskDrawer({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
     if (!project) return
+    if (workspaceMode === 'existing_worktree' && !existingWorktreePath.trim()) {
+      onNotify('请选择一个已有的 worktree 目录', true)
+      return
+    }
+    const effectiveWorkspacePath =
+      workspaceMode === 'existing_worktree'
+        ? existingWorktreePath.trim()
+        : workspacePath || undefined
 
     if (mode === 'new') {
       if (!title.trim() && !symptom.trim()) {
@@ -147,7 +160,8 @@ export function NewTaskDrawer({
           title: title.trim() || undefined,
           businessSymptom: symptom.trim() || title.trim(),
           workflowTemplateId: workflowId || undefined,
-          workspacePath: workspacePath || undefined,
+          workspaceMode,
+          workspacePath: effectiveWorkspacePath,
           autoStart,
         })
         setTitle('')
@@ -184,7 +198,8 @@ export function NewTaskDrawer({
           ? { adapter: 'markdown_import', url: cleanUrl }
           : { adapter: 'markdown_import' },
         workflowTemplateId: workflowId || undefined,
-        workspacePath: workspacePath || undefined,
+        workspaceMode,
+        workspacePath: effectiveWorkspacePath,
         autoStart: shouldAutoStart,
       })
       setTitle('')
@@ -254,11 +269,30 @@ export function NewTaskDrawer({
               <PopoverSelect
                 value={workspacePath}
                 options={repoOptions}
-                onChange={setWorkspacePath}
+                onChange={(val) => {
+                  setWorkspacePath(val)
+                  if (workspaceMode === 'existing_worktree') {
+                    setExistingWorktreePath('')
+                  }
+                }}
                 placeholder="自动（由技术方案按需分配涉及仓库）"
               />
             </div>
           )}
+
+          <div className="field-group">
+            <label className="field-label">工作目录（默认直接使用项目目录，并行任务时再按需开 worktree）</label>
+            <WorkspaceModePicker
+              projectId={project?.id}
+              repoPath={workspacePath || project?.repos?.[0]?.path || project?.repoPath || ''}
+              mode={workspaceMode}
+              worktreePath={existingWorktreePath}
+              onChange={({ mode: nextMode, worktreePath: nextWt }) => {
+                setWorkspaceMode(nextMode)
+                setExistingWorktreePath(nextWt)
+              }}
+            />
+          </div>
 
           {mode === 'new' ? (
             <>

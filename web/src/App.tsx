@@ -688,7 +688,9 @@ export function App() {
                   addAcs: input.addAcs,
                   addDecisions: input.addDecisions,
                   executionPlan: input.executionPlan,
-                  useWorktree: input.useWorktree ?? true,
+                  workspaceMode: input.workspaceMode,
+                  workspacePath: input.workspacePath,
+                  useWorktree: input.useWorktree,
                   autoAdvance: shouldAutoAdvance,
                   async: true,
                 })

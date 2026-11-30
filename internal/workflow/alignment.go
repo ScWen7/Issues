@@ -42,6 +42,8 @@ type ConfirmStageInput struct {
 	AddACs            []domain.AcceptanceCriterion `json:"addAcs,omitempty"`
 	AddDecisions      []domain.DecisionRecord      `json:"addDecisions,omitempty"`
 	ExecutionPlan     *domain.ExecutionPlan        `json:"executionPlan,omitempty"`
+	WorkspaceMode     domain.WorkspaceMode         `json:"workspaceMode,omitempty"`
+	WorkspacePath     string                       `json:"workspacePath,omitempty"`
 	UseWorktree       bool                         `json:"useWorktree,omitempty"`
 	DisableWorktree   bool                         `json:"disableWorktree,omitempty"`
 	PromptOverride    string                       `json:"promptOverride,omitempty"`
@@ -249,9 +251,15 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 		return ConfirmStageResult{}, err
 	}
 
+	disableWT := resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
 	lockDir := ""
-	if in.NodeKey == "plan" && !in.UseWorktree {
+	if in.NodeKey == "plan" && disableWT {
 		lockDir = run.WorkspacePath
+		if p := strings.TrimSpace(in.WorkspacePath); p != "" {
+			lockDir = p
+		} else if in.WorkspaceMode == domain.WorkspaceModeLocal {
+			lockDir = defaultProjectWorkspacePath(proj)
+		}
 	}
 	if err := e.acquireRunLock(run.ID, lockDir); err != nil {
 		return ConfirmStageResult{}, err
@@ -435,7 +443,7 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 						Action:          StageActionStart,
 						ModelAlias:      in.ModelAlias,
 						PromptOverride:  in.PromptOverride,
-						DisableWorktree: in.DisableWorktree,
+						DisableWorktree: disableWT,
 					}
 					res.NextStarted = true
 					res.NextNodeKey = string(nextStage.Key)
@@ -515,6 +523,13 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 		preCreatedActivationID = implAct.ID
 	}
 
+	if in.WorkspaceMode != "" || strings.TrimSpace(in.WorkspacePath) != "" {
+		if err := e.applyRunWorkspaceOverrideLocked(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
+			return ConfirmStageResult{}, err
+		}
+		disableWT = resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
+	}
+
 	e.emitRunSystemEvent(ctx, run.ID, latest.ID, map[string]any{
 		"event":    "plan_approved",
 		"stageKey": domain.StagePlan,
@@ -530,7 +545,7 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 		Action:          StageActionStart,
 		PromptOverride:  in.PromptOverride,
 		ModelAlias:      in.ModelAlias,
-		DisableWorktree: in.DisableWorktree,
+		DisableWorktree: disableWT,
 	}
 
 	res := ConfirmStageResult{

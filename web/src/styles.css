@@ -9739,3 +9739,247 @@ html[data-theme="dark"] .exec-split .ctx-drawer-backdrop {
   margin-top: 6px;
 }
 
+/* ---------- Workspace Mode Picker (项目目录 / 新建 worktree / 已有 worktree) ---------- */
+.ws-mode-picker {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
+.ws-mode-picker.md {
+  width: 100%;
+}
+.ws-mode-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+  text-align: left;
+}
+.ws-mode-picker.md .ws-mode-trigger {
+  width: 100%;
+  padding: 8px 11px;
+  font-size: 13px;
+}
+.ws-mode-picker.sm .ws-mode-trigger {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+}
+.ws-mode-trigger:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+}
+.ws-mode-picker.open .ws-mode-trigger {
+  border-color: var(--accent);
+}
+.ws-mode-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.ws-mode-icon {
+  flex-shrink: 0;
+  color: var(--ink-2);
+}
+.ws-mode-trigger-label {
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ws-mode-trigger-sub {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.ws-mode-caret {
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--ink-3);
+}
+.ws-mode-menu {
+  position: absolute;
+  left: 0;
+  z-index: 60;
+  min-width: 280px;
+  max-width: min(400px, 86vw);
+  width: max-content;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-panel);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ws-mode-picker.md .ws-mode-menu {
+  width: 100%;
+  max-width: 100%;
+}
+.ws-mode-menu.placement-bottom {
+  top: calc(100% + 6px);
+}
+.ws-mode-menu.placement-top {
+  bottom: calc(100% + 6px);
+}
+.ws-mode-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+.ws-mode-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.ws-mode-item.selected {
+  background: var(--bg-active);
+}
+.ws-mode-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ws-mode-item-icon {
+  flex-shrink: 0;
+  color: var(--ink-2);
+}
+.ws-mode-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.ws-mode-item-title {
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ws-mode-item-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.ws-mode-check {
+  flex-shrink: 0;
+  color: var(--accent-ink);
+}
+.ws-mode-divider {
+  height: 1px;
+  background: var(--line-soft);
+  margin: 4px 4px;
+}
+.ws-mode-existing-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.ws-mode-existing-toggle {
+  flex: 1;
+}
+.ws-mode-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-2);
+  border: 1px solid var(--line);
+}
+.ws-mode-refresh-btn {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ws-mode-refresh-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.ws-mode-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 4px 2px 24px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.ws-mode-subitem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+.ws-mode-subitem:hover {
+  background: var(--bg-hover);
+}
+.ws-mode-subitem.selected {
+  background: var(--bg-active);
+}
+.ws-mode-subitem-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ws-mode-subitem-branch {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-mode-subitem-path {
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-mode-empty {
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+

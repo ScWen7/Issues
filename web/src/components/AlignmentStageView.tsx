@@ -29,7 +29,9 @@ import type {
   StageKey,
   StageSOP,
   Task,
+  WorkspaceMode,
 } from '../types'
+import { WorkspaceModePicker } from './WorkspaceModePicker'
 import {
   buildTimelineFromAttemptEvents,
   formatDuration,
@@ -78,6 +80,8 @@ interface AlignmentStageViewProps {
     addAcs?: { text: string; source?: string; confirmed?: boolean }[]
     addDecisions?: { questionId?: string; prompt: string; answer: string }[]
     executionPlan?: ExecutionPlan
+    workspaceMode?: WorkspaceMode
+    workspacePath?: string
     useWorktree?: boolean
     autoAdvance?: boolean
   }) => Promise<void>
@@ -252,8 +256,10 @@ export function AlignmentStageView({
   const [sending, setSending] = useState(false)
   const [confirming, setConfirming] = useState(false)
   const [regenerating, setRegenerating] = useState(false)
-  const [useWorktree, setUseWorktree] = useState(true)
-  const [showWorktreeToggle, setShowWorktreeToggle] = useState(false)
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(run.workspaceMode || 'local')
+  const [existingWorktreePath, setExistingWorktreePath] = useState<string>(
+    run.workspaceMode === 'existing_worktree' ? run.workspacePath : '',
+  )
   const [bindRepoInput, setBindRepoInput] = useState(project?.repoPath ?? '')
   const [bindingRepo, setBindingRepo] = useState(false)
   const [showReturnClarify, setShowReturnClarify] = useState(false)
@@ -263,7 +269,9 @@ export function AlignmentStageView({
   useEffect(() => {
     setShowReturnClarify(false)
     setReturnReason('')
-  }, [run.id, stage])
+    setWorkspaceMode(run.workspaceMode || 'local')
+    setExistingWorktreePath(run.workspaceMode === 'existing_worktree' ? run.workspacePath : '')
+  }, [run.id, run.workspaceMode, run.workspacePath, stage])
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   const chatBottomRef = useRef<HTMLDivElement | null>(null)
@@ -448,7 +456,11 @@ export function AlignmentStageView({
         confirmedAcIds,
         addDecisions,
         executionPlan: stage === 'plan' && editedPlan ? editedPlan : undefined,
-        useWorktree: stage === 'plan' ? useWorktree : undefined,
+        workspaceMode: stage === 'plan' ? workspaceMode : undefined,
+        workspacePath:
+          stage === 'plan' && workspaceMode === 'existing_worktree'
+            ? existingWorktreePath
+            : undefined,
         autoAdvance: stage === 'plan',
       })
       setSelectedAnswers({})
@@ -1388,23 +1400,26 @@ export function AlignmentStageView({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                   <div className="inline-foot-bar">
                     <div className="plan-workspace-row" style={{ marginBottom: 0, flex: 1, minWidth: 0 }}>
-                      <span className="plan-workspace-path" title={effectiveRepoPath}>
-                        <FolderGit2 size={12} style={{ flexShrink: 0 }} />
-                        <code className="mono">{effectiveRepoPath}</code>
-                        {run.worktreeBranch
-                          ? ` (${run.worktreeBranch})`
-                          : useWorktree
-                            ? ' · 独立 Worktree'
-                            : ''}
-                      </span>
-                      {!run.worktreeBranch && (
-                        <button
-                          type="button"
-                          className="link-btn"
-                          onClick={() => setShowWorktreeToggle((v) => !v)}
-                        >
-                          {showWorktreeToggle ? '收起' : '更改'}
-                        </button>
+                      {run.worktreeBranch?.startsWith('ap/') ? (
+                        <span className="plan-workspace-path" title={effectiveRepoPath}>
+                          <FolderGit2 size={12} style={{ flexShrink: 0 }} />
+                          <code className="mono">{effectiveRepoPath}</code>
+                          {` (${run.worktreeBranch})`}
+                        </span>
+                      ) : (
+                        <WorkspaceModePicker
+                          size="sm"
+                          placement="top"
+                          projectId={project?.id}
+                          repoPath={project?.repoPath || effectiveRepoPath}
+                          mode={workspaceMode}
+                          worktreePath={existingWorktreePath}
+                          disabled={isRunning || confirming}
+                          onChange={({ mode: nextMode, worktreePath: nextWt }) => {
+                            setWorkspaceMode(nextMode)
+                            setExistingWorktreePath(nextWt)
+                          }}
+                        />
                       )}
                     </div>
                     <div className="inline-foot-actions">
@@ -1439,7 +1454,13 @@ export function AlignmentStageView({
                       <button
                         type="button"
                         className={showReturnClarify ? 'btn secondary sm' : 'btn primary sm'}
-                        disabled={showReturnClarify || confirming || isRunning || Boolean(reviewStatus?.running)}
+                        disabled={
+                          showReturnClarify ||
+                          confirming ||
+                          isRunning ||
+                          Boolean(reviewStatus?.running) ||
+                          (workspaceMode === 'existing_worktree' && !existingWorktreePath.trim())
+                        }
                         onClick={() => void handleConfirm(false)}
                       >
                         <Check size={13} />
@@ -1497,18 +1518,6 @@ export function AlignmentStageView({
                         </button>
                       </div>
                     </div>
-                  )}
-                  {showWorktreeToggle && !run.worktreeBranch && (
-                    <label className="ac-item" style={{ cursor: 'pointer', fontSize: 12 }}>
-                      <span className="ac-item-left">
-                        <input
-                          type="checkbox"
-                          checked={useWorktree}
-                          onChange={(e) => setUseWorktree(e.target.checked)}
-                        />
-                        <span>自动派生外部独立 git worktree 隔离开发</span>
-                      </span>
-                    </label>
                   )}
                 </div>
               )

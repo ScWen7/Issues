@@ -40,13 +40,15 @@ var (
 
 // AdvanceRunInput drives the Run forward to its next stage along its SOP template.
 type AdvanceRunInput struct {
-	RunID             string `json:"runId"`
-	ExpectedAttemptID string `json:"expectedAttemptId,omitempty"`
-	ModelAlias        string `json:"modelAlias,omitempty"`
-	PromptOverride    string `json:"promptOverride,omitempty"`
-	UseWorktree       bool   `json:"useWorktree,omitempty"`
-	DisableWorktree   bool   `json:"disableWorktree,omitempty"`
-	Async             bool   `json:"async,omitempty"`
+	RunID             string               `json:"runId"`
+	ExpectedAttemptID string               `json:"expectedAttemptId,omitempty"`
+	ModelAlias        string               `json:"modelAlias,omitempty"`
+	PromptOverride    string               `json:"promptOverride,omitempty"`
+	WorkspaceMode     domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	WorkspacePath     string               `json:"workspacePath,omitempty"`
+	UseWorktree       bool                 `json:"useWorktree,omitempty"`
+	DisableWorktree   bool                 `json:"disableWorktree,omitempty"`
+	Async             bool                 `json:"async,omitempty"`
 }
 
 // ReturnToImplementInput explicitly bounces a failed deterministic check node back to implement -> check.
@@ -305,6 +307,14 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 		}
 	}
 
+	proj, _ := e.store.GetProject(ctx, run.ProjectID)
+	if in.WorkspaceMode != "" || strings.TrimSpace(in.WorkspacePath) != "" {
+		if err := e.applyRunWorkspaceOverrideLocked(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
+			return AdvancePlan{}, run, err
+		}
+	}
+	disableWT := resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
+
 	activations, _ := e.store.ListNodeActivations(ctx, run.ID)
 	attempts, _ := e.store.ListNodeAttempts(ctx, run.ID)
 
@@ -344,12 +354,11 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 				ClaimedActivationID: act.ID,
 				PromptOverride:      prompt,
 				ModelAlias:          in.ModelAlias,
-				DisableWorktree:     in.DisableWorktree,
+				DisableWorktree:     disableWT,
 			}, run, nil
 		}
 	}
 
-	proj, _ := e.store.GetProject(ctx, run.ProjectID)
 	flow := run.EffectiveFlow()
 	var lastSucceeded *domain.NodeAttempt
 
@@ -385,7 +394,7 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 									ClaimedActivationID: implAct.ID,
 									PromptOverride:      in.PromptOverride,
 									ModelAlias:          in.ModelAlias,
-									DisableWorktree:     in.DisableWorktree,
+									DisableWorktree:     disableWT,
 								}, run, nil
 							}
 						} else if fgSOP, hasFG := implAct.SubSOPSnapshots[domain.SOPKeyFinalGate]; hasFG && len(fgSOP.Steps) > 0 {
@@ -400,7 +409,7 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 									ClaimedActivationID: implAct.ID,
 									PromptOverride:      in.PromptOverride,
 									ModelAlias:          in.ModelAlias,
-									DisableWorktree:     in.DisableWorktree,
+									DisableWorktree:     disableWT,
 								}, run, nil
 							}
 						} else {
@@ -418,7 +427,7 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 								ClaimedActivationID: implAct.ID,
 								PromptOverride:      in.PromptOverride,
 								ModelAlias:          in.ModelAlias,
-								DisableWorktree:     in.DisableWorktree,
+								DisableWorktree:     disableWT,
 							}, run, nil
 						}
 					}
@@ -476,7 +485,7 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 			ClaimedActivationID: claimedActID,
 			PromptOverride:      in.PromptOverride,
 			ModelAlias:          in.ModelAlias,
-			DisableWorktree:     in.DisableWorktree,
+			DisableWorktree:     disableWT,
 		}, run, nil
 	}
 
@@ -1229,6 +1238,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 			return domain.NodeAttempt{}, bindErr
 		}
 	}
+	in.DisableWorktree = resolveDisableWorktree(run, "", in.DisableWorktree, false)
 	if in.StageKey == domain.StageImplement {
 		if wtErr := e.ensureImplementWorktreeLocked(ctx, &run, proj, in.DisableWorktree); wtErr != nil {
 			return domain.NodeAttempt{}, wtErr
@@ -1551,14 +1561,24 @@ func (e *Engine) ensureImplementWorktreeLocked(ctx context.Context, run *domain.
 	}
 	if len(proj.Repos) > 0 && origPath != "" {
 		cleanOrig := filepath.Clean(origPath)
+		origCommon, _ := runtime.GitCommonDir(ctx, origPath)
 		for _, r := range proj.Repos {
-			if strings.TrimSpace(r.Path) != "" && filepath.Clean(r.Path) == cleanOrig {
+			if strings.TrimSpace(r.Path) == "" {
+				continue
+			}
+			matched := filepath.Clean(r.Path) == cleanOrig
+			if !matched && origCommon != "" {
+				if repoCommon, err := runtime.GitCommonDir(ctx, r.Path); err == nil && repoCommon == origCommon {
+					matched = true
+				}
+			}
+			if matched {
 				if run.RepoWorkspaces == nil {
 					run.RepoWorkspaces = make(map[string]domain.RepoWorkspace)
 				}
 				run.RepoWorkspaces[r.Name] = domain.RepoWorkspace{
 					RepoKey:       r.Name,
-					RepoPath:      origPath,
+					RepoPath:      r.Path,
 					WorkspacePath: run.WorkspacePath,
 					Branch:        run.WorktreeBranch,
 					BaseCommit:    run.BaseCommit,

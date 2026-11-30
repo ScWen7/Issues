@@ -36,11 +36,11 @@ func (s *Store) CreateRun(ctx context.Context, r domain.Run) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO runs (
 			id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
-			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
+			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
 			model_overrides_json, human_takeover_json, status, created_at, updated_at, completed_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
 		r.ID, r.TaskID, r.ProjectID, r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
-		r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
+		string(r.WorkspaceMode), r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
 		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.CreatedAt, r.UpdatedAt,
 		r.CompletedAt,
 	)
@@ -67,11 +67,11 @@ func (s *Store) UpdateRun(ctx context.Context, r domain.Run) error {
 	res, err := s.db.Exec(ctx, `
 		UPDATE runs SET
 			workflow_template_id = $1, template_snapshot_json = $2, flow_snapshot_json = $3,
-			workspace_path = $4, repo_workspaces_json = $5, worktree_branch = $6, base_commit = $7, current_head_commit = $8,
-			model_overrides_json = $9, human_takeover_json = $10, status = $11, updated_at = $12, completed_at = $13
-		WHERE id = $14`,
+			workspace_mode = $4, workspace_path = $5, repo_workspaces_json = $6, worktree_branch = $7, base_commit = $8, current_head_commit = $9,
+			model_overrides_json = $10, human_takeover_json = $11, status = $12, updated_at = $13, completed_at = $14
+		WHERE id = $15`,
 		r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
-		r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
+		string(r.WorkspaceMode), r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
 		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.UpdatedAt, r.CompletedAt,
 		r.ID,
 	)
@@ -88,7 +88,7 @@ func (s *Store) UpdateRun(ctx context.Context, r domain.Run) error {
 func (s *Store) GetRun(ctx context.Context, id string) (domain.Run, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
-			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
+			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
 			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 		FROM runs WHERE id = $1`, id)
 	return scanRun(row)
@@ -97,7 +97,7 @@ func (s *Store) GetRun(ctx context.Context, id string) (domain.Run, error) {
 func (s *Store) ListRunsByTask(ctx context.Context, taskID string) ([]domain.Run, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
-			workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
+			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
 			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
 		FROM runs WHERE task_id = $1 ORDER BY created_at DESC`, taskID)
 	if err != nil {
@@ -117,12 +117,12 @@ func (s *Store) ListRunsByTask(ctx context.Context, taskID string) ([]domain.Run
 
 func scanRun(sc scanner) (domain.Run, error) {
 	var r domain.Run
-	var snapJSON, flowSnapJSON, repoWorkspacesJSON, overridesJSON, humanTakeoverJSON, status string
+	var snapJSON, flowSnapJSON, workspaceMode, repoWorkspacesJSON, overridesJSON, humanTakeoverJSON, status string
 	var createdAt, updatedAt time.Time
 	var completedAt *time.Time
 	err := sc.Scan(
 		&r.ID, &r.TaskID, &r.ProjectID, &r.WorkflowTemplateID, &snapJSON, &flowSnapJSON,
-		&r.WorkspacePath, &repoWorkspacesJSON, &r.WorktreeBranch, &r.BaseCommit, &r.CurrentHeadCommit,
+		&workspaceMode, &r.WorkspacePath, &repoWorkspacesJSON, &r.WorktreeBranch, &r.BaseCommit, &r.CurrentHeadCommit,
 		&overridesJSON, &humanTakeoverJSON, &status, &createdAt, &updatedAt, &completedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -131,6 +131,7 @@ func scanRun(sc scanner) (domain.Run, error) {
 	if err != nil {
 		return r, err
 	}
+	r.WorkspaceMode = domain.WorkspaceMode(strings.TrimSpace(workspaceMode))
 	_ = json.Unmarshal([]byte(snapJSON), &r.TemplateSnapshot)
 	if flowSnapJSON != "" && flowSnapJSON != "null" && flowSnapJSON != "{}" {
 		var flow domain.DeliveryFlow

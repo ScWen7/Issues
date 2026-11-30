@@ -102,6 +102,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PATCH /api/projects/{id}", s.handleUpdateProject)
 	s.mux.HandleFunc("GET /api/projects/{id}/files", s.handleListProjectFiles)
 	s.mux.HandleFunc("GET /api/projects/{id}/git", s.handleGetProjectGit)
+	s.mux.HandleFunc("GET /api/projects/{id}/worktrees", s.handleListProjectWorktrees)
 	s.mux.HandleFunc("GET /api/runtime/providers", s.handleGetRuntimeProviders)
 	s.mux.HandleFunc("GET /api/analytics", s.handleGetAnalytics)
 	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)

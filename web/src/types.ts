@@ -73,6 +73,25 @@ export interface RepoGitStatus {
   dirty: boolean
 }
 
+export type WorkspaceMode = 'local' | 'new_worktree' | 'existing_worktree'
+
+export interface GitWorktreeInfo {
+  path: string
+  branch?: string
+  headCommit?: string
+  isMain: boolean
+  bare?: boolean
+  detached?: boolean
+  locked?: boolean
+  prunable?: boolean
+}
+
+export interface ProjectWorktreesResponse {
+  repoPath: string
+  isGitRepo: boolean
+  worktrees: GitWorktreeInfo[]
+}
+
 export interface ProjectGitInfo {
   repoPath: string
   primaryRepo?: string
@@ -539,6 +558,7 @@ export interface Run {
   workflowTemplateId: string
   templateSnapshot: WorkflowTemplate
   flowSnapshot?: DeliveryFlow
+  workspaceMode?: WorkspaceMode
   workspacePath: string
   worktreeBranch?: string
   baseCommit?: string

@@ -1,0 +1,184 @@
+package workflow
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/runtime"
+)
+
+// resolveDisableWorktree unifies Run.WorkspaceMode with call-level overrides while preserving
+// legacy compatibility for existing callers that omit WorkspaceMode.
+func resolveDisableWorktree(run domain.Run, explicitMode domain.WorkspaceMode, disableFlag bool, useWorktreeFlag bool) bool {
+	switch explicitMode {
+	case domain.WorkspaceModeLocal, domain.WorkspaceModeExistingWorktree:
+		return true
+	case domain.WorkspaceModeNewWorktree:
+		return false
+	}
+	if disableFlag {
+		return true
+	}
+	if useWorktreeFlag {
+		return false
+	}
+	switch run.WorkspaceMode {
+	case domain.WorkspaceModeLocal, domain.WorkspaceModeExistingWorktree:
+		return true
+	case domain.WorkspaceModeNewWorktree:
+		return false
+	}
+	return false
+}
+
+func defaultProjectWorkspacePath(proj domain.Project) string {
+	if len(proj.Repos) > 1 && strings.TrimSpace(proj.RepoPath) != "" {
+		return strings.TrimSpace(proj.RepoPath)
+	}
+	return proj.PrimaryGitRepoPath()
+}
+
+// resolveWorkspaceSelection validates a user's workspace mode/path selection against the project
+// and computes the resolved directory, branch (when binding directly), and base commit.
+func resolveWorkspaceSelection(
+	ctx context.Context,
+	proj domain.Project,
+	mode domain.WorkspaceMode,
+	requestedPath string,
+) (resolvedPath string, branch string, baseCommit string, err error) {
+	if !mode.IsValid() {
+		return "", "", "", fmt.Errorf("invalid workspaceMode %q", mode)
+	}
+	requestedPath = strings.TrimSpace(requestedPath)
+
+	if mode == domain.WorkspaceModeExistingWorktree {
+		if requestedPath == "" {
+			return "", "", "", fmt.Errorf("选择「已有 worktree」时必须指定目录路径")
+		}
+		absPath, absErr := filepath.Abs(requestedPath)
+		if absErr == nil {
+			requestedPath = absPath
+		}
+		st, statErr := os.Stat(requestedPath)
+		if statErr != nil || !st.IsDir() {
+			return "", "", "", fmt.Errorf("指定的已有 worktree 目录不存在：%s", requestedPath)
+		}
+		snap, snapErr := runtime.SnapshotWorkspace(ctx, requestedPath)
+		if snapErr != nil || !snap.IsGitRepo {
+			return "", "", "", fmt.Errorf("指定目录不是有效的 Git worktree：%s", requestedPath)
+		}
+		// Ensure the selected worktree belongs to one of this project's Git repositories when possible.
+		if !belongsToProjectGitRepo(ctx, proj, requestedPath) {
+			return "", "", "", fmt.Errorf("所选 worktree 不属于当前项目的 Git 仓库：%s", requestedPath)
+		}
+		return requestedPath, snap.Branch, snap.HeadCommit, nil
+	}
+
+	resolvedPath = requestedPath
+	if resolvedPath == "" {
+		resolvedPath = defaultProjectWorkspacePath(proj)
+	}
+	if resolvedPath != "" {
+		if snap, snapErr := runtime.SnapshotWorkspace(ctx, resolvedPath); snapErr == nil && snap.IsGitRepo {
+			baseCommit = snap.HeadCommit
+			if mode == domain.WorkspaceModeLocal {
+				branch = snap.Branch
+			}
+		}
+	}
+	return resolvedPath, branch, baseCommit, nil
+}
+
+func belongsToProjectGitRepo(ctx context.Context, proj domain.Project, candidateDir string) bool {
+	candCommon, err := runtime.GitCommonDir(ctx, candidateDir)
+	if err != nil || candCommon == "" {
+		return false
+	}
+	var roots []string
+	if primary := strings.TrimSpace(proj.PrimaryGitRepoPath()); primary != "" {
+		roots = append(roots, primary)
+	}
+	if rp := strings.TrimSpace(proj.RepoPath); rp != "" {
+		roots = append(roots, rp)
+	}
+	for _, r := range proj.Repos {
+		if p := strings.TrimSpace(r.Path); p != "" {
+			roots = append(roots, p)
+		}
+	}
+	checkedAnyGit := false
+	for _, root := range roots {
+		rootCommon, rErr := runtime.GitCommonDir(ctx, root)
+		if rErr != nil || rootCommon == "" {
+			continue
+		}
+		checkedAnyGit = true
+		if rootCommon == candCommon {
+			return true
+		}
+	}
+	// If the project itself has no initialized git repo configured, allow any valid git worktree.
+	return !checkedAnyGit
+}
+
+// applyRunWorkspaceOverride updates run workspace fields when the user explicitly switches
+// directory mode (e.g., at plan confirmation right before entering implement).
+func (e *Engine) applyRunWorkspaceOverrideLocked(
+	ctx context.Context,
+	run *domain.Run,
+	proj domain.Project,
+	mode domain.WorkspaceMode,
+	requestedPath string,
+) error {
+	if mode == "" && strings.TrimSpace(requestedPath) == "" {
+		return nil
+	}
+	if !mode.IsValid() {
+		return fmt.Errorf("invalid workspaceMode %q", mode)
+	}
+	effectiveMode := mode
+	if effectiveMode == "" {
+		effectiveMode = run.WorkspaceMode
+	}
+
+	targetPath := strings.TrimSpace(requestedPath)
+	if effectiveMode == domain.WorkspaceModeLocal && targetPath == "" {
+		targetPath = defaultProjectWorkspacePath(proj)
+	} else if effectiveMode == domain.WorkspaceModeNewWorktree && targetPath == "" {
+		// Always derive a new worktree from the project's local repo, not an old worktree.
+		targetPath = defaultProjectWorkspacePath(proj)
+	}
+
+	resolvedPath, branch, baseCommit, err := resolveWorkspaceSelection(ctx, proj, effectiveMode, targetPath)
+	if err != nil {
+		return err
+	}
+
+	run.WorkspaceMode = effectiveMode
+	if resolvedPath != "" {
+		run.WorkspacePath = resolvedPath
+	}
+	switch effectiveMode {
+	case domain.WorkspaceModeNewWorktree:
+		// Clear WorktreeBranch so ensureImplementWorktreeLocked creates a fresh isolated worktree.
+		run.WorktreeBranch = ""
+		run.RepoWorkspaces = nil
+	case domain.WorkspaceModeExistingWorktree:
+		run.WorktreeBranch = branch
+		run.RepoWorkspaces = nil
+	case domain.WorkspaceModeLocal:
+		run.WorktreeBranch = branch
+		run.RepoWorkspaces = nil
+	}
+	if baseCommit != "" {
+		run.BaseCommit = baseCommit
+		run.CurrentHeadCommit = baseCommit
+	}
+	run.UpdatedAt = time.Now().UTC()
+	return e.store.UpdateRun(ctx, *run)
+}

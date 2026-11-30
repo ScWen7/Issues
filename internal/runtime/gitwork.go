@@ -425,6 +425,106 @@ func ensureWorktreeAt(ctx context.Context, repoPath, worktreeRoot, dirName, bran
 	return worktreePath, branch, nil
 }
 
+// GitWorktreeInfo describes one entry from `git worktree list --porcelain`.
+type GitWorktreeInfo struct {
+	Path       string `json:"path"`
+	Branch     string `json:"branch,omitempty"`
+	HeadCommit string `json:"headCommit,omitempty"`
+	IsMain     bool   `json:"isMain"`
+	Bare       bool   `json:"bare,omitempty"`
+	Detached   bool   `json:"detached,omitempty"`
+	Locked     bool   `json:"locked,omitempty"`
+	Prunable   bool   `json:"prunable,omitempty"`
+}
+
+// GitCommonDir returns the canonical shared .git directory for a git working tree or repo,
+// allowing callers to check whether two directories belong to the same git repository.
+func GitCommonDir(ctx context.Context, dir string) (string, error) {
+	out, err := gitRun(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		// Older git versions may not support --path-format=absolute.
+		raw, rawErr := gitRun(ctx, dir, nil, "rev-parse", "--git-common-dir")
+		if rawErr != nil {
+			return "", rawErr
+		}
+		p := strings.TrimSpace(raw)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(dir, p)
+		}
+		if resolved, rErr := filepath.EvalSymlinks(p); rErr == nil {
+			return filepath.Clean(resolved), nil
+		}
+		return filepath.Clean(p), nil
+	}
+	p := strings.TrimSpace(out)
+	if resolved, rErr := filepath.EvalSymlinks(p); rErr == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(p), nil
+}
+
+// ListGitWorktrees returns all registered git worktrees for the repository containing dir.
+// The first worktree reported by git is marked IsMain=true.
+func ListGitWorktrees(ctx context.Context, dir string) ([]GitWorktreeInfo, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, fmt.Errorf("empty repository path")
+	}
+	if _, err := gitRun(ctx, dir, nil, "rev-parse", "--git-dir"); err != nil {
+		return nil, fmt.Errorf("not a git repository: %w", err)
+	}
+	out, err := gitRun(ctx, dir, nil, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	return parseGitWorktreePorcelain(out), nil
+}
+
+func parseGitWorktreePorcelain(raw string) []GitWorktreeInfo {
+	var result []GitWorktreeInfo
+	var cur *GitWorktreeInfo
+	flush := func() {
+		if cur == nil || strings.TrimSpace(cur.Path) == "" {
+			cur = nil
+			return
+		}
+		if len(result) == 0 {
+			cur.IsMain = true
+		}
+		result = append(result, *cur)
+		cur = nil
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			flush()
+			p := strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+			cur = &GitWorktreeInfo{Path: p}
+		case cur == nil:
+			continue
+		case strings.HasPrefix(line, "HEAD "):
+			cur.HeadCommit = strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+		case strings.HasPrefix(line, "branch "):
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(ref, "refs/heads/")
+		case line == "bare":
+			cur.Bare = true
+		case line == "detached":
+			cur.Detached = true
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			cur.Locked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			cur.Prunable = true
+		}
+	}
+	flush()
+	return result
+}
+
 func gitRun(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir

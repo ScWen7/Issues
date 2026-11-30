@@ -440,6 +440,7 @@ type CreateTaskInput struct {
 	InitialACs         []domain.AcceptanceCriterion `json:"initialAcs,omitempty"`
 	ExternalRef        *domain.ExternalRef          `json:"externalRef,omitempty"`
 	WorkflowTemplateID string                       `json:"workflowTemplateId,omitempty"`
+	WorkspaceMode      domain.WorkspaceMode         `json:"workspaceMode,omitempty"`
 	WorkspacePath      string                       `json:"workspacePath,omitempty"`
 	WorktreeBranch     string                       `json:"worktreeBranch,omitempty"`
 	HeadCommit         string                       `json:"headCommit,omitempty"`
@@ -505,22 +506,20 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 		return CreateTaskResult{}, fmt.Errorf("load workflow template %q: %w", tplID, err)
 	}
 
-	workspacePath := strings.TrimSpace(in.WorkspacePath)
-	if workspacePath == "" {
-		if len(proj.Repos) > 1 && strings.TrimSpace(proj.RepoPath) != "" {
-			workspacePath = strings.TrimSpace(proj.RepoPath)
-		} else {
-			workspacePath = proj.PrimaryGitRepoPath()
-		}
+	workspacePath, resolvedBranch, resolvedBase, wsErr := resolveWorkspaceSelection(ctx, proj, in.WorkspaceMode, in.WorkspacePath)
+	if wsErr != nil {
+		return CreateTaskResult{}, wsErr
 	}
 
 	// Anchor baseCommit from the target git repository at Run creation time so isolated worktrees
 	// never drift to a moving branch tip if HEAD changes before coding starts.
-	baseCommit := in.HeadCommit
-	if baseCommit == "" && workspacePath != "" {
-		if snap, snapErr := runtime.SnapshotWorkspace(ctx, workspacePath); snapErr == nil && snap.IsGitRepo && snap.HeadCommit != "" {
-			baseCommit = snap.HeadCommit
-		}
+	baseCommit := strings.TrimSpace(in.HeadCommit)
+	if baseCommit == "" {
+		baseCommit = resolvedBase
+	}
+	worktreeBranch := strings.TrimSpace(in.WorktreeBranch)
+	if worktreeBranch == "" && resolvedBranch != "" {
+		worktreeBranch = resolvedBranch
 	}
 
 	now := time.Now().UTC()
@@ -602,8 +601,9 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 		WorkflowTemplateID: tpl.ID,
 		TemplateSnapshot:   tpl,
 		FlowSnapshot:       &flow,
+		WorkspaceMode:      in.WorkspaceMode,
 		WorkspacePath:      workspacePath,
-		WorktreeBranch:     in.WorktreeBranch,
+		WorktreeBranch:     worktreeBranch,
 		BaseCommit:         baseCommit,
 		CurrentHeadCommit:  baseCommit,
 		ModelOverrides:     in.ModelOverrides,

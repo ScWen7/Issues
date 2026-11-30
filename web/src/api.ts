@@ -31,8 +31,10 @@ import type {
   NodeAttempt,
   Project,
   ProjectGitInfo,
+  ProjectWorktreesResponse,
   ProjectStageSOPItem,
   Run,
+  WorkspaceMode,
   RunDetailResponse,
   RunDiffResponse,
   RuntimeProvidersResponse,
@@ -98,6 +100,10 @@ export const api = {
     ),
   getProjectGit: (projectId: string) =>
     req<ProjectGitInfo>(`/api/projects/${encodeURIComponent(projectId)}/git`),
+  listProjectWorktrees: (projectId: string, repoPath?: string) => {
+    const qs = repoPath ? `?repoPath=${encodeURIComponent(repoPath)}` : ''
+    return req<ProjectWorktreesResponse>(`/api/projects/${encodeURIComponent(projectId)}/worktrees${qs}`)
+  },
   getRuntimeProviders: (projectId?: string, refresh = false) => {
     const qs = new URLSearchParams()
     if (projectId) qs.set('projectId', projectId)
@@ -212,6 +218,7 @@ export const api = {
     externalRef?: { adapter: string; externalId?: string; externalKey?: string; url?: string }
     clarifyModelAlias?: string
     workflowTemplateId?: string
+    workspaceMode?: WorkspaceMode
     workspacePath?: string
     worktreeBranch?: string
     autoStart?: boolean
@@ -308,6 +315,8 @@ export const api = {
       expectedAttemptId?: string
       modelAlias?: string
       promptOverride?: string
+      workspaceMode?: WorkspaceMode
+      workspacePath?: string
       useWorktree?: boolean
       disableWorktree?: boolean
       async?: boolean
@@ -356,6 +365,8 @@ export const api = {
       addAcs?: Partial<AcceptanceCriterion>[]
       addDecisions?: { questionId?: string; prompt: string; answer: string }[]
       executionPlan?: ExecutionPlan
+      workspaceMode?: WorkspaceMode
+      workspacePath?: string
       useWorktree?: boolean
       disableWorktree?: boolean
       promptOverride?: string

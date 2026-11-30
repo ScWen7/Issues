@@ -221,6 +221,65 @@ func (s *Server) handleGetProjectGit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.inspectProjectGit(r.Context(), proj))
 }
 
+func (s *Server) handleListProjectWorktrees(w http.ResponseWriter, r *http.Request) {
+	proj, err := s.store.GetProject(r.Context(), r.PathValue("id"))
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	// Allow querying a specific configured repo in multi-repo projects; default to primary git repo.
+	targetRepo := proj.PrimaryGitRepoPath()
+	if reqRepo := strings.TrimSpace(r.URL.Query().Get("repoPath")); reqRepo != "" {
+		cleanReq := filepath.Clean(reqRepo)
+		allowed := false
+		if strings.TrimSpace(proj.RepoPath) != "" && filepath.Clean(proj.RepoPath) == cleanReq {
+			allowed = true
+		}
+		for _, entry := range proj.Repos {
+			if strings.TrimSpace(entry.Path) != "" && filepath.Clean(entry.Path) == cleanReq {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			writeErr(w, http.StatusBadRequest, errors.New("requested repoPath is not configured on this project"))
+			return
+		}
+		targetRepo = cleanReq
+	}
+
+	if strings.TrimSpace(targetRepo) == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"repoPath":  proj.RepoPath,
+			"isGitRepo": false,
+			"worktrees": []runtime.GitWorktreeInfo{},
+		})
+		return
+	}
+	worktrees, wtErr := runtime.ListGitWorktrees(r.Context(), targetRepo)
+	if wtErr != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"repoPath":  targetRepo,
+			"isGitRepo": false,
+			"worktrees": []runtime.GitWorktreeInfo{},
+		})
+		return
+	}
+	if worktrees == nil {
+		worktrees = []runtime.GitWorktreeInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"repoPath":  targetRepo,
+		"isGitRepo": true,
+		"worktrees": worktrees,
+	})
+}
+
 func (s *Server) handleGetRuntimeProviders(w http.ResponseWriter, r *http.Request) {
 	var projAliases map[string]domain.ModelSpec
 	if projectID := strings.TrimSpace(r.URL.Query().Get("projectId")); projectID != "" {

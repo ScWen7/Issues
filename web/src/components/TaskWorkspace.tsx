@@ -91,11 +91,15 @@ interface TaskWorkspaceProps {
     addAcs?: { text: string; source?: string; confirmed?: boolean }[]
     addDecisions?: { questionId?: string; prompt: string; answer: string }[]
     executionPlan?: ExecutionPlan
+    workspaceMode?: 'local' | 'new_worktree' | 'existing_worktree'
+    workspacePath?: string
     useWorktree?: boolean
     autoAdvance?: boolean
   }) => Promise<void>
   onAdvanceRun: (input: {
     expectedAttemptId?: string
+    workspaceMode?: 'local' | 'new_worktree' | 'existing_worktree'
+    workspacePath?: string
     useWorktree?: boolean
     promptOverride?: string
   }) => Promise<void>
@@ -1764,6 +1768,20 @@ export function TaskWorkspace({
                     </div>
                   ) : (
                     <div className="insp-fact-grid">
+                      <div className="insp-fact">
+                        <span>模式</span>
+                        <code>
+                          {run.workspaceMode === 'new_worktree'
+                            ? '新建 worktree'
+                            : run.workspaceMode === 'existing_worktree'
+                              ? '已有 worktree'
+                              : run.workspaceMode === 'local'
+                                ? '项目目录'
+                                : run.worktreeBranch?.startsWith('ap/')
+                                  ? '独立 worktree'
+                                  : '项目目录'}
+                        </code>
+                      </div>
                       <div className="insp-fact">
                         <span>分支</span>
                         <code>

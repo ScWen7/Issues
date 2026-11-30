@@ -135,7 +135,7 @@ export function ComposeView({
               <span className="pill">{project.name}</span>
               <span>代码目录：{workspaceOverride.trim() || project.repoPath || '暂未绑定'}</span>
               <span>·</span>
-              <span>默认独立 Git Worktree 隔离</span>
+              <span>默认项目目录（并行时按需开 Worktree）</span>
               <span>·</span>
               <button type="button" className="link-btn" onClick={onOpenKnowledge}>
                 知识飞轮 ({activeKnowledgeCount})
@@ -193,7 +193,7 @@ export function ComposeView({
           <div className="composer-footer">
             <div className="composer-controls">
               <span className="muted" style={{ fontSize: 12 }}>
-                起点节点：<strong>{entryNode?.name ?? '产品需求梳理'}</strong> · 编码阶段自动派生独立 Worktree
+                起点节点：<strong>{entryNode?.name ?? '产品需求梳理'}</strong> · 默认在项目目录开发
               </span>
             </div>
 
