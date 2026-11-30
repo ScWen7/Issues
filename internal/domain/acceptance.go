@@ -68,6 +68,24 @@ type SecurityRedlineCheck struct {
 	Details string `json:"details,omitempty"`
 }
 
+// WaivedReviewRecord captures an auditable human waiver of an AI review rework decision,
+// preserving the original blocking issues, operator reason, and bound evidence snapshot.
+type WaivedReviewRecord struct {
+	PlanNodeKey         string    `json:"planNodeKey,omitempty"`
+	PlanNodeTitle       string    `json:"planNodeTitle,omitempty"`
+	StepKey             string    `json:"stepKey"`
+	StepName            string    `json:"stepName,omitempty"`
+	WaivedAttemptID     string    `json:"waivedAttemptId"`
+	WaivedAttemptNumber int       `json:"waivedAttemptNumber,omitempty"`
+	DecisionMode        string    `json:"decisionMode,omitempty"` // accept_non_blocking | waive
+	Reason              string    `json:"reason"`
+	WaivedBy            string    `json:"waivedBy,omitempty"`
+	WaivedAt            time.Time `json:"waivedAt"`
+	BlockingIssues      []string  `json:"blockingIssues,omitempty"`
+	HeadCommit          string    `json:"headCommit,omitempty"`
+	AgreementVersion    int       `json:"agreementVersion,omitempty"`
+}
+
 // DeliveryReceipt is an immutable delivery summary bound to (AgreementVersion, HeadCommit)
 // plus a verifiable version and experience entry for business acceptance.
 type DeliveryReceipt struct {
@@ -87,9 +105,44 @@ type DeliveryReceipt struct {
 	SecurityChecks     []SecurityRedlineCheck `json:"securityChecks,omitempty"`
 	FoundButUntouched  []string               `json:"foundButUntouched,omitempty"`
 	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`
+	WaivedReviews      []WaivedReviewRecord   `json:"waivedReviews,omitempty"`
+	RepoSnapshots      map[string]string      `json:"repoSnapshots,omitempty"`
 	Stale              bool                   `json:"stale"`
 	StaleReason        string                 `json:"staleReason,omitempty"`
 	CreatedAt          time.Time              `json:"createdAt"`
+}
+
+// EvaluateRepoSnapshotsStale compares all repository snapshots recorded in the receipt against live
+// repository snapshots and reports any primary or secondary repository drift.
+func (r DeliveryReceipt) EvaluateRepoSnapshotsStale(current map[string]string) (bool, string) {
+	if len(r.RepoSnapshots) == 0 {
+		return false, ""
+	}
+	// Collect and sort keys deterministically without extra imports beyond fmt/sort? Keep domain minimal.
+	keys := make([]string, 0, len(r.RepoSnapshots))
+	for k := range r.RepoSnapshots {
+		keys = append(keys, k)
+	}
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	for _, repoKey := range keys {
+		recorded := r.RepoSnapshots[repoKey]
+		if recorded == "" {
+			continue
+		}
+		live, ok := current[repoKey]
+		if !ok || live == "" || live == recorded {
+			continue
+		}
+		return true, fmt.Sprintf("仓库 %s 检测到代码变更（回执快照 %s，当前 %s），请重跑验证或刷新证据后再验收",
+			repoKey, formatCommitSnapshotShort(recorded), formatCommitSnapshotShort(live))
+	}
+	return false, ""
 }
 
 // EvaluateStale checks whether this DeliveryReceipt is outdated relative to current

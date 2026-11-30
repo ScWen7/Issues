@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,32 +13,59 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ScWen7/AgentPlatform/internal/chat"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/harness"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
 
+// SettingKeyGlobalAliases is the app_settings key storing user-edited local model alias mappings.
+const SettingKeyGlobalAliases = "global_aliases"
+
 // Server exposes the AgentPlatform REST API, SSE stream, and embedded React SPA.
 type Server struct {
-	store     repo.Store
-	engine    *workflow.Engine
-	knowledge *knowledge.Service
-	webFS     fs.FS
-	mux       *http.ServeMux
+	store         repo.Store
+	engine        *workflow.Engine
+	knowledge     *knowledge.Service
+	harness       *harness.Service
+	chat          *chat.Service
+	appEvents     *appEventHub
+	copilotTokens *copilotTokenStore
+	webFS         fs.FS
+	mux           *http.ServeMux
 }
 
 // NewServer constructs the HTTP handler with all API routes and optional embedded web assets.
 func NewServer(store repo.Store, engine *workflow.Engine, knowledgeSvc *knowledge.Service, webFS fs.FS) *Server {
+	var harnessSvc *harness.Service
+	if engine != nil && engine.HarnessService() != nil {
+		harnessSvc = engine.HarnessService()
+	} else if store != nil {
+		harnessSvc = harness.NewService(store)
+	}
 	s := &Server{
-		store:     store,
-		engine:    engine,
-		knowledge: knowledgeSvc,
-		webFS:     webFS,
-		mux:       http.NewServeMux(),
+		store:         store,
+		engine:        engine,
+		knowledge:     knowledgeSvc,
+		harness:       harnessSvc,
+		appEvents:     newAppEventHub(),
+		copilotTokens: newCopilotTokenStore(),
+		webFS:         webFS,
+		mux:           http.NewServeMux(),
+	}
+	if s.engine != nil {
+		s.engine.OnEntityChanged = s.emitEntityChanged
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetChatService attaches the Platform Copilot chat service for /api/chat/* endpoints.
+func (s *Server) SetChatService(chatSvc *chat.Service) {
+	s.chat = chatSvc
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,37 +74,105 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/events", s.handleAppEventsSSE)
+	s.mux.HandleFunc("POST /api/copilot/tool", s.handleCopilotTool)
 
-	// Projects & Workflows
+	// Layer-1 Delivery Flows & Layer-2 Stage SOPs
+	s.mux.HandleFunc("GET /api/flows", s.handleListFlows)
+	s.mux.HandleFunc("POST /api/flows", s.handleCreateFlow)
+	s.mux.HandleFunc("GET /api/flows/{id}", s.handleGetFlow)
+	s.mux.HandleFunc("PUT /api/flows/{id}", s.handleUpdateFlow)
+	s.mux.HandleFunc("DELETE /api/flows/{id}", s.handleDeleteFlow)
+	s.mux.HandleFunc("PUT /api/stage-sops/{stageKey}", s.handleUpdatePlatformStageSOP)
+	s.mux.HandleFunc("GET /api/projects/{id}/stage-sops", s.handleListProjectStageSOPs)
+	s.mux.HandleFunc("GET /api/projects/{id}/stage-sops/{stageKey}", s.handleGetProjectStageSOP)
+	s.mux.HandleFunc("PUT /api/projects/{id}/stage-sops/{stageKey}", s.handleUpdateProjectStageSOP)
+	s.mux.HandleFunc("DELETE /api/projects/{id}/stage-sops/{stageKey}", s.handleDeleteProjectStageSOP)
+	s.mux.HandleFunc("GET /api/projects/{id}/stage-sops/{stageKey}/{sopKey}", s.handleGetProjectStageSOPByKey)
+	s.mux.HandleFunc("PUT /api/projects/{id}/stage-sops/{stageKey}/{sopKey}", s.handleUpdateProjectStageSOPByKey)
+	s.mux.HandleFunc("DELETE /api/projects/{id}/stage-sops/{stageKey}/{sopKey}", s.handleDeleteProjectStageSOPByKey)
+
+	// Projects, Agents & Legacy SOP Workflows (compat)
 	s.mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	s.mux.HandleFunc("POST /api/projects", s.handleCreateProject)
 	s.mux.HandleFunc("GET /api/projects/{id}", s.handleGetProject)
 	s.mux.HandleFunc("PATCH /api/projects/{id}", s.handleUpdateProject)
+	s.mux.HandleFunc("GET /api/projects/{id}/files", s.handleListProjectFiles)
+	s.mux.HandleFunc("GET /api/projects/{id}/git", s.handleGetProjectGit)
+	s.mux.HandleFunc("GET /api/runtime/providers", s.handleGetRuntimeProviders)
+	s.mux.HandleFunc("GET /api/analytics", s.handleGetAnalytics)
+	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)
+	s.mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
+	s.mux.HandleFunc("GET /api/agents/{id}", s.handleGetAgent)
+	s.mux.HandleFunc("PUT /api/agents/{id}", s.handleUpdateAgent)
+	s.mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
 	s.mux.HandleFunc("GET /api/workflows", s.handleListWorkflows)
+	s.mux.HandleFunc("POST /api/workflows", s.handleCreateWorkflow)
+	s.mux.HandleFunc("GET /api/workflows/{id}", s.handleGetWorkflow)
+	s.mux.HandleFunc("PUT /api/workflows/{id}", s.handleUpdateWorkflow)
+	s.mux.HandleFunc("DELETE /api/workflows/{id}", s.handleDeleteWorkflow)
 	s.mux.HandleFunc("GET /api/aliases", s.handleGetAliases)
+	s.mux.HandleFunc("PUT /api/aliases", s.handleUpdateAliases)
 
 	// Tasks, Agreement versioning & Business Acceptance
 	s.mux.HandleFunc("GET /api/tasks", s.handleListTasks)
 	s.mux.HandleFunc("POST /api/tasks", s.handleCreateTask)
 	s.mux.HandleFunc("GET /api/tasks/{id}", s.handleGetTask)
+	s.mux.HandleFunc("DELETE /api/tasks/{id}", s.handleDeleteTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/agreement", s.handleUpdateAgreement)
 	s.mux.HandleFunc("POST /api/tasks/{id}/accept", s.handleDecideAcceptance)
 
-	// Runs, Multi-turn Alignment (reply/confirm), Advance, Single-Node Retry, SSE Stream & Human Gates
+	// Runs, Multi-turn Alignment (reply/confirm), Advance, Check bounce, Stop, Diff, Retry, SSE Stream & Human Gates
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleGetRun)
+	s.mux.HandleFunc("GET /api/runs/{id}/diff", s.handleGetRunDiff)
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/stop", s.handleStopRun)
+	s.mux.HandleFunc("PATCH /api/runs/{id}/workflow", s.handleSwitchRunWorkflow)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/reply", s.handleReplyStage)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/confirm", s.handleConfirmStage)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/retry", s.handleRetryNode)
+	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/return-to-implement", s.handleReturnCheckToImplement)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/steps/{stepKey}/retry", s.handleRetryStageStep)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/steps/{stepKey}/waive", s.handleWaiveStageStep)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/plan-nodes/{nodeKey}/retry", s.handleRetryPlanNode)
+	s.mux.HandleFunc("POST /api/runs/{id}/plan-nodes/{nodeKey}/signal", s.handleSignalPlanNode)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/rework", s.handleReworkStage)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/skip", s.handleSkipStage)
+	s.mux.HandleFunc("POST /api/runs/{id}/distill", s.handleTriggerDistill)
 	s.mux.HandleFunc("POST /api/human-gates/{id}/resolve", s.handleResolveHumanGate)
 
-	// Knowledge Flywheel
+	// Built-in Read-only Chatbot
+	s.registerChatRoutes()
+
 	s.mux.HandleFunc("GET /api/knowledge", s.handleListKnowledge)
+	s.mux.HandleFunc("GET /api/knowledge/search", s.handleTrialSearch)
+	s.mux.HandleFunc("GET /api/knowledge/access-logs", s.handleKnowledgeLogs)
+	s.mux.HandleFunc("GET /api/knowledge/health", s.handleKnowledgeHealth)
+	s.mux.HandleFunc("GET /api/knowledge/{id}", s.handleGetKnowledge)
 	s.mux.HandleFunc("POST /api/knowledge", s.handleCreateKnowledge)
-	s.mux.HandleFunc("POST /api/knowledge/{id}/adopt", s.handleAdoptKnowledge)
-	s.mux.HandleFunc("POST /api/knowledge/{id}/dismiss", s.handleDismissKnowledge)
-	s.mux.HandleFunc("POST /api/knowledge/{id}/feedback", s.handleKnowledgeFeedback)
+	s.mux.HandleFunc("PUT /api/knowledge/{id}", s.handleUpdateKnowledge)
+	for _, action := range []string{"adopt", "reject", "confirm", "deprecate", "reactivate", "dismiss", "feedback"} {
+		s.mux.HandleFunc("POST /api/knowledge/{id}/"+action, s.handleKnowledgeAction)
+	}
+	s.mux.HandleFunc("POST /api/knowledge/{id}/promote-rule", s.handlePromoteKnowledge)
+
+	// Team & Project Harness (Rules & Skills)
+	s.mux.HandleFunc("GET /api/harness/assets", s.handleListHarnessAssets)
+	s.mux.HandleFunc("POST /api/harness/assets", s.handleCreateHarnessAsset)
+	s.mux.HandleFunc("GET /api/harness/assets/{id}", s.handleGetHarnessAsset)
+	s.mux.HandleFunc("PUT /api/harness/assets/{id}/draft", s.handleUpdateHarnessDraft)
+	s.mux.HandleFunc("POST /api/harness/assets/{id}/publish", s.handlePublishHarnessAsset)
+	s.mux.HandleFunc("DELETE /api/harness/assets/{id}", s.handleArchiveHarnessAsset)
+	s.mux.HandleFunc("POST /api/harness/import/preview", s.handlePreviewHarnessImport)
+	s.mux.HandleFunc("POST /api/harness/import/apply", s.handleApplyHarnessImport)
+	s.mux.HandleFunc("POST /api/harness/import/zip/preview", s.handlePreviewHarnessZIPImport)
+	s.mux.HandleFunc("POST /api/harness/import/dir/preview", s.handlePreviewHarnessDirImport)
+	s.mux.HandleFunc("POST /api/harness/import/bundle/apply", s.handleApplyHarnessBundleImport)
+	s.mux.HandleFunc("GET /api/harness/bindings", s.handleListHarnessBindings)
+	s.mux.HandleFunc("POST /api/harness/bindings", s.handleCreateHarnessBinding)
+	s.mux.HandleFunc("DELETE /api/harness/bindings/{id}", s.handleDeleteHarnessBinding)
+	s.mux.HandleFunc("GET /api/harness/resolve", s.handleResolveHarness)
 
 	// Embedded Web SPA fallback
 	s.mux.HandleFunc("/", s.handleSPA)
@@ -117,6 +213,9 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.DefaultWorkflowID == "" {
 		in.DefaultWorkflowID = domain.TemplateIDStandardDelivery
+	} else if domain.IsDeprecatedLegacyFlowID(in.DefaultWorkflowID) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("流程 %q 已停用，项目默认流程需使用四阶段研发流程", in.DefaultWorkflowID))
+		return
 	}
 	if in.DefaultModelAlias == "" {
 		in.DefaultModelAlias = "implementer"
@@ -142,10 +241,15 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var patch struct {
-		Name               *string `json:"name"`
-		Description        *string `json:"description"`
-		RepoPath           *string `json:"repoPath"`
-		PreviewURLTemplate *string `json:"previewUrlTemplate"`
+		Name                 *string                      `json:"name"`
+		Description          *string                      `json:"description"`
+		RepoPath             *string                      `json:"repoPath"`
+		Repos                *[]domain.ProjectRepo        `json:"repos"`
+		DefaultWorkflowID    *string                      `json:"defaultWorkflowId"`
+		DefaultModelAlias    *string                      `json:"defaultModelAlias"`
+		PreviewURLTemplate   *string                      `json:"previewUrlTemplate"`
+		ModelAliases         *map[string]domain.ModelSpec `json:"modelAliases"`
+		ImplementMaxParallel *int                         `json:"implementMaxParallel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -160,14 +264,61 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	if patch.RepoPath != nil {
 		proj.RepoPath = strings.TrimSpace(*patch.RepoPath)
 	}
+	if patch.Repos != nil {
+		proj.Repos = *patch.Repos
+	}
+	if patch.DefaultWorkflowID != nil && strings.TrimSpace(*patch.DefaultWorkflowID) != "" {
+		wfID := strings.TrimSpace(*patch.DefaultWorkflowID)
+		if domain.IsDeprecatedLegacyFlowID(wfID) {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("流程 %q 已停用，项目默认流程需使用四阶段研发流程", wfID))
+			return
+		}
+		if _, wfErr := s.store.GetWorkflowTemplate(r.Context(), wfID); wfErr != nil {
+			if errors.Is(wfErr, repo.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("workflow template %q not found", wfID))
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, wfErr)
+			return
+		}
+		proj.DefaultWorkflowID = wfID
+	}
+	if patch.DefaultModelAlias != nil {
+		proj.DefaultModelAlias = strings.TrimSpace(*patch.DefaultModelAlias)
+	}
 	if patch.PreviewURLTemplate != nil {
 		proj.PreviewURLTemplate = strings.TrimSpace(*patch.PreviewURLTemplate)
+	}
+	if patch.ModelAliases != nil {
+		cleaned := make(map[string]domain.ModelSpec, len(*patch.ModelAliases))
+		for k, spec := range *patch.ModelAliases {
+			key := strings.TrimSpace(k)
+			spec.Provider = strings.TrimSpace(spec.Provider)
+			spec.Model = strings.TrimSpace(spec.Model)
+			spec.ThinkingLevel = strings.TrimSpace(spec.ThinkingLevel)
+			if key == "" || spec.Provider == "" {
+				continue
+			}
+			cleaned[key] = spec
+		}
+		proj.ModelAliases = cleaned
+	}
+	if patch.ImplementMaxParallel != nil {
+		v := *patch.ImplementMaxParallel
+		if v < 1 {
+			v = 1
+		}
+		if v > 8 {
+			v = 8
+		}
+		proj.ImplementMaxParallel = v
 	}
 	proj.UpdatedAt = time.Now().UTC()
 	if err := s.store.UpdateProject(r.Context(), proj); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.emitEntityChanged("project", proj.ID, proj.ID, "updated")
 	writeJSON(w, http.StatusOK, proj)
 }
 
@@ -184,30 +335,334 @@ func (s *Server) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, p)
 }
 
+func (s *Server) listWorkflowsForProject(ctx context.Context, projectID string) ([]domain.WorkflowTemplate, error) {
+	tpls, err := s.store.ListWorkflowTemplates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if projectID == "" {
+		return tpls, nil
+	}
+	out := make([]domain.WorkflowTemplate, 0, len(tpls))
+	for _, t := range tpls {
+		if t.ProjectID == "" || t.ProjectID == projectID {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
-	tpls, err := s.store.ListWorkflowTemplates(r.Context())
+	tpls, err := s.listWorkflowsForProject(r.Context(), strings.TrimSpace(r.URL.Query().Get("projectId")))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"workflows": tpls})
+	writeJSON(w, http.StatusOK, map[string]any{"workflows": nonNil(tpls)})
+}
+
+func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
+	tpl, err := s.store.GetWorkflowTemplate(r.Context(), r.PathValue("id"))
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tpl)
+}
+
+func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
+	var in domain.WorkflowTemplate
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(in.ID) == "" {
+		in.ID = "sop-" + uuid.NewString()[:8]
+	} else if _, err := s.store.GetWorkflowTemplate(r.Context(), strings.TrimSpace(in.ID)); err == nil {
+		writeErr(w, http.StatusConflict, fmt.Errorf("SOP 模板 ID %q 已存在", in.ID))
+		return
+	}
+	in.BuiltIn = false
+	if err := domain.ValidateAndNormalizeWorkflowTemplate(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	flow := domain.DeliveryFlowFromTemplate(in)
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&flow); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("%w（开发子模板与阶段步骤配置请使用 /api/projects/{id}/stage-sops/{stageKey}/{sopKey}）", err))
+		return
+	}
+	now := time.Now().UTC()
+	in.CreatedAt = now
+	in.UpdatedAt = now
+	if err := s.store.UpsertWorkflowTemplate(r.Context(), in); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("workflow", in.ID, in.ProjectID, "created")
+	writeJSON(w, http.StatusCreated, in)
+}
+
+func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, err := s.store.GetWorkflowTemplate(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if existing.BuiltIn {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("内置 SOP 模板只读，请点击「复制新建」自定义"))
+		return
+	}
+	var in domain.WorkflowTemplate
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	in.ID = existing.ID
+	in.BuiltIn = false
+	in.CreatedAt = existing.CreatedAt
+	in.UpdatedAt = time.Now().UTC()
+	// Regenerate edges from updated nodes when edges weren't explicitly provided.
+	if err := domain.ValidateAndNormalizeWorkflowTemplate(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	flow := domain.DeliveryFlowFromTemplate(in)
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&flow); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("%w（开发子模板与阶段步骤配置请使用 /api/projects/{id}/stage-sops/{stageKey}/{sopKey}）", err))
+		return
+	}
+	if err := s.store.UpsertWorkflowTemplate(r.Context(), in); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("workflow", in.ID, in.ProjectID, "updated")
+	writeJSON(w, http.StatusOK, in)
+}
+
+func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	existing, _ := s.store.GetWorkflowTemplate(r.Context(), id)
+	err := s.store.DeleteWorkflowTemplate(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.emitEntityChanged("workflow", id, existing.ProjectID, "deleted")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 func (s *Server) handleGetAliases(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.engine.Aliases())
 }
 
-func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
-	projectID := r.URL.Query().Get("projectId")
-	tasks, err := s.store.ListTasks(r.Context(), projectID)
+func (s *Server) handleUpdateAliases(w http.ResponseWriter, r *http.Request) {
+	var in runtime.AliasConfig
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	cleaned := runtime.AliasConfig{
+		DefaultAlias: strings.TrimSpace(in.DefaultAlias),
+		Aliases:      make(map[string]domain.ModelSpec, len(in.Aliases)),
+	}
+	for rawKey, spec := range in.Aliases {
+		key := strings.TrimSpace(rawKey)
+		if key == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("模型别名不能为空"))
+			return
+		}
+		spec.Provider = strings.TrimSpace(spec.Provider)
+		spec.Model = strings.TrimSpace(spec.Model)
+		spec.ThinkingLevel = strings.TrimSpace(spec.ThinkingLevel)
+		spec.SandboxMode = strings.TrimSpace(spec.SandboxMode)
+		spec.PermissionMode = strings.TrimSpace(spec.PermissionMode)
+		if spec.Provider == "" {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("模型别名 %q 必须指定本机 CLI 工具（provider）", key))
+			return
+		}
+		cleaned.Aliases[key] = spec
+	}
+	if cleaned.DefaultAlias != "" {
+		if _, ok := cleaned.Aliases[cleaned.DefaultAlias]; !ok && len(cleaned.Aliases) > 0 {
+			for k := range cleaned.Aliases {
+				cleaned.DefaultAlias = k
+				break
+			}
+		}
+	} else if _, ok := cleaned.Aliases["implementer"]; ok {
+		cleaned.DefaultAlias = "implementer"
+	} else {
+		for k := range cleaned.Aliases {
+			cleaned.DefaultAlias = k
+			break
+		}
+	}
+
+	raw, err := json.Marshal(cleaned)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if tasks == nil {
-		tasks = []domain.Task{}
+	if err := s.store.SetSetting(r.Context(), SettingKeyGlobalAliases, string(raw)); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+	s.engine.UpdateAliases(cleaned)
+	if s.chat != nil {
+		s.chat.UpdateAliases(cleaned)
+	}
+	s.emitEntityChanged("aliases", "global", "", "updated")
+	writeJSON(w, http.StatusOK, s.engine.Aliases())
+}
+
+type taskListItem struct {
+	domain.Task
+	LatestRunID           string           `json:"latestRunId,omitempty"`
+	LatestRunStatus       domain.RunStatus `json:"latestRunStatus,omitempty"`
+	WorkflowTemplateID    string           `json:"workflowTemplateId,omitempty"`
+	WorkflowName          string           `json:"workflowName,omitempty"`
+	WorktreeBranch        string           `json:"worktreeBranch,omitempty"`
+	ActiveNodeKey         string           `json:"activeNodeKey,omitempty"`
+	FlowID                string           `json:"flowId,omitempty"`
+	FlowName              string           `json:"flowName,omitempty"`
+	ActiveStageKey        domain.StageKey  `json:"activeStageKey,omitempty"`
+	ActiveStageName       string           `json:"activeStageName,omitempty"`
+	ActiveStageStatus     string           `json:"activeStageStatus,omitempty"`
+	BlockedStepName       string           `json:"blockedStepName,omitempty"`
+	DistillStatus         string           `json:"distillStatus,omitempty"`
+	DistillCandidateCount int              `json:"distillCandidateCount,omitempty"`
+	AttemptCount          int              `json:"attemptCount,omitempty"`
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	projectID := r.URL.Query().Get("projectId")
+	tasks, err := s.store.ListTasks(ctx, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	latestRuns, _ := s.store.ListLatestRunsByProject(ctx, projectID)
+
+	runIDs := make([]string, 0, len(latestRuns))
+	for _, run := range latestRuns {
+		runIDs = append(runIDs, run.ID)
+	}
+	batchInputs, _ := s.store.ListRunProgressInputs(ctx, runIDs)
+
+	allSOPs, _ := s.store.ListStageSOPs(ctx, projectID)
+	defaultSOPs := make(map[domain.StageKey]domain.StageSOP)
+	overrideSOPs := make(map[string]domain.StageSOP)
+	for _, sop := range allSOPs {
+		if sop.ProjectID == "" {
+			defaultSOPs[sop.StageKey] = sop
+		} else {
+			overrideSOPs[sop.ProjectID+":"+string(sop.StageKey)] = sop
+		}
+	}
+
+	out := make([]taskListItem, 0, len(tasks))
+	for _, t := range tasks {
+		item := taskListItem{Task: t}
+		if run, ok := latestRuns[t.ID]; ok {
+			item.LatestRunID = run.ID
+			item.LatestRunStatus = run.Status
+			item.WorkflowTemplateID = run.WorkflowTemplateID
+			item.WorkflowName = run.TemplateSnapshot.Name
+			item.WorktreeBranch = run.WorktreeBranch
+
+			bd := batchInputs[run.ID]
+			item.AttemptCount = len(bd.Attempts)
+			prog := workflow.BuildRunProgressWithPlanNodes(
+				t,
+				run,
+				bd.Activations,
+				bd.Attempts,
+				bd.HumanGates,
+				bd.Receipts,
+				bd.PlanNodes,
+				func(sk domain.StageKey, act *domain.NodeActivation) domain.StageSOP {
+					if act != nil && act.SOPSnapshot != nil && len(act.SOPSnapshot.Steps) > 0 {
+						return *act.SOPSnapshot
+					}
+					if ov, ok := overrideSOPs[run.ProjectID+":"+string(sk)]; ok && len(ov.Steps) > 0 {
+						return ov
+					}
+					if legacy, ok := domain.StageSOPFromLegacyTemplate(run.TemplateSnapshot, sk); ok {
+						return legacy
+					}
+					if def, ok := defaultSOPs[sk]; ok && len(def.Steps) > 0 {
+						return def
+					}
+					return domain.DefaultStageSOP(sk)
+				},
+			)
+			item.FlowID = prog.FlowID
+			item.FlowName = prog.FlowName
+			if item.WorkflowName == "" {
+				item.WorkflowName = prog.FlowName
+			}
+			item.ActiveStageKey = prog.ActiveStageKey
+			item.ActiveNodeKey = string(prog.ActiveStageKey)
+			for _, st := range prog.Stages {
+				if st.Key != prog.ActiveStageKey {
+					continue
+				}
+				item.ActiveStageName = st.Name
+				item.ActiveStageStatus = string(st.Status)
+				if len(st.Steps) > 1 && (st.Status == domain.NodeStatusBlocked || st.Status == domain.NodeStatusFailed) {
+					for _, step := range st.Steps {
+						if !step.Stale && (step.Status == domain.NodeStatusFailed || step.Status == domain.NodeStatusBlocked) {
+							item.BlockedStepName = step.Name
+							break
+						}
+					}
+				}
+				if st.ActiveStepKey != "" {
+					item.ActiveNodeKey = st.ActiveStepKey
+				}
+				break
+			}
+			if prog.Distill != nil {
+				item.DistillStatus = prog.Distill.Status
+				item.DistillCandidateCount = prog.Distill.CandidateCount
+			}
+		}
+		out = append(out, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"tasks": out})
+}
+
+func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := s.engine.DeleteTask(r.Context(), id)
+	if errors.Is(err, workflow.ErrRunBusy) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +680,8 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err)
 		return
 	}
-	if in.AutoStart && len(res.Run.TemplateSnapshot.Nodes) > 0 {
+	seededClarify := in.SeedAsDraft && len(res.Run.TemplateSnapshot.Nodes) > 0 && res.Run.TemplateSnapshot.Nodes[0].Kind == "clarify"
+	if in.AutoStart && !seededClarify && len(res.Run.TemplateSnapshot.Nodes) > 0 {
 		entryKey := res.Run.TemplateSnapshot.Nodes[0].Key
 		if entryKey == "implement" {
 			_, _ = s.engine.StartAdvanceAsync(r.Context(), workflow.AdvanceRunInput{
@@ -329,14 +785,18 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	receipts, _ := s.store.ListDeliveryReceiptsByTask(r.Context(), run.TaskID)
 	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), run.TaskID)
 	ctxReceipts, _ := s.store.ListContextReceiptsByRun(r.Context(), runID)
+	planNodes, _ := s.store.ListStagePlanNodesByRun(r.Context(), runID)
 	events, _ := s.store.ListRunEvents(r.Context(), runID, 0)
 	workspaceState := s.engine.InspectWorkspaceState(r.Context(), run, receipts)
+	progress := s.engine.BuildRunProgress(r.Context(), task, run, activations, attempts, gates, receipts)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"run":                 run,
 		"task":                task,
+		"progress":            progress,
 		"activations":         nonNil(activations),
 		"attempts":            nonNil(attempts),
+		"planNodes":           nonNil(planNodes),
 		"humanGates":          nonNil(gates),
 		"deliveryReceipts":    nonNil(receipts),
 		"acceptanceDecisions": nonNil(decisions),
@@ -358,7 +818,7 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, harness.ErrConflict) {
 			writeErr(w, http.StatusConflict, err)
 			return
 		}
@@ -380,7 +840,7 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrCheckFailedNeedsAction) || errors.Is(err, harness.ErrConflict) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -389,6 +849,92 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, attempt)
+}
+
+func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("id")
+	stopped, err := s.engine.StopRunWait(r.Context(), runID)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if stopped {
+		s.emitEntityChanged("run", runID, "", "updated")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped, "runId": runID})
+}
+
+func (s *Server) handleSwitchRunWorkflow(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkflowTemplateID string `json:"workflowTemplateId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	run, err := s.engine.SwitchRunWorkflow(r.Context(), r.PathValue("id"), body.WorkflowTemplateID)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.emitEntityChanged("run", run.ID, run.ProjectID, "updated")
+	writeJSON(w, http.StatusOK, run)
+}
+
+func (s *Server) handleReturnCheckToImplement(w http.ResponseWriter, r *http.Request) {
+	var in workflow.ReturnToImplementInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.CheckNodeKey = r.PathValue("nodeKey")
+	if in.Async {
+		plan, err := s.engine.StartReturnCheckToImplementAsync(r.Context(), in)
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+			writeErr(w, http.StatusConflict, err)
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":      true,
+			"runId":         in.RunID,
+			"targetNodeKey": plan.TargetNodeKey,
+		})
+		return
+	}
+	att, err := s.engine.ReturnCheckToImplement(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, att)
 }
 
 func (s *Server) handleReplyStage(w http.ResponseWriter, r *http.Request) {
@@ -448,7 +994,7 @@ func (s *Server) handleConfirmStage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrStageConflict) || errors.Is(err, workflow.ErrInvalidAdvance) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrStageConflict) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, harness.ErrConflict) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
@@ -518,15 +1064,649 @@ func (s *Server) handleResolveHumanGate(w http.ResponseWriter, r *http.Request) 
 	}
 	in.GateID = r.PathValue("id")
 	gate, err := s.engine.ResolveHumanGate(r.Context(), in)
+	if err != nil {
+		writeStageMutationErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, gate)
+}
+
+func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
+	projectID := strings.TrimSpace(r.URL.Query().Get("projectId"))
+	flows := domain.BuiltInDeliveryFlows()
+	seen := make(map[string]bool, len(flows))
+	for _, f := range flows {
+		seen[f.ID] = true
+	}
+	tpls, err := s.store.ListWorkflowTemplates(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, tpl := range tpls {
+		if seen[tpl.ID] || tpl.Kind != domain.WorkflowTemplateKindDeliveryFlow {
+			continue
+		}
+		if projectID != "" && tpl.ProjectID != "" && tpl.ProjectID != projectID {
+			continue
+		}
+		seen[tpl.ID] = true
+		flows = append(flows, domain.DeliveryFlowFromTemplate(tpl))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"flows": flows,
+	})
+}
+
+func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if built, ok := domain.DeliveryFlowByID(id); ok {
+		writeJSON(w, http.StatusOK, built)
+		return
+	}
+	tpl, err := s.store.GetWorkflowTemplate(r.Context(), id)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, domain.DeliveryFlowFromTemplate(tpl))
+}
+
+func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
+	var in domain.DeliveryFlow
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if strings.TrimSpace(in.ID) == "" {
+		in.ID = "flow-" + uuid.NewString()[:8]
+	} else if domain.IsBuiltInFlowID(in.ID) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("不能使用内置研发流程 ID %q", in.ID))
+		return
+	} else if _, err := s.store.GetWorkflowTemplate(r.Context(), strings.TrimSpace(in.ID)); err == nil {
+		writeErr(w, http.StatusConflict, fmt.Errorf("流程 ID %q 已存在", in.ID))
+		return
+	}
+	in.BuiltIn = false
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	tpl := domain.WorkflowTemplateFromDeliveryFlow(in)
+	if err := s.store.UpsertWorkflowTemplate(r.Context(), tpl); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("flow", in.ID, in.ProjectID, "created")
+	writeJSON(w, http.StatusCreated, in)
+}
+
+func (s *Server) handleUpdateFlow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if domain.IsBuiltInFlowID(id) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("内置研发流程为系统只读预设，不可直接编辑"))
+		return
+	}
+	existing, err := s.store.GetWorkflowTemplate(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if existing.BuiltIn {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("内置研发流程不可修改"))
+		return
+	}
+	var in domain.DeliveryFlow
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	in.ID = id
+	in.BuiltIn = false
+	if strings.TrimSpace(in.ProjectID) == "" {
+		in.ProjectID = existing.ProjectID
+	}
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	tpl := domain.WorkflowTemplateFromDeliveryFlow(in)
+	if !existing.CreatedAt.IsZero() {
+		tpl.CreatedAt = existing.CreatedAt
+	}
+	if err := s.store.UpsertWorkflowTemplate(r.Context(), tpl); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("flow", in.ID, in.ProjectID, "updated")
+	writeJSON(w, http.StatusOK, in)
+}
+
+func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if domain.IsBuiltInFlowID(id) {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("内置研发流程不可删除"))
+		return
+	}
+	existing, err := s.store.GetWorkflowTemplate(r.Context(), id)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if projects, pErr := s.store.ListProjects(r.Context()); pErr == nil {
+		for _, p := range projects {
+			if p.DefaultWorkflowID == id {
+				writeErr(w, http.StatusConflict, fmt.Errorf("该流程正被项目「%s」设为默认流程，请先更改项目默认流程后再删除", p.Name))
+				return
+			}
+		}
+	}
+	if err := s.store.DeleteWorkflowTemplate(r.Context(), id); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	s.emitEntityChanged("flow", id, existing.ProjectID, "deleted")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (s *Server) resolveDefaultStageSOP(ctx context.Context, stageKey domain.StageKey) domain.StageSOP {
+	if def, err := s.store.GetStageSOP(ctx, "", stageKey); err == nil && len(def.Steps) > 0 {
+		return def
+	}
+	return domain.DefaultStageSOP(stageKey)
+}
+
+func parseSupportedStageKey(raw string) (domain.StageKey, error) {
+	sk := domain.StageKey(strings.TrimSpace(raw))
+	if !domain.IsValidStageKey(sk) {
+		return "", fmt.Errorf("阶段标识 %q 不合法", raw)
+	}
+	if !domain.SupportsStageSOP(sk) {
+		return "", fmt.Errorf("人工验收阶段不允许配置或重跑 SOP")
+	}
+	return sk, nil
+}
+
+func (s *Server) handleListProjectStageSOPs(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("id")
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	rows, err := s.store.ListStageSOPs(r.Context(), projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	defaults := make(map[domain.StageKey]domain.StageSOP)
+	overrides := make(map[domain.StageKey]domain.StageSOP)
+	extraByStage := make(map[domain.StageKey][]domain.StageSOP)
+	for _, sop := range rows {
+		if sop.ProjectID == "" {
+			if sop.EffectiveSOPKey() == domain.SOPKeyDefault {
+				defaults[sop.StageKey] = sop
+			}
+		} else if sop.ProjectID == projectID {
+			if sop.EffectiveSOPKey() == domain.SOPKeyDefault {
+				overrides[sop.StageKey] = sop
+			} else {
+				extraByStage[sop.StageKey] = append(extraByStage[sop.StageKey], sop)
+			}
+		}
+	}
+
+	type stageSOPView struct {
+		StageKey   domain.StageKey   `json:"stageKey"`
+		StageName  string            `json:"stageName"`
+		SOP        domain.StageSOP   `json:"sop"`
+		IsOverride bool              `json:"isOverride"`
+		DefaultSOP domain.StageSOP   `json:"defaultSop"`
+		Templates  []domain.StageSOP `json:"templates,omitempty"`
+	}
+	stages := domain.SOPSupportedStages()
+	out := make([]stageSOPView, 0, len(stages))
+	for _, sk := range stages {
+		def, ok := defaults[sk]
+		if !ok {
+			def = domain.DefaultStageSOP(sk)
+		}
+		effective := def
+		isOverride := false
+		if ov, hasOv := overrides[sk]; hasOv {
+			effective = ov
+			isOverride = true
+		}
+		templates := make([]domain.StageSOP, 0, 1+len(extraByStage[sk]))
+		templates = append(templates, effective)
+		templates = append(templates, extraByStage[sk]...)
+		out = append(out, stageSOPView{
+			StageKey:   sk,
+			StageName:  domain.StageDisplayName(sk),
+			SOP:        effective,
+			IsOverride: isOverride,
+			DefaultSOP: def,
+			Templates:  templates,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"projectId": projectID,
+		"stageSops": out,
+	})
+}
+
+func (s *Server) handleGetProjectStageSOP(w http.ResponseWriter, r *http.Request) {
+	s.handleGetProjectStageSOPInternal(w, r, domain.SOPKeyDefault)
+}
+
+func (s *Server) handleGetProjectStageSOPByKey(w http.ResponseWriter, r *http.Request) {
+	s.handleGetProjectStageSOPInternal(w, r, strings.TrimSpace(r.PathValue("sopKey")))
+}
+
+func (s *Server) handleGetProjectStageSOPInternal(w http.ResponseWriter, r *http.Request, sopKey string) {
+	projectID := r.PathValue("id")
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	sk, err := parseSupportedStageKey(r.PathValue("stageKey"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if sopKey == "" {
+		sopKey = domain.SOPKeyDefault
+	}
+	if sop, err := s.store.GetStageSOPByKey(r.Context(), projectID, sk, sopKey); err == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"stageKey":   sk,
+			"stageName":  domain.StageDisplayName(sk),
+			"sopKey":     sopKey,
+			"sop":        sop,
+			"isOverride": true,
+		})
+		return
+	} else if !errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if sopKey != domain.SOPKeyDefault {
+		writeErr(w, http.StatusNotFound, repo.ErrNotFound)
+		return
+	}
+	def := s.resolveDefaultStageSOP(r.Context(), sk)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stageKey":   sk,
+		"stageName":  domain.StageDisplayName(sk),
+		"sopKey":     domain.SOPKeyDefault,
+		"sop":        def,
+		"isOverride": false,
+	})
+}
+
+func (s *Server) handleUpdateProjectStageSOP(w http.ResponseWriter, r *http.Request) {
+	s.handleUpdateProjectStageSOPInternal(w, r, domain.SOPKeyDefault)
+}
+
+func (s *Server) handleUpdateProjectStageSOPByKey(w http.ResponseWriter, r *http.Request) {
+	s.handleUpdateProjectStageSOPInternal(w, r, strings.TrimSpace(r.PathValue("sopKey")))
+}
+
+func (s *Server) handleUpdateProjectStageSOPInternal(w http.ResponseWriter, r *http.Request, pathSOPKey string) {
+	projectID := r.PathValue("id")
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	sk, err := parseSupportedStageKey(r.PathValue("stageKey"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var in domain.StageSOP
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if pathSOPKey != "" {
+		in.SOPKey = pathSOPKey
+	}
+	if in.SOPKey == "" {
+		in.SOPKey = domain.SOPKeyDefault
+	}
+	now := time.Now().UTC()
+	if existing, err := s.store.GetStageSOPByKey(r.Context(), projectID, sk, in.SOPKey); err == nil {
+		in.ID = existing.ID
+		in.CreatedAt = existing.CreatedAt
+	}
+	in.ProjectID = projectID
+	in.StageKey = sk
+	in.BuiltIn = false
+	in.UpdatedAt = now
+	if err := domain.ValidateAndNormalizeStageSOP(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if in.ID == "" {
+		in.ID = domain.ProjectStageSOPID(projectID, sk, in.EffectiveSOPKey())
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = now
+	}
+	if err := s.store.UpsertStageSOP(r.Context(), in); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("stage_sop", in.ID, projectID, "updated")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stageKey":   sk,
+		"stageName":  domain.StageDisplayName(sk),
+		"sopKey":     in.EffectiveSOPKey(),
+		"sop":        in,
+		"isOverride": true,
+	})
+}
+
+func (s *Server) handleDeleteProjectStageSOP(w http.ResponseWriter, r *http.Request) {
+	s.handleDeleteProjectStageSOPInternal(w, r, domain.SOPKeyDefault)
+}
+
+func (s *Server) handleDeleteProjectStageSOPByKey(w http.ResponseWriter, r *http.Request) {
+	s.handleDeleteProjectStageSOPInternal(w, r, strings.TrimSpace(r.PathValue("sopKey")))
+}
+
+func (s *Server) handleDeleteProjectStageSOPInternal(w http.ResponseWriter, r *http.Request, sopKey string) {
+	projectID := r.PathValue("id")
+	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
+		if errors.Is(err, repo.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	sk, err := parseSupportedStageKey(r.PathValue("stageKey"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if sopKey == "" {
+		sopKey = domain.SOPKeyDefault
+	}
+	if err := s.store.DeleteStageSOPByKey(r.Context(), projectID, sk, sopKey); err != nil && !errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	def := s.resolveDefaultStageSOP(r.Context(), sk)
+	id := domain.ProjectStageSOPID(projectID, sk, sopKey)
+	s.emitEntityChanged("stage_sop", id, projectID, "deleted")
+	resp := map[string]any{
+		"deleted":    true,
+		"stageKey":   sk,
+		"sopKey":     sopKey,
+		"isOverride": false,
+	}
+	if sopKey == domain.SOPKeyDefault {
+		resp["sop"] = def
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSignalPlanNode(w http.ResponseWriter, r *http.Request) {
+	var in workflow.SignalPlanNodeInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.NodeKey = r.PathValue("nodeKey")
+	pn, err := s.engine.SignalPlanNode(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
 		return
 	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, gate)
+	status := http.StatusOK
+	if in.Async {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, pn)
+}
+
+func (s *Server) handleRetryPlanNode(w http.ResponseWriter, r *http.Request) {
+	var in workflow.RetryPlanNodeInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
+	in.NodeKey = r.PathValue("nodeKey")
+	att, err := s.engine.RetryPlanNode(r.Context(), in)
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	status := http.StatusOK
+	if in.Async {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, att)
+}
+
+func (s *Server) handleUpdatePlatformStageSOP(w http.ResponseWriter, r *http.Request) {
+	sk, err := parseSupportedStageKey(r.PathValue("stageKey"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var in domain.StageSOP
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	now := time.Now().UTC()
+	if existing, err := s.store.GetStageSOP(r.Context(), "", sk); err == nil {
+		in.CreatedAt = existing.CreatedAt
+	}
+	if in.CreatedAt.IsZero() {
+		in.CreatedAt = now
+	}
+	in.ID = domain.DefaultStageSOPID(sk)
+	in.ProjectID = ""
+	in.StageKey = sk
+	in.BuiltIn = true
+	in.UpdatedAt = now
+	if err := domain.ValidateAndNormalizeStageSOP(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.store.UpsertStageSOP(r.Context(), in); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.emitEntityChanged("stage_sop", in.ID, "", "updated")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stageKey": sk,
+		"sop":      in,
+	})
+}
+
+func (s *Server) handleRetryStageStep(w http.ResponseWriter, r *http.Request) {
+	var in workflow.RetryStageStepInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
+	in.StepKey = r.PathValue("stepKey")
+	if in.Async {
+		if err := s.engine.StartRetryStageStepAsync(r.Context(), in); err != nil {
+			writeStageMutationErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": true,
+			"runId":    in.RunID,
+			"stageKey": in.StageKey,
+			"stepKey":  in.StepKey,
+		})
+		return
+	}
+	att, err := s.engine.RetryStageStep(r.Context(), in)
+	if err != nil {
+		writeStageMutationErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, att)
+}
+
+func (s *Server) handleWaiveStageStep(w http.ResponseWriter, r *http.Request) {
+	var in workflow.WaiveStageStepInput
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid waive payload: %w", err))
+			return
+		}
+	}
+	in.RunID = r.PathValue("id")
+	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
+	in.StepKey = r.PathValue("stepKey")
+	if in.Async {
+		res, err := s.engine.StartWaiveStageStepAsync(r.Context(), in)
+		if err != nil {
+			writeStageMutationErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted":      true,
+			"runId":         in.RunID,
+			"stageKey":      in.StageKey,
+			"stepKey":       in.StepKey,
+			"attempt":       res.Attempt,
+			"alreadyWaived": res.AlreadyWaived,
+			"continued":     res.Continued,
+		})
+		return
+	}
+	res, err := s.engine.WaiveStageStep(r.Context(), in)
+	if err != nil {
+		writeStageMutationErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReworkStage(w http.ResponseWriter, r *http.Request) {
+	var in workflow.ReworkStageInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
+	if in.Async {
+		if err := s.engine.StartReworkStageAsync(r.Context(), in); err != nil {
+			writeStageMutationErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"accepted": true,
+			"runId":    in.RunID,
+			"stageKey": in.StageKey,
+		})
+		return
+	}
+	att, err := s.engine.ReworkStage(r.Context(), in)
+	if err != nil {
+		writeStageMutationErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, att)
+}
+
+func (s *Server) handleSkipStage(w http.ResponseWriter, r *http.Request) {
+	var in workflow.SkipStageInput
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	in.RunID = r.PathValue("id")
+	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
+	_, err := s.engine.SkipStage(r.Context(), in)
+	writeErr(w, http.StatusBadRequest, err)
+}
+
+func (s *Server) handleTriggerDistill(w http.ResponseWriter, r *http.Request) {
+	async := true
+	if r.Body != nil {
+		var body struct {
+			Async *bool `json:"async,omitempty"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Async != nil {
+			async = *body.Async
+		}
+	}
+	res, err := s.engine.TriggerDistill(r.Context(), r.PathValue("id"), async)
+	if err != nil {
+		writeStageMutationErr(w, err)
+		return
+	}
+	if res.Accepted || res.AlreadyRunning {
+		writeJSON(w, http.StatusAccepted, res)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func writeStageMutationErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrWaiveInvalid) {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrWaiveConflict) || errors.Is(err, harness.ErrConflict) {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
 }
 
 func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
@@ -576,77 +1756,6 @@ func writeSSE(w http.ResponseWriter, ev domain.AttemptEvent) {
 	_, _ = fmt.Fprintf(w, "id: %d\nevent: attempt_event\ndata: %s\n\n", ev.Seq, b)
 }
 
-func (s *Server) handleListKnowledge(w http.ResponseWriter, r *http.Request) {
-	items, err := s.store.ListKnowledgeItems(r.Context(), repo.KnowledgeFilter{
-		ProjectID: r.URL.Query().Get("projectId"),
-		Repo:      r.URL.Query().Get("repo"),
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": nonNil(items)})
-}
-
-func (s *Server) handleCreateKnowledge(w http.ResponseWriter, r *http.Request) {
-	var in domain.KnowledgeItem
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	item, err := s.knowledge.CreateItem(r.Context(), in)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, item)
-}
-
-func (s *Server) handleAdoptKnowledge(w http.ResponseWriter, r *http.Request) {
-	item, err := s.knowledge.AdoptCandidate(r.Context(), r.PathValue("id"))
-	if errors.Is(err, repo.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
-}
-
-func (s *Server) handleDismissKnowledge(w http.ResponseWriter, r *http.Request) {
-	item, err := s.knowledge.DismissCandidate(r.Context(), r.PathValue("id"))
-	if errors.Is(err, repo.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
-}
-
-func (s *Server) handleKnowledgeFeedback(w http.ResponseWriter, r *http.Request) {
-	var fb domain.KnowledgeFeedback
-	if err := json.NewDecoder(r.Body).Decode(&fb); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	fb.KnowledgeItemID = r.PathValue("id")
-	item, err := s.knowledge.ApplyFeedback(r.Context(), fb)
-	if errors.Is(err, repo.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err)
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, item)
-}
-
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeErr(w, http.StatusNotFound, fmt.Errorf("api route not found"))
@@ -685,6 +1794,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, err error) {
+	if errors.Is(err, workflow.ErrEngineShuttingDown) {
+		status = http.StatusServiceUnavailable
+	}
 	writeJSON(w, status, map[string]any{"error": err.Error()})
 }
 

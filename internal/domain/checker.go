@@ -51,6 +51,7 @@ type CheckerCommandResult struct {
 	Passed     bool   `json:"passed"`
 	Required   bool   `json:"required"`
 	DurationMS int64  `json:"durationMs"`
+	Excerpt    string `json:"excerpt,omitempty"`
 	Stdout     string `json:"stdout,omitempty"`
 	Stderr     string `json:"stderr,omitempty"`
 }

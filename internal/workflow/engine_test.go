@@ -10,24 +10,21 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
-	"github.com/ScWen7/AgentPlatform/internal/repo/sqlite"
+	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
 
 func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
 	proj := domain.Project{
 		ID:                 "proj-1",
 		Name:               "ReportHub",
-		RepoPath:           "/tmp/reporthub",
+		RepoPath:           repoDir,
 		DefaultWorkflowID:  domain.TemplateIDStandardDelivery,
 		DefaultModelAlias:  "implementer",
 		PreviewURLTemplate: "http://127.0.0.1:3000/preview",
@@ -39,7 +36,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	}
 
 	kSvc := knowledge.NewService(store)
-	_, err = kSvc.CreateItem(ctx, domain.KnowledgeItem{
+	_, err := kSvc.CreateItem(ctx, domain.KnowledgeItem{
 		ProjectID:      proj.ID,
 		Tags:           []string{"上游", "分页"},
 		Kind:           domain.KnowledgeKindPitfall,
@@ -72,6 +69,21 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 					},
 				}, nil
 			}
+			if req.GateTool == "submit_plan_result" {
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":       "pass",
+					"plan_markdown": "### 技术方案\n兼容上游空数组响应并完善单测",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-plan",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName:    req.GateTool,
+						Verdict:     "pass",
+						Payload:     payload,
+						SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
 			if req.GateTool == "submit_review_result" {
 				reviewRound++
 				acCov := []domain.ACVerificationItem{
@@ -83,11 +95,11 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 					})
 				}
 				payload, _ := json.Marshal(map[string]any{
-					"verdict":           "pass",
-					"review_summary":    "核心路径已覆盖",
+					"verdict":            "pass",
+					"review_summary":     "核心路径已覆盖",
 					"verifiable_version": "feat/fix-paging abc1234",
-					"experience_entry":  "http://127.0.0.1:3000/preview",
-					"ac_coverage":       acCov,
+					"experience_entry":   "http://127.0.0.1:3000/preview",
+					"ac_coverage":        acCov,
 				})
 				return runtime.ExecuteResult{
 					SessionID: "sess-review",
@@ -113,7 +125,6 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 		InitialACs: []domain.AcceptanceCriterion{
 			{ID: "AC-1", Text: "兼容空数组"},
 		},
-		HeadCommit: "11111111aaaa",
 	})
 	if err != nil {
 		t.Fatalf("create task & run: %v", err)
@@ -122,34 +133,65 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 		t.Fatalf("project defaults not inherited: %+v", created.Run)
 	}
 
-	// 2. Clarify node forcibly pre-injects KnowledgeItem and writes ContextReceipt.
-	if _, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
+	// 2. Clarify node stays purely product-facing: NO unsolicited engineering knowledge pre-injection.
+	clarifyAtt, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
 		RunID:   created.Run.ID,
 		NodeKey: "clarify",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("execute clarify: %v", err)
 	}
-	if !strings.Contains(capturedClarifyPrompt, "上游响应样例先行") {
-		t.Fatalf("expected forced knowledge injection in clarify prompt, got: %s", capturedClarifyPrompt)
+	if strings.Contains(capturedClarifyPrompt, "上游响应样例先行") {
+		t.Fatalf("expected clarify prompt NOT to pre-inject engineering knowledge, got: %s", capturedClarifyPrompt)
 	}
 	ctxReceipts, err := store.ListContextReceiptsByRun(ctx, created.Run.ID)
-	if err != nil || len(ctxReceipts) != 1 || len(ctxReceipts[0].InjectedItems) != 1 {
-		t.Fatalf("expected 1 context receipt with 1 item, got %+v err=%v", ctxReceipts, err)
+	if err != nil || len(ctxReceipts) != 0 {
+		t.Fatalf("expected 0 unsolicited context receipts during clarify, got %+v err=%v", ctxReceipts, err)
 	}
 
-	// 3. Review v1 produces DeliveryReceipt v1.
-	if _, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
+	// Direct bypass to implement before clarify/plan approval MUST be rejected!
+	if _, bypassErr := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{
 		RunID:   created.Run.ID,
-		NodeKey: "review",
+		NodeKey: "implement",
+	}); !errors.Is(bypassErr, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected direct implement bypass to fail with ErrInvalidAdvance, got %v", bypassErr)
+	}
+
+	// 2b. Confirm clarify -> advance to plan -> confirm plan -> implement produces DeliveryReceipt v1.
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "clarify",
+		ExpectedAttemptID: clarifyAtt.ID,
 	}); err != nil {
-		t.Fatalf("execute review v1: %v", err)
+		t.Fatalf("confirm clarify: %v", err)
+	}
+	planAtt1, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || planAtt1.EffectiveStageKey() != domain.StagePlan {
+		t.Fatalf("advance to plan: att=%+v err=%v", planAtt1, err)
+	}
+	confPlan1, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "plan",
+		ExpectedAttemptID: planAtt1.ID,
+	})
+	if err != nil || confPlan1.Attempt == nil || confPlan1.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("confirm plan into implement v1: res=%+v err=%v", confPlan1, err)
 	}
 	receiptsV1, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
 	if len(receiptsV1) != 1 || receiptsV1[0].Stale {
 		t.Fatalf("expected 1 fresh receipt, got %+v", receiptsV1)
 	}
 
-	// 4. Add AC-2 -> bumps AgreementVersion to v2 & marks prior attempts + DeliveryReceipt stale!
+	// Without confirming pending_verification AC-1, strict CanAccept still guards acceptance.
+	if _, err := engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
+		TaskID:            created.Task.ID,
+		DeliveryReceiptID: receiptsV1[0].ID,
+		Outcome:           domain.AcceptanceOutcomeAccepted,
+	}); !errors.Is(err, workflow.ErrStaleReceipt) {
+		t.Fatalf("expected unconfirmed AC-1 to be guarded before human confirmation, got %v", err)
+	}
+
+	// 4. Add AC-2 -> bumps AgreementVersion to v3 & marks prior attempts + DeliveryReceipt stale!
 	updatedTask, err := engine.UpdateAgreement(ctx, workflow.UpdateAgreementInput{
 		TaskID: created.Task.ID,
 		AddACs: []domain.AcceptanceCriterion{
@@ -159,11 +201,11 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update agreement: %v", err)
 	}
-	if updatedTask.AgreementVersion != 2 {
-		t.Fatalf("expected agreementVersion=2, got %d", updatedTask.AgreementVersion)
+	if updatedTask.AgreementVersion != 3 {
+		t.Fatalf("expected agreementVersion=3, got %d", updatedTask.AgreementVersion)
 	}
 
-	// Stale receipt is preserved readable, marked stale, and CANNOT be accepted!
+	// Stale receipt is preserved readable, marked stale, and CANNOT be accepted even with ConfirmAllACs!
 	staleReceipt, _ := store.GetDeliveryReceipt(ctx, receiptsV1[0].ID)
 	if !staleReceipt.Stale {
 		t.Fatalf("expected old receipt to be marked stale")
@@ -172,32 +214,48 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 		TaskID:            created.Task.ID,
 		DeliveryReceiptID: staleReceipt.ID,
 		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmAllACs:     true,
 	})
 	if !errors.Is(err, workflow.ErrStaleReceipt) {
 		t.Fatalf("expected ErrStaleReceipt when accepting stale receipt, got %v", err)
 	}
 
-	// 5. Single-node retry on review (with temporary model override) produces fresh v2 receipt covering AC-1 & AC-2.
-	retryAtt, err := engine.RetryNode(ctx, workflow.RetryNodeInput{
-		RunID:         created.Run.ID,
-		NodeKey:       "review",
-		Mode:          workflow.RetryModeSingle,
-		ModelOverride: &domain.ModelSpec{Provider: "codex", Model: "gpt-5.4-high"},
+	// 5. Retrying implement while approved plan is still on v2 MUST fail -> rework & confirm plan at v3 -> implement runs at v3!
+	if _, stalePlanErr := engine.RetryNode(ctx, workflow.RetryNodeInput{
+		RunID:   created.Run.ID,
+		NodeKey: "implement",
+		Mode:    workflow.RetryModeSingle,
+	}); !errors.Is(stalePlanErr, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected implement against stale plan agreement version to fail with ErrInvalidAdvance, got %v", stalePlanErr)
+	}
+	planAtt2, err := engine.ReworkStage(ctx, workflow.ReworkStageInput{
+		RunID:    created.Run.ID,
+		StageKey: domain.StagePlan,
+		Reason:   "按口径 v3 更新技术方案",
 	})
 	if err != nil {
-		t.Fatalf("retry review: %v", err)
+		t.Fatalf("rework plan at v3: %v", err)
 	}
-	if retryAtt.ResolvedModel != "gpt-5.4-high" || retryAtt.AgreementVersion != 2 {
-		t.Fatalf("retry attempt did not apply model override or v2 agreement: %+v", retryAtt)
+	confPlan2, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             created.Run.ID,
+		NodeKey:           "plan",
+		ExpectedAttemptID: planAtt2.ID,
+	})
+	if err != nil || confPlan2.Attempt == nil {
+		t.Fatalf("confirm plan v3: res=%+v err=%v", confPlan2, err)
+	}
+	retryAtt := *confPlan2.Attempt
+	if retryAtt.AgreementVersion != 3 || retryAtt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("re-executed implement did not bind v3 agreement: %+v", retryAtt)
 	}
 
-	// All historical attempts are preserved (clarify + review v1 stale + review v2 fresh).
+	// All historical attempts are preserved (clarify + plan v1 + implement v1 + plan v2 + implement v2 = 5).
 	attempts, _ := store.ListNodeAttempts(ctx, created.Run.ID)
-	if len(attempts) != 3 {
-		t.Fatalf("expected 3 preserved attempts, got %d", len(attempts))
+	if len(attempts) != 5 {
+		t.Fatalf("expected 5 preserved attempts, got %d", len(attempts))
 	}
 
-	// 6. Accepting fresh v2 receipt succeeds and sets AcceptedAt!
+	// 6. Accepting fresh receipt with explicit AC confirmation succeeds and sets AcceptedAt!
 	receiptsV2, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
 	if len(receiptsV2) != 2 || receiptsV2[0].Stale {
 		t.Fatalf("expected newest receipt fresh, got %+v", receiptsV2)
@@ -206,6 +264,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 		TaskID:            created.Task.ID,
 		DeliveryReceiptID: receiptsV2[0].ID,
 		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmedACIDs:    []string{"AC-1", "AC-2"},
 		DecidedBy:         "pm-alice",
 	})
 	if err != nil || dec.Outcome != domain.AcceptanceOutcomeAccepted {
@@ -219,11 +278,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 
 func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	now := time.Now().UTC()
 	proj := domain.Project{

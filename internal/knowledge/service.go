@@ -2,407 +2,505 @@ package knowledge
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
-
-	"github.com/google/uuid"
+	"unicode/utf8"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/google/uuid"
 )
 
-const (
-	DefaultMaxInjectedItems = 3
-	DefaultMaxInjectedRunes = 1200
+var (
+	ErrInvalid       = errors.New("invalid knowledge input")
+	ErrInvalidState  = errors.New("invalid knowledge state")
+	ErrNotAccessible = errors.New("knowledge is not accessible")
 )
 
-// Service implements the Knowledge Flywheel: triggered progressive disclosure with
-// ContextReceipt, on-demand search/read, candidate adoption/dismissal, TTL aging,
-// and knowledge_feedback review flagging.
-type Service struct {
-	store repo.Store
+type Service struct{ store repo.Store }
+
+func NewService(store repo.Store) *Service { return &Service{store: store} }
+
+// Patch distinguishes omitted fields from deliberately empty values.
+type Patch struct {
+	ProjectID      *string               `json:"projectId"`
+	Kind           *domain.KnowledgeKind `json:"kind"`
+	Title          *string               `json:"title"`
+	Content        *string               `json:"content"`
+	Tags           *[]string             `json:"tags"`
+	EvidenceAnchor *string               `json:"evidenceAnchor"`
+	TTLDays        *int                  `json:"ttlDays"`
 }
 
-// NewService constructs a Knowledge Flywheel service.
-func NewService(store repo.Store) *Service {
-	return &Service{store: store}
-}
-
-// InjectionQuery scopes triggered knowledge recall for a node execution.
-type InjectionQuery struct {
-	ProjectID    string
-	Repo         string
-	QueryText    string
-	ChangedPaths []string
-	Tags         []string
-	MaxItems     int
-	MaxRunes     int
-	TaskID       string
-	RunID        string
-	AttemptID    string
-	NodeKey      string
-}
-
-// InjectionBundle contains the bounded progressive prompt hint block and persisted ContextReceipt.
-type InjectionBundle struct {
-	PromptSection string
-	Receipt       domain.ContextReceipt
-	Items         []domain.KnowledgeItem
-}
-
-// PrepareTriggeredInjection selects only relevant, active, non-expired KnowledgeItems
-// matching the current task query or changed paths, enforces strict item & rune budgets,
-// persists a ContextReceipt, and renders 1-line actionable hints (empty when 0 matched).
-func (s *Service) PrepareTriggeredInjection(ctx context.Context, q InjectionQuery) (InjectionBundle, error) {
-	now := time.Now().UTC()
-	maxItems := q.MaxItems
-	if maxItems <= 0 {
-		maxItems = DefaultMaxInjectedItems
-	}
-	maxRunes := q.MaxRunes
-	if maxRunes <= 0 {
-		maxRunes = DefaultMaxInjectedRunes
-	}
-
-	candidates, err := s.store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{
-		ProjectID: q.ProjectID,
-		Statuses:  []domain.KnowledgeStatus{domain.KnowledgeStatusActive},
-	})
-	if err != nil {
-		return InjectionBundle{}, err
-	}
-
-	type scored struct {
-		item  domain.KnowledgeItem
-		score int
-	}
-
-	hasSignal := strings.TrimSpace(q.QueryText) != "" ||
-		len(q.ChangedPaths) > 0 ||
-		len(q.Tags) > 0 ||
-		strings.TrimSpace(q.Repo) != ""
-
-	var matches []scored
-	for _, item := range candidates {
-		if item.IsExpired(now) {
-			item.Status = domain.KnowledgeStatusNeedsReview
-			item.UpdatedAt = now
-			_ = s.store.UpdateKnowledgeItem(ctx, item)
-			continue
-		}
-		if !hasSignal {
-			continue
-		}
-		sc := scoreKnowledgeMatch(item, q)
-		if sc > 0 {
-			matches = append(matches, scored{item: item, score: sc})
-		}
-	}
-
-	sort.SliceStable(matches, func(i, j int) bool {
-		if matches[i].score != matches[j].score {
-			return matches[i].score > matches[j].score
-		}
-		return matches[i].item.UpdatedAt.After(matches[j].item.UpdatedAt)
-	})
-
-	if len(matches) > maxItems {
-		matches = matches[:maxItems]
-	}
-
-	selected := make([]domain.KnowledgeItem, 0, len(matches))
-	refs := make([]domain.InjectedKnowledgeRef, 0, len(matches))
-	for _, m := range matches {
-		selected = append(selected, m.item)
-		refs = append(refs, domain.InjectedKnowledgeRef{
-			KnowledgeItemID: m.item.ID,
-			Version:         m.item.Version,
-			Title:           m.item.Title,
-			Kind:            m.item.Kind,
-		})
-	}
-
-	receipt := domain.ContextReceipt{
-		ID:            uuid.NewString(),
-		TaskID:        q.TaskID,
-		RunID:         q.RunID,
-		AttemptID:     q.AttemptID,
-		NodeKey:       q.NodeKey,
-		InjectedItems: refs,
-		CreatedAt:     now,
-	}
-	if q.AttemptID != "" {
-		if err := s.store.CreateContextReceipt(ctx, receipt); err != nil {
-			return InjectionBundle{}, fmt.Errorf("create context receipt: %w", err)
-		}
-	}
-
-	return InjectionBundle{
-		PromptSection: formatTriggeredInjectionBlock(selected, maxRunes),
-		Receipt:       receipt,
-		Items:         selected,
-	}, nil
-}
-
-// PrepareInjection is kept as a thin compatibility wrapper around PrepareTriggeredInjection.
-func (s *Service) PrepareInjection(
-	ctx context.Context,
-	projectID, repoName string,
-	tags []string,
-	taskID, runID, attemptID, nodeKey string,
-) (InjectionBundle, error) {
-	return s.PrepareTriggeredInjection(ctx, InjectionQuery{
-		ProjectID: projectID,
-		Repo:      repoName,
-		Tags:      tags,
-		TaskID:    taskID,
-		RunID:     runID,
-		AttemptID: attemptID,
-		NodeKey:   nodeKey,
-	})
-}
-
-// SearchItems returns concise matching active knowledge items for on-demand MCP lookup.
-func (s *Service) SearchItems(ctx context.Context, projectID, query string, limit int) ([]domain.KnowledgeItem, error) {
-	if limit <= 0 {
-		limit = 5
-	}
-	now := time.Now().UTC()
-	items, err := s.store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{
-		ProjectID: projectID,
-		Statuses:  []domain.KnowledgeStatus{domain.KnowledgeStatusActive},
-	})
+func (s *Service) EffectiveItems(ctx context.Context, projectID string) ([]domain.KnowledgeItem, error) {
+	items, err := s.store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{Scope: "effective", ProjectID: projectID, Statuses: []domain.KnowledgeStatus{domain.KnowledgeStatusActive}})
 	if err != nil {
 		return nil, err
 	}
-	qLower := strings.ToLower(strings.TrimSpace(query))
-	type scored struct {
-		item  domain.KnowledgeItem
-		score int
+	out := make([]domain.KnowledgeItem, 0, len(items))
+	for _, item := range items {
+		if item.IsExpired(time.Now().UTC()) {
+			item, err = s.expire(ctx, item.ID)
+			if err != nil {
+				return nil, err
+			}
+			if item.Status != domain.KnowledgeStatusActive || (item.ProjectID != "" && item.ProjectID != projectID) {
+				continue
+			}
+		}
+		out = append(out, item)
 	}
-	var out []scored
-	for _, it := range items {
-		if it.IsExpired(now) {
-			continue
+	return out, nil
+}
+func (s *Service) expire(ctx context.Context, id string) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		if item.Status == domain.KnowledgeStatusActive && item.IsExpired(time.Now().UTC()) {
+			item.Status = domain.KnowledgeStatusNeedsReview
+			item.FlagReason = "超过有效期，待人工复核"
+			item.UpdatedAt = time.Now().UTC()
 		}
-		if qLower == "" {
-			out = append(out, scored{item: it, score: 1})
-			continue
-		}
-		sc := scoreKnowledgeMatch(it, InjectionQuery{QueryText: query})
-		if sc == 0 && strings.Contains(strings.ToLower(it.Content), qLower) {
-			sc = 1
-		}
-		if sc > 0 {
-			out = append(out, scored{item: it, score: sc})
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].score != out[j].score {
-			return out[i].score > out[j].score
-		}
-		return out[i].item.UpdatedAt.After(out[j].item.UpdatedAt)
+		return nil
 	})
-	if len(out) > limit {
-		out = out[:limit]
+}
+func (s *Service) SearchEffective(ctx context.Context, projectID, query string, kind domain.KnowledgeKind, limit int) ([]domain.KnowledgeItem, error) {
+	if kind != "" {
+		kind = domain.NormalizeKnowledgeKind(string(kind))
+		if err := domain.ValidateKnowledgeKind(kind); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
 	}
-	res := make([]domain.KnowledgeItem, 0, len(out))
-	for _, m := range out {
-		res = append(res, m.item)
+	items, err := s.EffectiveItems(ctx, projectID)
+	if err != nil {
+		return nil, err
 	}
-	return res, nil
+	return SearchCatalog(items, projectID, query, kind, limit), nil
+}
+func (s *Service) ReadEffective(ctx context.Context, projectID, id string) (domain.KnowledgeItem, error) {
+	item, err := s.store.GetKnowledgeItem(ctx, id)
+	if err != nil {
+		return item, err
+	}
+	if (item.ProjectID != "" && item.ProjectID != projectID) || item.Status != domain.KnowledgeStatusActive {
+		return domain.KnowledgeItem{}, ErrNotAccessible
+	}
+	if item.IsExpired(time.Now().UTC()) {
+		item, err = s.expire(ctx, item.ID)
+		if err != nil {
+			return domain.KnowledgeItem{}, err
+		}
+		if item.Status != domain.KnowledgeStatusActive || (item.ProjectID != "" && item.ProjectID != projectID) {
+			return domain.KnowledgeItem{}, ErrNotAccessible
+		}
+	}
+	return item, nil
 }
 
-// GetItem fetches one full KnowledgeItem by ID for progressive on-demand expansion.
+type SearchResult struct {
+	domain.KnowledgeSummary
+	MatchedFields []string `json:"matchedFields"`
+}
+type match struct {
+	item   domain.KnowledgeItem
+	score  int
+	direct bool
+	fields []string
+}
+
+var (
+	asciiTitleWord = regexp.MustCompile(`[a-z0-9]{2,}`)
+	queryStopWords = regexp.MustCompile(`为什么|如何|怎么|怎样|什么|哪些|是否|可以|应该|需要|问题|情况|时候|处理|解决|方式|方法|一下|关于|我们|项目|这个|那个`)
+)
+
+// Split at question words and punctuation so adjacent fragments never form a pair.
+func queryBigrams(query string) map[string]struct{} {
+	pairs := make(map[string]struct{})
+	var prev rune
+	for _, r := range queryStopWords.ReplaceAllString(query, " ") {
+		if !unicode.Is(unicode.Han, r) {
+			prev = 0
+			continue
+		}
+		if prev != 0 {
+			pairs[string([]rune{prev, r})] = struct{}{}
+		}
+		prev = r
+	}
+	return pairs
+}
+
+func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind domain.KnowledgeKind, limit int) []match {
+	query = strings.ToLower(strings.TrimSpace(query))
+	tokens := strings.FieldsFunc(query, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' })
+	pairs := queryBigrams(query)
+	matches := make([]match, 0)
+	kind = domain.NormalizeKnowledgeKind(string(kind))
+	for _, item := range items {
+		if (item.ProjectID != "" && item.ProjectID != projectID) || item.Status != domain.KnowledgeStatusActive || (kind != "" && item.Kind != kind) {
+			continue
+		}
+		m := match{item: item, fields: []string{}}
+		fields := []struct {
+			name, value        string
+			weight, pairWeight int
+		}{{"title", item.Title, 8, 4}, {"tags", strings.Join(item.Tags, " "), 5, 3}, {"content", item.Content, 1, 1}}
+		for _, field := range fields {
+			value := strings.ToLower(field.value)
+			score := 0
+			if query != "" && strings.Contains(value, query) {
+				score += field.weight * 2
+			}
+			for _, token := range tokens {
+				if strings.Contains(value, token) {
+					score += field.weight
+				}
+			}
+			if score > 0 {
+				m.direct = true
+			}
+			switch field.name {
+			case "title":
+				for _, word := range asciiTitleWord.FindAllString(value, -1) {
+					if strings.Contains(query, word) {
+						score += 8
+						break
+					}
+				}
+			case "tags":
+				for _, tag := range item.Tags {
+					tag = strings.ToLower(strings.TrimSpace(tag))
+					if utf8.RuneCountInString(tag) >= 2 && strings.Contains(query, tag) {
+						score += 10
+						break
+					}
+				}
+			}
+			hits := 0
+			for pair := range pairs {
+				if strings.Contains(value, pair) {
+					hits++
+				}
+			}
+			if field.name != "content" || hits >= 2 || len(m.fields) > 0 {
+				score += hits * field.pairWeight
+			}
+			if score > 0 {
+				m.score += score
+				m.fields = append(m.fields, field.name)
+			}
+		}
+		if query == "" || m.score > 0 {
+			matches = append(matches, m)
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		a, b := matches[i], matches[j]
+		if a.direct != b.direct {
+			return a.direct
+		}
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		if (a.item.ProjectID != "") != (b.item.ProjectID != "") {
+			return a.item.ProjectID != ""
+		}
+		if !a.item.UpdatedAt.Equal(b.item.UpdatedAt) {
+			return a.item.UpdatedAt.After(b.item.UpdatedAt)
+		}
+		return a.item.ID < b.item.ID
+	})
+	if limit <= 0 {
+		limit = 5
+	}
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches
+}
+
+// SearchCatalog uses the same visibility and ranking for a frozen MCP catalog.
+func SearchCatalog(items []domain.KnowledgeItem, projectID, query string, kind domain.KnowledgeKind, limit int) []domain.KnowledgeItem {
+	matches := searchMatches(items, projectID, query, kind, limit)
+	out := make([]domain.KnowledgeItem, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, m.item)
+	}
+	return out
+}
+func (s *Service) TrialSearch(ctx context.Context, projectID, query string, kind domain.KnowledgeKind, limit int) ([]SearchResult, error) {
+	if kind != "" {
+		kind = domain.NormalizeKnowledgeKind(string(kind))
+		if err := domain.ValidateKnowledgeKind(kind); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+		}
+	}
+	items, err := s.EffectiveItems(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SearchResult, 0)
+	for _, m := range searchMatches(items, projectID, query, kind, limit) {
+		it := m.item
+		out = append(out, SearchResult{KnowledgeSummary: it.Summary(), MatchedFields: m.fields})
+	}
+	return out, nil
+}
 func (s *Service) GetItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
 	return s.store.GetKnowledgeItem(ctx, id)
 }
 
-// CreateItem stores a new KnowledgeItem with default TTL and computed ExpiresAt.
-func (s *Service) CreateItem(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, error) {
-	now := time.Now().UTC()
-	if item.ID == "" {
-		item.ID = uuid.NewString()
+func validate(item *domain.KnowledgeItem) error {
+	item.Kind = domain.NormalizeKnowledgeKind(string(item.Kind))
+	if err := domain.ValidateKnowledgeKind(item.Kind); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	if strings.TrimSpace(item.Title) == "" || strings.TrimSpace(item.Content) == "" {
+		return fmt.Errorf("%w: title and content are required", ErrInvalid)
+	}
+	if item.TTLDays < 0 {
+		return fmt.Errorf("%w: ttlDays must be positive", ErrInvalid)
+	}
+	return nil
+}
+func refresh(item *domain.KnowledgeItem) {
+	now := time.Now().UTC()
 	if item.TTLDays <= 0 {
 		item.TTLDays = 90
 	}
-	if item.Confidence <= 0 {
-		item.Confidence = 0.85
+	expiry := now.AddDate(0, 0, item.TTLDays)
+	item.ExpiresAt = &expiry
+	item.ReviewedAt = &now
+	item.FlagReason = ""
+	item.UpdatedAt = now
+}
+func (s *Service) CreateItem(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, error) {
+	if err := validate(&item); err != nil {
+		return domain.KnowledgeItem{}, err
 	}
-	if item.Status == "" {
+	if item.SourceType == "" {
+		item.SourceType = "human"
+	}
+	switch item.SourceType {
+	case "human", "seed", "task_feedback":
+	case "distill", "copilot":
+		item.Status = domain.KnowledgeStatusCandidate
+	default:
+		return domain.KnowledgeItem{}, fmt.Errorf("%w: unknown sourceType", ErrInvalid)
+	}
+	if item.SourceType == "human" || item.Status == "" {
 		item.Status = domain.KnowledgeStatusActive
+	}
+	switch item.Status {
+	case domain.KnowledgeStatusCandidate, domain.KnowledgeStatusActive:
+	default:
+		return domain.KnowledgeItem{}, ErrInvalidState
+	}
+	if item.ID == "" {
+		item.ID = uuid.NewString()
 	}
 	if item.Version <= 0 {
 		item.Version = 1
 	}
-	exp := now.Add(time.Duration(item.TTLDays) * 24 * time.Hour)
-	item.ExpiresAt = &exp
-	item.CreatedAt = now
-	item.UpdatedAt = now
+	if item.Confidence <= 0 {
+		item.Confidence = .85
+	}
+	refresh(&item)
+	item.CreatedAt = item.UpdatedAt
+	if item.Status == domain.KnowledgeStatusCandidate {
+		item.ReviewedAt = nil
+	}
 	if err := s.store.CreateKnowledgeItem(ctx, item); err != nil {
 		return domain.KnowledgeItem{}, err
 	}
 	return item, nil
 }
-
-// AdoptCandidate promotes a distilled candidate into active project knowledge.
-func (s *Service) AdoptCandidate(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	item, err := s.store.GetKnowledgeItem(ctx, id)
-	if err != nil {
-		return domain.KnowledgeItem{}, err
+func applyPatch(item *domain.KnowledgeItem, p Patch) error {
+	oldTitle, oldContent := item.Title, item.Content
+	if p.ProjectID != nil {
+		item.ProjectID = *p.ProjectID
 	}
-	now := time.Now().UTC()
-	item.Status = domain.KnowledgeStatusActive
-	if item.TTLDays <= 0 {
-		item.TTLDays = 90
+	if p.Kind != nil {
+		item.Kind = *p.Kind
 	}
-	exp := now.Add(time.Duration(item.TTLDays) * 24 * time.Hour)
-	item.ExpiresAt = &exp
-	item.UpdatedAt = now
-	if err := s.store.UpdateKnowledgeItem(ctx, item); err != nil {
-		return domain.KnowledgeItem{}, err
+	if p.Title != nil {
+		item.Title = *p.Title
 	}
-	return item, nil
-}
-
-// DismissCandidate marks a distilled candidate as deprecated.
-func (s *Service) DismissCandidate(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	item, err := s.store.GetKnowledgeItem(ctx, id)
-	if err != nil {
-		return domain.KnowledgeItem{}, err
+	if p.Content != nil {
+		item.Content = *p.Content
 	}
-	item.Status = domain.KnowledgeStatusDeprecated
-	item.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpdateKnowledgeItem(ctx, item); err != nil {
-		return domain.KnowledgeItem{}, err
+	if p.Tags != nil {
+		item.Tags = *p.Tags
 	}
-	return item, nil
-}
-
-// ApplyFeedback decays confidence and flags outdated/conflicting knowledge for review.
-func (s *Service) ApplyFeedback(ctx context.Context, fb domain.KnowledgeFeedback) (domain.KnowledgeItem, error) {
-	item, err := s.store.GetKnowledgeItem(ctx, fb.KnowledgeItemID)
-	if err != nil {
-		return domain.KnowledgeItem{}, err
+	if p.EvidenceAnchor != nil {
+		item.EvidenceAnchor = *p.EvidenceAnchor
 	}
-	item.NegativeFeedbackCount++
-	item.Confidence -= 0.25
-	if item.Confidence < 0.1 {
-		item.Confidence = 0.1
+	if p.TTLDays != nil {
+		item.TTLDays = *p.TTLDays
 	}
-	if fb.Reason == "outdated" || fb.Reason == "conflict" || item.NegativeFeedbackCount >= 2 {
-		item.Status = domain.KnowledgeStatusNeedsReview
+	if err := validate(item); err != nil {
+		return err
+	}
+	if oldTitle != item.Title || oldContent != item.Content {
+		item.Version++
 	}
 	item.UpdatedAt = time.Now().UTC()
-	if err := s.store.UpdateKnowledgeItem(ctx, item); err != nil {
+	if p.TTLDays != nil {
+		if item.TTLDays == 0 {
+			item.TTLDays = 90
+		}
+		exp := item.UpdatedAt.AddDate(0, 0, item.TTLDays)
+		item.ExpiresAt = &exp
+	}
+	return nil
+}
+
+// mutate locks the current row and commits its state change together.
+func (s *Service) mutate(ctx context.Context, id string, change func(*domain.KnowledgeItem) error) (domain.KnowledgeItem, error) {
+	var item domain.KnowledgeItem
+	err := s.store.WithTransaction(ctx, func(store repo.Store) error {
+		var err error
+		item, err = store.GetKnowledgeItem(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err = change(&item); err != nil {
+			return err
+		}
+		return store.UpdateKnowledgeItem(ctx, item)
+	})
+	if err != nil {
 		return domain.KnowledgeItem{}, err
 	}
 	return item, nil
 }
-
-func scoreKnowledgeMatch(item domain.KnowledgeItem, q InjectionQuery) int {
-	score := 0
-	queryLower := strings.ToLower(q.QueryText)
-	repoLower := strings.ToLower(strings.TrimSpace(q.Repo))
-	itemRepoLower := strings.ToLower(strings.TrimSpace(item.Repo))
-
-	joinedPaths := strings.ToLower(strings.Join(q.ChangedPaths, "\n"))
-
-	// 1. Explicit repo match
-	if itemRepoLower != "" {
-		if repoLower != "" && itemRepoLower == repoLower {
-			score += 3
+func (s *Service) UpdateItem(ctx context.Context, id string, p Patch) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error { return applyPatch(item, p) })
+}
+func (s *Service) AdoptCandidate(ctx context.Context, id string, patches ...Patch) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		if item.Status != domain.KnowledgeStatusCandidate {
+			return ErrInvalidState
 		}
-		if queryLower != "" && strings.Contains(queryLower, itemRepoLower) {
-			score += 3
-		}
-		if joinedPaths != "" && strings.Contains(joinedPaths, itemRepoLower) {
-			score += 4
-		}
-	}
-
-	// 2. Tag / alias triggers against query text, changed paths, or explicit filter tags
-	wantTags := make(map[string]bool, len(q.Tags))
-	for _, t := range q.Tags {
-		wantTags[strings.ToLower(strings.TrimSpace(t))] = true
-	}
-	for _, tag := range item.Tags {
-		tl := strings.ToLower(strings.TrimSpace(tag))
-		if len([]rune(tl)) < 2 {
-			continue
-		}
-		if wantTags[tl] {
-			score += 4
-		}
-		if queryLower != "" && strings.Contains(queryLower, tl) {
-			score += 3
-		}
-		if joinedPaths != "" && strings.Contains(joinedPaths, tl) {
-			score += 4
-		}
-	}
-
-	// 3. Meaningful title keyword match against query text
-	if queryLower != "" {
-		for _, tok := range extractKeywords(item.Title) {
-			if strings.Contains(queryLower, tok) {
-				score += 2
+		if len(patches) > 0 {
+			if err := applyPatch(item, patches[0]); err != nil {
+				return err
 			}
 		}
-	}
-
-	return score
-}
-
-func extractKeywords(text string) []string {
-	lower := strings.ToLower(text)
-	parts := strings.FieldsFunc(lower, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_'
+		item.Status = domain.KnowledgeStatusActive
+		refresh(item)
+		return nil
 	})
-	seen := make(map[string]bool)
-	var out []string
-	for _, p := range parts {
-		if len([]rune(p)) < 2 {
-			continue
-		}
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	return out
 }
-
-func formatTriggeredInjectionBlock(items []domain.KnowledgeItem, maxRunes int) string {
-	if len(items) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("## 本次命中的相关项目经验（按需提示，未命中项已静音；如需全文可调用 `read_knowledge`，发现过时请通过 `knowledge_feedback` 反馈）\n\n")
-	for _, it := range items {
-		summary := firstSentenceClipped(it.Content, 110)
-		line := fmt.Sprintf("- [%s][%s v%d] **%s**：%s", it.Kind, it.ID, it.Version, it.Title, summary)
-		if it.EvidenceAnchor != "" {
-			line += fmt.Sprintf("（来源：%s）", it.EvidenceAnchor)
+func (s *Service) RejectCandidate(ctx context.Context, id, reason string) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		if item.Status != domain.KnowledgeStatusCandidate {
+			return ErrInvalidState
 		}
-		line += "\n"
-		if maxRunes > 0 && len([]rune(b.String()))+len([]rune(line)) > maxRunes {
-			break
-		}
-		b.WriteString(line)
-	}
-	return b.String()
+		item.Status = domain.KnowledgeStatusRejected
+		item.FlagReason = reason
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	})
 }
-
-func firstSentenceClipped(s string, maxRunes int) string {
-	trimmed := strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	runes := []rune(trimmed)
-	if len(runes) <= maxRunes {
-		return trimmed
+func (s *Service) ConfirmReview(ctx context.Context, id string, p Patch) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		if item.Status != domain.KnowledgeStatusNeedsReview {
+			return ErrInvalidState
+		}
+		if err := applyPatch(item, p); err != nil {
+			return err
+		}
+		item.Status = domain.KnowledgeStatusActive
+		item.NegativeFeedbackCount = 0
+		refresh(item)
+		return nil
+	})
+}
+func (s *Service) DeprecateItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		switch item.Status {
+		case domain.KnowledgeStatusActive, domain.KnowledgeStatusNeedsReview:
+		default:
+			return ErrInvalidState
+		}
+		item.Status = domain.KnowledgeStatusDeprecated
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+}
+func (s *Service) ReactivateItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		switch item.Status {
+		case domain.KnowledgeStatusDeprecated, domain.KnowledgeStatusRejected:
+		default:
+			return ErrInvalidState
+		}
+		item.Status = domain.KnowledgeStatusActive
+		item.NegativeFeedbackCount = 0
+		refresh(item)
+		return nil
+	})
+}
+func (s *Service) DismissCandidate(ctx context.Context, id string) (domain.KnowledgeItem, error) {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		switch item.Status {
+		case domain.KnowledgeStatusCandidate:
+			item.Status = domain.KnowledgeStatusRejected
+			item.FlagReason = ""
+		case domain.KnowledgeStatusActive, domain.KnowledgeStatusNeedsReview:
+			item.Status = domain.KnowledgeStatusDeprecated
+		default:
+			return ErrInvalidState
+		}
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+}
+func (s *Service) ApplyFeedback(ctx context.Context, fb domain.KnowledgeFeedback) (domain.KnowledgeItem, error) {
+	switch fb.Reason {
+	case "outdated", "conflict", "irrelevant":
+	default:
+		return domain.KnowledgeItem{}, fmt.Errorf("%w: unknown feedback reason", ErrInvalid)
 	}
-	return string(runes[:maxRunes]) + "…"
+	return s.mutate(ctx, fb.KnowledgeItemID, func(item *domain.KnowledgeItem) error {
+		if item.Status != domain.KnowledgeStatusActive && item.Status != domain.KnowledgeStatusNeedsReview {
+			return ErrInvalidState
+		}
+		item.NegativeFeedbackCount++
+		item.Confidence -= .25
+		if item.Confidence < .1 {
+			item.Confidence = .1
+		}
+		item.FlagReason = fb.Reason
+		if fb.Detail != "" {
+			item.FlagReason += " — " + fb.Detail
+		}
+		if fb.Reason == "outdated" || fb.Reason == "conflict" || item.NegativeFeedbackCount >= 2 {
+			item.Status = domain.KnowledgeStatusNeedsReview
+		}
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	})
+}
+func (s *Service) MarkPromotedRule(ctx context.Context, id, ruleAssetID string, deprecateSource bool) (domain.KnowledgeItem, error) {
+	if strings.TrimSpace(ruleAssetID) == "" {
+		return domain.KnowledgeItem{}, ErrInvalid
+	}
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+		if deprecateSource {
+			switch item.Status {
+			case domain.KnowledgeStatusActive, domain.KnowledgeStatusNeedsReview:
+				item.Status = domain.KnowledgeStatusDeprecated
+			default:
+				return ErrInvalidState
+			}
+		}
+		item.PromotedRuleAssetID = ruleAssetID
+		item.UpdatedAt = time.Now().UTC()
+		return nil
+	})
 }

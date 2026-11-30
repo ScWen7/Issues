@@ -1,35 +1,79 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AttemptEvent, NodeAttempt, Project, RunDetailResponse } from '../types'
+import { type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  FileDiff,
+  FolderGit2,
+  History,
+  Link2,
+  MessageSquare,
+  PanelRight,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  Square,
+  Terminal,
+  Workflow,
+  X,
+} from 'lucide-react'
+import { api } from '../api'
+import type {
+  AttemptEvent,
+  ContextReceipt,
+  ExecutionPlan,
+  KnowledgeItem,
+  PlanNodeProgress,
+  Project,
+  RunDetailResponse,
+  RunDiffResponse,
+  RunProgress,
+  StageKey,
+  StageProgress,
+  StageSOP,
+  StepProgress,
+} from '../types'
+import {
+  buildTaskUrl,
+  buildTimelineFromAttemptEvents,
+  compactDecisionTopic,
+  copyTextToClipboard,
+  deriveMacroStatus,
   formatDuration,
-  formatEventLine,
   formatModelLabel,
   formatRelativeTime,
-  formatUsage,
+  getAttemptStatusLabel,
+  getPlanNodeStatusLabel,
   getStageLabel,
-  getTaskDisplayStatus,
+  mapDecisionsToACs,
   parseCheckerReport,
+  parseImplementPayload,
+  parseReviewPayload,
+  resolvePlanNodeSopName,
 } from '../utils'
 import { AcceptanceReceiptCard } from './AcceptanceReceiptCard'
 import { AlignmentStageView } from './AlignmentStageView'
-import { CheckerReportPanel } from './CheckerReportPanel'
-import {
-  IconAlert,
-  IconCheck,
-  IconChevronDown,
-  IconChevronRight,
-  IconCopy,
-  IconHistory,
-  IconPlus,
-  IconRefresh,
-  IconTerminal,
-} from './Icons'
+import { DiffViewer } from './DiffViewer'
+import { MarkdownRenderer } from './MarkdownRenderer'
+import { PlanNodeTrack, summarizePlanNodes } from './PlanNodeTrack'
+import { StageBar } from './StageBar'
+import { StepDetailCard, type StepUpstreamHint } from './StepDetailCard'
+import { StepFlow } from './StepFlow'
 
 interface TaskWorkspaceProps {
   detail: RunDetailResponse
   project?: Project
+  implementTemplates?: StageSOP[]
+  aliases: string[]
   liveEvents: AttemptEvent[]
   elapsedSec: number
+  onBackToHub: () => void
   onAddAC: (text: string) => Promise<void>
   onReplyStage: (input: {
     nodeKey: 'clarify' | 'plan'
@@ -40,6 +84,10 @@ interface TaskWorkspaceProps {
   onConfirmStage: (input: {
     nodeKey: 'clarify' | 'plan'
     expectedAttemptId: string
+    confirmedAcIds?: string[]
+    addAcs?: { text: string; source?: string; confirmed?: boolean }[]
+    addDecisions?: { questionId?: string; prompt: string; answer: string }[]
+    executionPlan?: ExecutionPlan
     useWorktree?: boolean
     autoAdvance?: boolean
   }) => Promise<void>
@@ -48,39 +96,210 @@ interface TaskWorkspaceProps {
     useWorktree?: boolean
     promptOverride?: string
   }) => Promise<void>
+  onStopRun: () => Promise<void>
+  onRetryStageStep: (input: {
+    stageKey: StageKey
+    stepKey: string
+    stepName?: string
+    planNodeKey?: string
+    cascade: boolean
+    modelAlias?: string
+    promptOverride?: string
+  }) => Promise<void>
+  onWaiveStageStep?: (input: {
+    stageKey: StageKey
+    stepKey: string
+    planNodeKey?: string
+    expectedAttemptId: string
+    decisionMode?: 'accept_non_blocking' | 'waive'
+    reason: string
+  }) => Promise<void>
+  onSignalPlanNode?: (input: {
+    nodeKey: string
+    decision: 'approve' | 'reject'
+    comment?: string
+    selectedOption?: string
+  }) => Promise<void>
+  onRetryPlanNode?: (input: {
+    stageKey: StageKey
+    nodeKey: string
+    promptOverride?: string
+  }) => Promise<void>
+  onReworkStage: (input: { stageKey: StageKey; reason: string }) => Promise<void>
   onBindProjectRepo: (repoPath: string) => Promise<void>
   onDecideAcceptance: (input: {
     deliveryReceiptId: string
     outcome: 'accepted' | 'rejected'
     reason?: string
     targetReworkNode?: string
+    reworkNodeKeys?: string[]
+    confirmedAcIds?: string[]
+    confirmAllAcs?: boolean
     autoStartRework?: boolean
   }) => Promise<void>
-  onOpenRetry: (nodeKey: string) => void
-  onOpenHistory: () => void
+  onOpenRetry: (stageKey: StageKey, planNodeKey?: string) => void
+  onOpenHistory?: () => void
+  onInspectStageSOP: (flowId: string, stageKey?: StageKey) => void
+  onOpenSourceChat?: (sessionId: string) => void
+  onTriggerDistill: () => Promise<void>
+  onOpenKnowledge: () => void
+  knowledgeItems?: KnowledgeItem[]
+  onKnowledgeRefresh?: () => void
 }
 
-const ALL_PIPELINE_STEPS = [
-  { key: 'clarify', label: '产品需求' },
-  { key: 'plan', label: '技术方案' },
-  { key: 'implement', label: '编码自检' },
-  { key: 'review', label: '异构审查' },
-  { key: 'accept', label: '业务验收' },
-]
+type WorkspaceTab = 'flow' | 'diff' | 'verify'
+
+const CTX_ASIDE_STORAGE_KEY = 'ap.ws.ctxAside'
+const PKG_TRACK_STORAGE_KEY = 'ap.ws.pkgTrack'
+const INSP_TAB_STORAGE_KEY = 'ap.ws.insp.tab'
+const INSP_WIDTH_STORAGE_KEY = 'ap.ws.insp.width'
+const DEFAULT_INSP_WIDTH = 400
+
+function readStoredBool(key: string, defaultValue: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (raw === null) return defaultValue
+    return raw === '1' || raw === 'true' || raw === 'open'
+  } catch {
+    return defaultValue
+  }
+}
+
+function writeStoredBool(key: string, value: boolean) {
+  try {
+    window.localStorage.setItem(key, value ? '1' : '0')
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+type InspectorTab = 'overview' | 'spec' | 'workspace'
+
+function inspectorWidthMax(): number {
+  const viewportWidth = typeof window === 'undefined' ? 1440 : window.innerWidth
+  return Math.max(360, Math.min(520, Math.floor(viewportWidth * 0.42)))
+}
+
+function clampInspectorWidth(width: number): number {
+  return Math.round(Math.min(Math.max(width, 340), inspectorWidthMax()))
+}
+
+function readStoredInspectorWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(INSP_WIDTH_STORAGE_KEY)
+    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN
+    return clampInspectorWidth(Number.isFinite(parsed) ? parsed : DEFAULT_INSP_WIDTH)
+  } catch {
+    return DEFAULT_INSP_WIDTH
+  }
+}
+
+function writeStoredInspectorWidth(width: number) {
+  try {
+    window.localStorage.setItem(INSP_WIDTH_STORAGE_KEY, String(clampInspectorWidth(width)))
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function readStoredInspectorTab(): InspectorTab {
+  try {
+    const raw = window.localStorage.getItem(INSP_TAB_STORAGE_KEY)
+    return raw === 'spec' || raw === 'workspace' ? raw : 'overview'
+  } catch {
+    return 'overview'
+  }
+}
+
+function buildFallbackProgress(detail: RunDetailResponse): RunProgress {
+  const flow = detail.run.flowSnapshot
+  const stages: StageProgress[] =
+    flow?.stages?.map((st) => ({
+      key: st.key,
+      name: st.name || getStageLabel(st.key),
+      status: 'pending',
+      supportsSop: st.key !== 'accept',
+      steps: [],
+    })) ?? [
+      { key: 'clarify', name: '需求澄清', status: 'pending', supportsSop: true, steps: [] },
+      { key: 'plan', name: '技术方案', status: 'pending', supportsSop: true, steps: [] },
+      { key: 'implement', name: '开发实现', status: 'pending', supportsSop: true, steps: [] },
+      { key: 'accept', name: '人工验收', status: 'pending', supportsSop: false, steps: [] },
+    ]
+  return {
+    flowId: flow?.id || detail.run.workflowTemplateId,
+    flowName: flow?.name || detail.run.templateSnapshot?.name || detail.run.workflowTemplateId,
+    distillAfterAccept: Boolean(flow?.distillAfterAccept),
+    activeStageKey: stages[0]?.key ?? 'clarify',
+    stages,
+  }
+}
+
+function pickLivePlanNode(nodes: PlanNodeProgress[]): PlanNodeProgress | undefined {
+  if (nodes.length === 0) return undefined
+  return (
+    nodes.find((pn) => pn.status === 'running') ??
+    nodes.find((pn) => pn.status === 'waiting_human') ??
+    nodes.find(
+      (pn) =>
+        (pn.status === 'failed' && !pn.continueOnFailure) || pn.status === 'loop_exhausted',
+    ) ??
+    nodes.find((pn) => pn.status === 'failed') ??
+    nodes.find((pn) => pn.status === 'pending') ??
+    nodes[nodes.length - 1]
+  )
+}
+
+function pickActiveStepKey(steps: StepProgress[], preferredKey?: string): string {
+  if (steps.length === 0) return ''
+  const liveFreshRunning = steps.find((st) => !st.stale && st.status === 'running')
+  if (liveFreshRunning) return liveFreshRunning.key
+  const anyRunning = steps.find((st) => st.status === 'running')
+  if (anyRunning) return anyRunning.key
+  if (preferredKey) {
+    const preferred = steps.find((st) => st.key === preferredKey)
+    if (preferred && (preferred.status !== 'succeeded' || preferred.stale)) {
+      return preferred.key
+    }
+  }
+  const nextPendingOrFail = steps.find((st) => st.status !== 'succeeded' || st.stale)
+  if (nextPendingOrFail) return nextPendingOrFail.key
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i].attemptCount > 0 && !steps[i].stale) {
+      return steps[i].key
+    }
+  }
+  return steps[0].key
+}
 
 export function TaskWorkspace({
   detail,
   project,
+  implementTemplates = [],
+  aliases,
   liveEvents,
   elapsedSec,
+  onBackToHub,
   onAddAC,
   onReplyStage,
   onConfirmStage,
   onAdvanceRun,
+  onStopRun,
+  onRetryStageStep,
+  onWaiveStageStep,
+  onSignalPlanNode,
+  onRetryPlanNode,
+  onReworkStage,
   onBindProjectRepo,
   onDecideAcceptance,
   onOpenRetry,
   onOpenHistory,
+  onInspectStageSOP,
+  onOpenSourceChat,
+  onTriggerDistill,
+  onOpenKnowledge,
+  knowledgeItems = [],
+  onKnowledgeRefresh,
 }: TaskWorkspaceProps) {
   const {
     task,
@@ -93,140 +312,587 @@ export function TaskWorkspace({
     workspaceState,
   } = detail
 
+  const progress = useMemo<RunProgress>(
+    () => detail.progress ?? buildFallbackProgress(detail),
+    [detail],
+  )
+
   const isRunning = run.status === 'running'
+  const canStopRun =
+    isRunning ||
+    progress.stages.some((s) => s.status === 'running') ||
+    attempts.some((a) => a.status === 'running') ||
+    progress.distill?.status === 'running'
   const pendingGate = humanGates.find((g) => g.status === 'pending')
   const latestReceipt = deliveryReceipts[0]
-
-  const pipelineSteps = useMemo(() => {
-    const keys = new Set((run.templateSnapshot?.nodes ?? []).map((n) => n.key))
-    if (keys.size === 0) return ALL_PIPELINE_STEPS
-    return ALL_PIPELINE_STEPS.filter((s) => keys.has(s.key))
-  }, [run.templateSnapshot])
-
-  const latestAttemptByNode = useMemo(() => {
-    const map: Record<string, NodeAttempt> = {}
-    for (const a of attempts) {
-      map[a.nodeKey] = a
-    }
-    return map
-  }, [attempts])
-
-  const attemptCountByNode = useMemo(() => {
-    const counts: Record<string, number> = {}
-    for (const a of attempts) {
-      counts[a.nodeKey] = (counts[a.nodeKey] ?? 0) + 1
-    }
-    return counts
-  }, [attempts])
 
   const latestRunningAttempt = useMemo(
     () => [...attempts].reverse().find((a) => a.status === 'running'),
     [attempts],
   )
 
-  // Compute the system's current active stage.
-  const activeStage = useMemo(() => {
-    if (latestRunningAttempt) return latestRunningAttempt.nodeKey
-    if (pendingGate) return pendingGate.nodeKey
-    if (task.status === 'accepted' || task.status === 'accept' || run.status === 'ready_for_accept') {
-      return 'accept'
+  // User navigation selection: null means auto-follow live progress without yanking once user clicks around.
+  const [selection, setSelection] = useState<{ stageKey: StageKey; stepKey?: string } | null>(null)
+  const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null)
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(() =>
+    progress.activeStageKey === 'accept' ? 'verify' : 'flow',
+  )
+  const [ctxCollapsed, setCtxCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(CTX_ASIDE_STORAGE_KEY) === 'collapsed'
+    } catch {
+      return false
     }
-    const latestOverall = attempts[attempts.length - 1]
-    if (latestOverall?.status === 'failed') {
-      return latestOverall.nodeKey
-    }
-    if (latestReceipt && !latestReceipt.stale) {
-      return 'accept'
-    }
-    if (latestAttemptByNode.review && !latestAttemptByNode.review.stale) {
-      return 'accept'
-    }
-    if (latestAttemptByNode.implement && !latestAttemptByNode.implement.stale) {
-      return 'implement'
-    }
-    if (latestAttemptByNode.plan && !latestAttemptByNode.plan.stale) {
-      return 'plan'
-    }
-    return pipelineSteps[0]?.key ?? 'clarify'
-  }, [
-    latestRunningAttempt,
-    pendingGate,
-    task.status,
-    run.status,
-    attempts,
-    latestReceipt,
-    latestAttemptByNode,
-    pipelineSteps,
-  ])
+  })
+  const [ctxDrawerOpen, setCtxDrawerOpen] = useState(false)
+  const [pkgTrackCollapsed, setPkgTrackCollapsed] = useState<boolean>(() =>
+    readStoredBool(PKG_TRACK_STORAGE_KEY, false),
+  )
+  const [inspTab, setInspTab] = useState<InspectorTab>(() => readStoredInspectorTab())
+  const [inspectorWidth, setInspectorWidth] = useState(() => readStoredInspectorWidth())
+  const [inspectorResizing, setInspectorResizing] = useState(false)
+  const inspectorResizeRef = useRef<{
+    pointerId: number
+    startX: number
+    startWidth: number
+    width: number
+  } | null>(null)
+  const [showAllACs, setShowAllACs] = useState(false)
 
-  const [selectedStage, setSelectedStage] = useState<string | null>(null)
-  useEffect(() => {
-    setSelectedStage(null)
-  }, [run.id, activeStage])
+  const [reworkOpen, setReworkOpen] = useState(false)
+  const [reworkReason, setReworkReason] = useState('')
+  const [reworking, setReworking] = useState(false)
 
-  const viewingStage = selectedStage ?? activeStage
-  const isViewingHistory = viewingStage !== activeStage
-  const isAlignmentStage = viewingStage === 'clarify' || viewingStage === 'plan'
-  const isProductView = viewingStage === 'clarify'
+  const [planKickoffNote, setPlanKickoffNote] = useState('')
+  const [planBindRepoInput, setPlanBindRepoInput] = useState('')
+  const [planBindingRepo, setPlanBindingRepo] = useState(false)
+  const [planReturnOpen, setPlanReturnOpen] = useState(false)
+  const [planReturnReason, setPlanReturnReason] = useState('')
+  const [planReturning, setPlanReturning] = useState(false)
 
-  const viewingAttempt = latestAttemptByNode[viewingStage]
-  const implementAttempt = latestAttemptByNode.implement
-  const reviewAttempt = latestAttemptByNode.review
+  const [diffData, setDiffData] = useState<RunDiffResponse | null>(null)
+  const [diffLoading, setDiffLoading] = useState(false)
+  const [diffError, setDiffError] = useState('')
 
-  const [traceOpen, setTraceOpen] = useState(isRunning)
   const [showAddACFrozen, setShowAddACFrozen] = useState(false)
   const [frozenExtraAC, setFrozenExtraAC] = useState('')
   const [copiedPath, setCopiedPath] = useState(false)
   const [advancing, setAdvancing] = useState(false)
+  const [stopping, setStopping] = useState(false)
   const [addingAC, setAddingAC] = useState(false)
-
-  const prevRunningRef = useRef(isRunning)
-  const logBottomRef = useRef<HTMLDivElement | null>(null)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [preStartSpecOpen, setPreStartSpecOpen] = useState(false)
+  const [reenterOpen, setReenterOpen] = useState(false)
+  const [reenterReason, setReenterReason] = useState('')
+  const [reentering, setReentering] = useState(false)
+  const [showAllKnowledgeAttempts, setShowAllKnowledgeAttempts] = useState(false)
+  const [selectedPlanNodeKey, setSelectedPlanNodeKey] = useState<string>('')
+  const [userPinnedPlanNode, setUserPinnedPlanNode] = useState(false)
+  const [signalComment, setSignalComment] = useState('')
+  const [signalOption, setSignalOption] = useState('')
+  const [signalBusy, setSignalBusy] = useState(false)
+  const [retryingNodeKey, setRetryingNodeKey] = useState('')
+  const [selectedDiffRepo, setSelectedDiffRepo] = useState('all')
 
   useEffect(() => {
-    if (isRunning && !prevRunningRef.current) {
-      setTraceOpen(true)
-    } else if (!isRunning && prevRunningRef.current) {
-      setTraceOpen(false)
+    const handleResize = () => setInspectorWidth((width) => clampInspectorWidth(width))
+    window.addEventListener('resize', handleResize)
+    return () => window.removeEventListener('resize', handleResize)
+  }, [])
+
+  const loadDiff = useCallback(async () => {
+    setDiffLoading(true)
+    setDiffError('')
+    try {
+      const res = await api.getRunDiff(run.id)
+      setDiffData(res)
+    } catch (err) {
+      setDiffError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setDiffLoading(false)
     }
-    prevRunningRef.current = isRunning
-  }, [isRunning])
+  }, [run.id])
 
   useEffect(() => {
-    if (traceOpen && isRunning && !isViewingHistory) {
-      logBottomRef.current?.scrollIntoView({ behavior: 'smooth' })
+    if (activeTab === 'diff') {
+      void loadDiff()
     }
-  }, [traceOpen, isRunning, isViewingHistory, liveEvents.length])
+  }, [activeTab, loadDiff, run.currentHeadCommit])
 
-  let headerStatus = getTaskDisplayStatus(task)
-  if (isRunning && latestRunningAttempt) {
-    headerStatus = { label: `${getStageLabel(latestRunningAttempt.nodeKey)}中`, tone: 'running' }
+  const activeStageKey: StageKey =
+    progress.activeStageKey || progress.stages[0]?.key || 'clarify'
+  const activeStageObj = useMemo(
+    () => progress.stages.find((s) => s.key === activeStageKey) ?? progress.stages[0],
+    [progress.stages, activeStageKey],
+  )
+  const activePlanNodes = useMemo<PlanNodeProgress[]>(
+    () => (activeStageObj?.key === 'implement' ? activeStageObj.planNodes ?? [] : []),
+    [activeStageObj],
+  )
+  const activeStageHasPlanRail = useMemo(
+    () =>
+      activePlanNodes.length > 1 ||
+      activePlanNodes.some(
+        (pn) => pn.kind === 'checkpoint' || pn.isForEachParent || (pn.maxIterations ?? 0) > 0,
+      ),
+    [activePlanNodes],
+  )
+  const livePlanNode = useMemo<PlanNodeProgress | undefined>(
+    () => (activeStageHasPlanRail ? pickLivePlanNode(activePlanNodes) : undefined),
+    [activeStageHasPlanRail, activePlanNodes],
+  )
+  const liveStepKey = useMemo(() => {
+    if (livePlanNode) {
+      return pickActiveStepKey(livePlanNode.steps ?? [])
+    }
+    return pickActiveStepKey(
+      activeStageObj?.steps ?? [],
+      progress.activeStepKey || activeStageObj?.activeStepKey,
+    )
+  }, [livePlanNode, activeStageObj, progress.activeStepKey])
+
+  const activeStepObj = useMemo(() => {
+    if (livePlanNode) {
+      return livePlanNode.steps?.find((st) => st.key === liveStepKey) ?? livePlanNode.steps?.[0]
+    }
+    if (!activeStageObj) return undefined
+    return activeStageObj.steps.find((st) => st.key === liveStepKey) ?? activeStageObj.steps[0]
+  }, [livePlanNode, activeStageObj, liveStepKey])
+
+  const viewingStageKey: StageKey = selection?.stageKey ?? activeStageKey
+  const viewingStage = useMemo(
+    () => progress.stages.find((s) => s.key === viewingStageKey) ?? progress.stages[0],
+    [progress.stages, viewingStageKey],
+  )
+
+  const viewingPlanNodes = useMemo<PlanNodeProgress[]>(() => {
+    if (!viewingStage || viewingStage.key !== 'implement') return []
+    return viewingStage.planNodes ?? []
+  }, [viewingStage])
+
+  const showPlanNodeRail = useMemo(
+    () =>
+      viewingPlanNodes.length > 1 ||
+      viewingPlanNodes.some(
+        (pn) => pn.kind === 'checkpoint' || pn.isForEachParent || (pn.maxIterations ?? 0) > 0,
+      ),
+    [viewingPlanNodes],
+  )
+
+  const activePlanNode = useMemo<PlanNodeProgress | undefined>(() => {
+    if (!showPlanNodeRail || viewingPlanNodes.length === 0) return undefined
+    if (selectedPlanNodeKey) {
+      const hit = viewingPlanNodes.find((pn) => pn.nodeKey === selectedPlanNodeKey)
+      if (hit) return hit
+    }
+    return pickLivePlanNode(viewingPlanNodes)
+  }, [showPlanNodeRail, viewingPlanNodes, selectedPlanNodeKey])
+
+  const effectiveViewingStage = useMemo<StageProgress | undefined>(() => {
+    if (!viewingStage) return undefined
+    if (!showPlanNodeRail || !activePlanNode) {
+      return {
+        ...viewingStage,
+        activeStepKey: pickActiveStepKey(viewingStage.steps, viewingStage.activeStepKey),
+      }
+    }
+    const nodeSteps = activePlanNode.steps ?? []
+    return {
+      ...viewingStage,
+      steps: nodeSteps,
+      activeStepKey: pickActiveStepKey(nodeSteps),
+    }
+  }, [viewingStage, showPlanNodeRail, activePlanNode])
+
+  const viewingStepKey = useMemo(() => {
+    if (!effectiveViewingStage || effectiveViewingStage.steps.length === 0) return ''
+    if (
+      selection?.stageKey === effectiveViewingStage.key &&
+      selection.stepKey &&
+      effectiveViewingStage.steps.some((st) => st.key === selection.stepKey)
+    ) {
+      return selection.stepKey
+    }
+    return pickActiveStepKey(effectiveViewingStage.steps, effectiveViewingStage.activeStepKey)
+  }, [effectiveViewingStage, selection])
+
+  const viewingStep = useMemo(
+    () =>
+      effectiveViewingStage?.steps.find((st) => st.key === viewingStepKey) ??
+      effectiveViewingStage?.steps[0],
+    [effectiveViewingStage, viewingStepKey],
+  )
+
+  const viewingStepIdx = useMemo(() => {
+    if (!effectiveViewingStage || !viewingStep) return -1
+    return effectiveViewingStage.steps.findIndex((st) => st.key === viewingStep.key)
+  }, [effectiveViewingStage, viewingStep])
+
+  const precedingAgentStep = useMemo(() => {
+    if (!effectiveViewingStage || viewingStepIdx <= 0) return undefined
+    for (let i = viewingStepIdx - 1; i >= 0; i--) {
+      if (effectiveViewingStage.steps[i].kind === 'agent') {
+        return effectiveViewingStage.steps[i]
+      }
+    }
+    return undefined
+  }, [effectiveViewingStage, viewingStepIdx])
+
+  const downstreamStepNames = useMemo(() => {
+    if (!effectiveViewingStage || viewingStepIdx < 0) return []
+    return effectiveViewingStage.steps.slice(viewingStepIdx + 1).map((st) => st.name)
+  }, [effectiveViewingStage, viewingStepIdx])
+
+  const isViewingHistoryStage = Boolean(viewingStage && viewingStage.key !== activeStageKey)
+  const isViewingDifferentPlanNode = Boolean(
+    showPlanNodeRail &&
+      livePlanNode &&
+      activePlanNode &&
+      activePlanNode.nodeKey !== livePlanNode.nodeKey,
+  )
+  const isViewingOther = Boolean(
+    (viewingStage && viewingStage.key !== activeStageKey) ||
+      isViewingDifferentPlanNode ||
+      (viewingStage?.key === activeStageKey &&
+        viewingStep &&
+        liveStepKey &&
+        viewingStep.key !== liveStepKey),
+  )
+
+  const prevRunIdRef = useRef<string>(run.id)
+  const prevLiveCursorRef = useRef({
+    stageKey: activeStageKey,
+    activationId: activeStageObj?.activationId || '',
+    planNodeKey: livePlanNode?.nodeKey || '',
+    stepKey: liveStepKey,
+  })
+  const prevPinnedNodeStepRef = useRef({
+    planNodeKey: activePlanNode?.nodeKey || '',
+    activeStepKey: effectiveViewingStage?.activeStepKey || '',
+  })
+
+  useEffect(() => {
+    const liveActivationId = activeStageObj?.activationId || ''
+    const livePlanNodeKey = livePlanNode?.nodeKey || ''
+    const pinnedPlanNodeKey = activePlanNode?.nodeKey || ''
+    const pinnedActiveStepKey = effectiveViewingStage?.activeStepKey || ''
+
+    if (prevRunIdRef.current !== run.id) {
+      prevRunIdRef.current = run.id
+      prevLiveCursorRef.current = {
+        stageKey: activeStageKey,
+        activationId: liveActivationId,
+        planNodeKey: livePlanNodeKey,
+        stepKey: liveStepKey,
+      }
+      prevPinnedNodeStepRef.current = {
+        planNodeKey: pinnedPlanNodeKey,
+        activeStepKey: pinnedActiveStepKey,
+      }
+      setSelection(null)
+      setSelectedAttemptId(null)
+      setReworkOpen(false)
+      setReworkReason('')
+      setReenterOpen(false)
+      setReenterReason('')
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+      setCtxDrawerOpen(false)
+      setSignalComment('')
+      setSignalOption('')
+      setSelectedDiffRepo('all')
+      setDiffData(null)
+      setStopping(false)
+      setActiveTab(activeStageKey === 'accept' ? 'verify' : 'flow')
+      return
+    }
+
+    const prevLive = prevLiveCursorRef.current
+    const liveCursorChanged =
+      prevLive.stageKey !== activeStageKey ||
+      prevLive.activationId !== liveActivationId ||
+      prevLive.planNodeKey !== livePlanNodeKey ||
+      prevLive.stepKey !== liveStepKey
+
+    if (liveCursorChanged) {
+      const watchingLiveStage =
+        viewingStageKey === prevLive.stageKey || viewingStageKey === activeStageKey
+      const notPinnedElsewhere =
+        !userPinnedPlanNode ||
+        !selectedPlanNodeKey ||
+        selectedPlanNodeKey === prevLive.planNodeKey ||
+        selectedPlanNodeKey === livePlanNodeKey ||
+        prevLive.planNodeKey !== livePlanNodeKey
+
+      if (activeTab === 'flow' && watchingLiveStage && notPinnedElsewhere) {
+        setSelection(null)
+        setSelectedPlanNodeKey('')
+        setUserPinnedPlanNode(false)
+        setSelectedAttemptId(null)
+        if (activeStageKey === 'accept') {
+          setActiveTab('verify')
+        }
+      }
+      prevLiveCursorRef.current = {
+        stageKey: activeStageKey,
+        activationId: liveActivationId,
+        planNodeKey: livePlanNodeKey,
+        stepKey: liveStepKey,
+      }
+    }
+
+    const prevPinned = prevPinnedNodeStepRef.current
+    if (
+      activeTab === 'flow' &&
+      userPinnedPlanNode &&
+      pinnedPlanNodeKey &&
+      prevPinned.planNodeKey === pinnedPlanNodeKey &&
+      prevPinned.activeStepKey !== pinnedActiveStepKey
+    ) {
+      setSelection({ stageKey: viewingStageKey })
+      setSelectedAttemptId(null)
+    }
+    prevPinnedNodeStepRef.current = {
+      planNodeKey: pinnedPlanNodeKey,
+      activeStepKey: pinnedActiveStepKey,
+    }
+  }, [
+    run.id,
+    activeTab,
+    activeStageKey,
+    activeStageObj?.activationId,
+    livePlanNode?.nodeKey,
+    liveStepKey,
+    viewingStageKey,
+    userPinnedPlanNode,
+    selectedPlanNodeKey,
+    activePlanNode?.nodeKey,
+    effectiveViewingStage?.activeStepKey,
+  ])
+
+  const attemptsForStep = useMemo(() => {
+    if (!viewingStage || !viewingStep) return []
+    return attempts.filter((a) => {
+      if (showPlanNodeRail && activePlanNode && a.planNodeId && a.planNodeId !== activePlanNode.id) {
+        return false
+      }
+      if (viewingStage.activationId) {
+        return (
+          a.activationId === viewingStage.activationId &&
+          (a.stepKey || a.nodeKey) === viewingStep.key
+        )
+      }
+      return (
+        (a.stageKey || a.nodeKey) === viewingStage.key &&
+        (a.stepKey || a.nodeKey) === viewingStep.key
+      )
+    })
+  }, [attempts, viewingStage, viewingStep, showPlanNodeRail, activePlanNode])
+
+  const viewingAttempt = useMemo(() => {
+    if (viewingStep?.latestAttemptId) {
+      const byId = attempts.find((a) => a.id === viewingStep.latestAttemptId)
+      if (byId) return byId
+    }
+    return attemptsForStep[attemptsForStep.length - 1]
+  }, [viewingStep?.latestAttemptId, attempts, attemptsForStep])
+
+  // Reset selected historical attempt whenever stage, activation, plan node, or step changes.
+  useEffect(() => {
+    setSelectedAttemptId(null)
+    setShowAllKnowledgeAttempts(false)
+  }, [viewingStage?.key, viewingStage?.activationId, activePlanNode?.id, viewingStep?.key])
+
+  const displayedAttempt = useMemo(() => {
+    if (selectedAttemptId) {
+      const found = attemptsForStep.find((a) => a.id === selectedAttemptId)
+      if (found) return found
+    }
+    return viewingAttempt
+  }, [selectedAttemptId, attemptsForStep, viewingAttempt])
+
+  const isDisplayedStepRunning = Boolean(
+    displayedAttempt?.status === 'running' ||
+      (!selectedAttemptId && viewingStep?.status === 'running'),
+  )
+  const latestIsRunning = Boolean(
+    viewingAttempt?.status === 'running' || viewingStep?.status === 'running',
+  )
+
+  const clockTargetAttempt =
+    displayedAttempt?.status === 'running' ? displayedAttempt : latestRunningAttempt
+
+  const [liveClockSec, setLiveClockSec] = useState(0)
+  useEffect(() => {
+    if (!isRunning || !clockTargetAttempt?.startedAt) {
+      setLiveClockSec(0)
+      return
+    }
+    const compute = () => {
+      const startedMs = Date.parse(clockTargetAttempt.startedAt)
+      if (Number.isNaN(startedMs)) return elapsedSec
+      return Math.max(elapsedSec, Math.floor((Date.now() - startedMs) / 1000))
+    }
+    setLiveClockSec(compute())
+    const timer = window.setInterval(() => setLiveClockSec(compute()), 1000)
+    return () => window.clearInterval(timer)
+  }, [isRunning, clockTargetAttempt?.id, clockTargetAttempt?.startedAt, elapsedSec])
+
+  const effectiveElapsedSec = Math.max(elapsedSec, liveClockSec)
+
+  const upstreamHint = useMemo<StepUpstreamHint | undefined>(() => {
+    if (!effectiveViewingStage || !viewingStep) return undefined
+    const idx = effectiveViewingStage.steps.findIndex((s) => s.key === viewingStep.key)
+    const prevStep = idx > 0 ? effectiveViewingStage.steps[idx - 1] : undefined
+    const waitingPackages =
+      showPlanNodeRail && activePlanNode?.needs?.length
+        ? activePlanNode.needs.map((needKey) => {
+            const dep = viewingPlanNodes.find((n) => n.nodeKey === needKey)
+            return {
+              title: dep?.title || needKey,
+              status: dep?.status || 'pending',
+            }
+          })
+        : undefined
+    const hasPrevWait = Boolean(prevStep && prevStep.status !== 'succeeded')
+    if (!hasPrevWait && (!waitingPackages || waitingPackages.length === 0)) return undefined
+    return {
+      waitingStepName: hasPrevWait ? prevStep?.name : undefined,
+      waitingStepStatus: hasPrevWait ? prevStep?.status : undefined,
+      waitingPackages,
+    }
+  }, [effectiveViewingStage, viewingStep, showPlanNodeRail, activePlanNode, viewingPlanNodes])
+
+  const hasWaitingUpstreamPackage = useMemo(() => {
+    if (!showPlanNodeRail || !activePlanNode?.needs?.length) return false
+    return activePlanNode.needs.some((needKey) => {
+      const dep = viewingPlanNodes.find((n) => n.nodeKey === needKey)
+      return Boolean(dep && dep.status !== 'succeeded' && dep.status !== 'skipped')
+    })
+  }, [showPlanNodeRail, activePlanNode, viewingPlanNodes])
+
+  // Header status derived cleanly via unified macro status logic + active step detail.
+  let headerStatus = deriveMacroStatus(task, progress)
+  if (isRunning && activeStageObj && activeStageObj.steps.length > 1 && activeStepObj) {
+    headerStatus = {
+      ...headerStatus,
+      label: `${activeStageObj.name} · ${activeStepObj.name}中`,
+      tone: 'running',
+    }
+  } else if (task.status === 'accepted') {
+    headerStatus = {
+      ...headerStatus,
+      label: '已验收通过',
+      tone: 'success',
+    }
   } else if (pendingGate) {
     headerStatus = {
-      label: pendingGate.nodeKey === 'plan' ? '技术方案待确认' : '需求对话中',
+      ...headerStatus,
+      label: pendingGate.nodeKey === 'plan' ? '方案待确认' : '澄清待拍板',
       tone: 'warning',
     }
-  } else if (run.status === 'failed') {
-    headerStatus = { label: `${getStageLabel(activeStage)}失败`, tone: 'danger' }
-  } else if (task.status === 'accept' || run.status === 'ready_for_accept') {
-    headerStatus = { label: '待业务验收', tone: 'warning' }
-  } else if (task.status === 'accepted') {
-    headerStatus = { label: '已验收通过', tone: 'success' }
-  } else if (task.status === 'planning' && latestAttemptByNode.clarify?.status === 'succeeded') {
-    headerStatus = { label: `需求 v${task.agreementVersion} 已定稿`, tone: 'success' }
   }
 
-  const traceAttempt = viewingStage === 'accept' ? reviewAttempt : viewingAttempt
-  const stageEvents = traceAttempt
-    ? liveEvents.filter((ev) => ev.attemptId === traceAttempt.id)
-    : []
-  const formattedLines = stageEvents
-    .map((ev) => ({ id: ev.id, line: formatEventLine(ev) }))
-    .filter((x): x is { id: string; line: NonNullable<ReturnType<typeof formatEventLine>> } => x.line !== null)
+  const isZeroAttemptPreStart = Boolean(
+    activeTab === 'flow' &&
+      !isRunning &&
+      task.status !== 'accepted' &&
+      viewingStage?.key === activeStageKey &&
+      viewingStage?.status === 'pending' &&
+      viewingStage.steps.every((s) => s.attemptCount === 0),
+  )
 
-  const toolCallCount = stageEvents.filter((ev) => ev.type === 'tool_call').length
-  const stageContext = [...contextReceipts].reverse().find((c) => c.nodeKey === viewingStage)
-  const injectedCount = stageContext?.injectedItems.length ?? 0
+  const nextStageAfterViewing = useMemo(() => {
+    if (!viewingStage) return undefined
+    const idx = progress.stages.findIndex((s) => s.key === viewingStage.key)
+    if (idx < 0) return undefined
+    return progress.stages.slice(idx + 1).find((s) => s.status !== 'skipped')
+  }, [progress.stages, viewingStage])
+
+  const rejectTargets = useMemo(() => {
+    const acceptIdx = progress.stages.findIndex((s) => s.key === 'accept')
+    const candidates = acceptIdx >= 0 ? progress.stages.slice(0, acceptIdx) : progress.stages
+    return candidates.map((s) => ({
+      key: s.key,
+      name: s.name,
+      skipped: s.status === 'skipped',
+      nextRound: (s.round ?? 0) + 1,
+    }))
+  }, [progress.stages])
+
+  useEffect(() => {
+    setReenterOpen(false)
+    setReenterReason('')
+  }, [viewingStageKey])
+
+  // Alignment extra-step support (e.g. plan + plan-review inside plan stage).
+  const isAlignmentStage = viewingStage?.key === 'clarify' || viewingStage?.key === 'plan'
+  const primaryAlignmentStep = useMemo(() => {
+    if (!viewingStage || !isAlignmentStage) return undefined
+    return viewingStage.steps.find((st) => st.kind === 'agent') ?? viewingStage.steps[0]
+  }, [viewingStage, isAlignmentStage])
+  const showAlignmentChat = Boolean(
+    isAlignmentStage && (!viewingStep || viewingStep.key === primaryAlignmentStep?.key),
+  )
+  const alignmentReviewStep = useMemo(() => {
+    if (!viewingStage || !isAlignmentStage) return undefined
+    return viewingStage.steps.find((st) => st.kind === 'review')
+  }, [viewingStage, isAlignmentStage])
+  const alignmentReviewStatus = useMemo(() => {
+    if (!alignmentReviewStep) return undefined
+    const revAtt = alignmentReviewStep.latestAttemptId
+      ? attempts.find((a) => a.id === alignmentReviewStep.latestAttemptId)
+      : undefined
+    const revPayload = parseReviewPayload(revAtt)
+    const blockingCount = revPayload?.blocking_issues?.length ?? 0
+    return {
+      stepKey: alignmentReviewStep.key,
+      stepName: alignmentReviewStep.name,
+      running: alignmentReviewStep.status === 'running',
+      failed:
+        alignmentReviewStep.status === 'failed' ||
+        alignmentReviewStep.status === 'blocked' ||
+        revPayload?.verdict === 'rework' ||
+        revPayload?.verdict === 'fail',
+      blockingCount,
+    }
+  }, [alignmentReviewStep, attempts])
+
+  const stageEvents = useMemo(
+    () =>
+      displayedAttempt
+        ? liveEvents.filter((ev) => ev.attemptId === displayedAttempt.id)
+        : [],
+    [liveEvents, displayedAttempt?.id],
+  )
+  const stageTimelineSteps = useMemo(
+    () => buildTimelineFromAttemptEvents(stageEvents, isDisplayedStepRunning),
+    [stageEvents, isDisplayedStepRunning],
+  )
+
+  // File change badge from diff, latest check/implement attempt, or receipt.
+  const implementStage = useMemo(
+    () => progress.stages.find((s) => s.key === 'implement'),
+    [progress.stages],
+  )
+  const changedFileCount = useMemo(() => {
+    if (diffData?.repos && diffData.repos.length > 0) {
+      return diffData.repos.reduce((n, r) => n + (r.files?.length ?? 0), 0)
+    }
+    if (diffData?.files?.length !== undefined) return diffData.files.length
+    for (let i = attempts.length - 1; i >= 0; i--) {
+      const a = attempts[i]
+      if (a.stale) continue
+      const rep = parseCheckerReport(a.artifactsJson)
+      if (rep?.changedFiles?.length) return rep.changedFiles.length
+      const impl = parseImplementPayload(a)
+      if (impl?.changed_files?.length) return impl.changed_files.length
+    }
+    return latestReceipt?.changeScope?.length ?? 0
+  }, [diffData?.files, diffData?.repos, attempts, latestReceipt?.changeScope])
+
+  const sourceChatId =
+    task.externalRef?.adapter === 'chat_session' ? task.externalRef.externalId : undefined
 
   async function handleCopyPath() {
     try {
@@ -234,7 +900,38 @@ export function TaskWorkspace({
       setCopiedPath(true)
       setTimeout(() => setCopiedPath(false), 1500)
     } catch {
-      // Ignore clipboard errors.
+      // Ignore clipboard failures
+    }
+  }
+
+  const [copyLinkState, setCopyLinkState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const [copyAnnouncement, setCopyAnnouncement] = useState('')
+  const [justFinalizedRunId, setJustFinalizedRunId] = useState('')
+  const copyLinkTimerRef = useRef<number | null>(null)
+  const lastAnnouncementRef = useRef('')
+
+  async function copyTaskLink() {
+    const ok = await copyTextToClipboard(buildTaskUrl(task.id))
+    if (copyLinkTimerRef.current !== null) window.clearTimeout(copyLinkTimerRef.current)
+    setCopyLinkState(ok ? 'copied' : 'failed')
+    let msg = ok ? '任务链接已复制' : '复制失败，请手动复制地址栏链接'
+    if (msg === lastAnnouncementRef.current) msg += '\u00A0'
+    lastAnnouncementRef.current = msg
+    setCopyAnnouncement('')
+    requestAnimationFrame(() => setCopyAnnouncement(msg))
+    copyLinkTimerRef.current = window.setTimeout(() => {
+      setCopyLinkState('idle')
+      setCopyAnnouncement('')
+    }, 2000)
+  }
+
+  const copyLinkLabel =
+    copyLinkState === 'copied' ? '已复制链接' : copyLinkState === 'failed' ? '复制失败' : '复制链接'
+
+  async function handleConfirmStageWrapped(input: Parameters<typeof onConfirmStage>[0]) {
+    await onConfirmStage(input)
+    if (input.nodeKey === 'clarify' && !input.autoAdvance) {
+      setJustFinalizedRunId(run.id)
     }
   }
 
@@ -259,472 +956,2085 @@ export function TaskWorkspace({
     setAdvancing(true)
     try {
       await onAdvanceRun(opts ?? {})
+      setSelection(null)
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+      setSelectedAttemptId(null)
     } finally {
       setAdvancing(false)
     }
   }
 
-  const implementCheckerReport = parseCheckerReport(implementAttempt?.artifactsJson)
-
-  function getStepVisualState(stepKey: string): {
-    cls: string
-    done: boolean
-    stale: boolean
-    clickable: boolean
-    rounds: number
-  } {
-    const att = latestAttemptByNode[stepKey]
-    const rounds = attemptCountByNode[stepKey] ?? 0
-    const isActiveNow = stepKey === activeStage
-    const isViewing = stepKey === viewingStage
-
-    let done = false
-    let stale = false
-    if (stepKey === 'accept') {
-      done = task.status === 'accepted'
-      stale = Boolean(latestReceipt?.stale && !done)
-    } else if (att) {
-      stale = Boolean(att.stale)
-      done = att.status === 'succeeded' && !stale
+  async function handleConfirmRework() {
+    if (!viewingStage || !reworkReason.trim() || reworking || isRunning) return
+    setReworking(true)
+    try {
+      await onReworkStage({
+        stageKey: viewingStage.key,
+        reason: reworkReason.trim(),
+      })
+      setReworkOpen(false)
+      setReworkReason('')
+      setSelection(null)
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+    } finally {
+      setReworking(false)
     }
-
-    const clickable = isActiveNow || Boolean(att) || (stepKey === 'accept' && Boolean(latestReceipt))
-    let cls = 'stage-step'
-    if (clickable) cls += ' clickable'
-    if (isViewing) cls += ' viewing'
-    if (stale) cls += ' stale'
-    else if (isActiveNow) cls += ' active'
-    else if (done) cls += ' done'
-
-    return { cls, done, stale, clickable, rounds }
   }
 
-  return (
-    <>
-      <header className="workspace-header">
-        <div className={`workspace-header-inner ${isAlignmentStage ? 'wide' : ''}`}>
-          <div className="workspace-title-row">
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <h1 className="workspace-title">{task.title}</h1>
-                <span className={`pill ${headerStatus.tone}`}>
-                  <span className={`status-dot inline ${headerStatus.tone}`} />
-                  {headerStatus.label}
-                </span>
-                {!isProductView && <span className="pill">口径 v{task.agreementVersion}</span>}
-              </div>
-            </div>
+  function handleSelectStageChip(stageKey: StageKey) {
+    if (stageKey === activeStageKey) {
+      setSelection(null)
+    } else {
+      setSelection({ stageKey })
+    }
+    setSelectedPlanNodeKey('')
+    setUserPinnedPlanNode(false)
+    setSelectedAttemptId(null)
+    if (stageKey === 'accept') {
+      setActiveTab('verify')
+    } else {
+      setActiveTab('flow')
+    }
+  }
 
-            <div className="workspace-actions">
-              {attempts.length > 0 && (
-                <button type="button" className="btn secondary sm" onClick={onOpenHistory}>
-                  <IconHistory size={13} />
-                  <span>历史 ({attempts.length})</span>
-                </button>
-              )}
+  function handleSelectStep(stageKey: StageKey, stepKey: string) {
+    const isLiveTarget =
+      stageKey === activeStageKey &&
+      (!showPlanNodeRail || !livePlanNode || activePlanNode?.nodeKey === livePlanNode.nodeKey) &&
+      stepKey === liveStepKey
+    if (isLiveTarget) {
+      setSelection(null)
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+    } else {
+      setSelection({ stageKey, stepKey })
+    }
+    setSelectedAttemptId(null)
+    setActiveTab('flow')
+  }
+
+  async function handleRetryStageStep(input: {
+    stageKey: StageKey
+    stepKey: string
+    stepName?: string
+    planNodeKey?: string
+    cascade: boolean
+    modelAlias?: string
+    promptOverride?: string
+  }) {
+    await onRetryStageStep(input)
+    setSelectedAttemptId(null)
+    setActiveTab('flow')
+    if (input.cascade) {
+      setSelection(null)
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+      return
+    }
+    const isLiveTarget =
+      input.stageKey === activeStageKey &&
+      (!showPlanNodeRail ||
+        !livePlanNode ||
+        (input.planNodeKey || activePlanNode?.nodeKey) === livePlanNode.nodeKey) &&
+      input.stepKey === liveStepKey
+    if (isLiveTarget) {
+      setSelection(null)
+      setSelectedPlanNodeKey('')
+      setUserPinnedPlanNode(false)
+    } else {
+      setSelection({ stageKey: input.stageKey, stepKey: input.stepKey })
+    }
+  }
+
+  async function handleWaiveStageStep(input: {
+    stageKey: StageKey
+    stepKey: string
+    planNodeKey?: string
+    expectedAttemptId: string
+    decisionMode?: 'accept_non_blocking' | 'waive'
+    reason: string
+  }) {
+    if (!onWaiveStageStep) return
+    await onWaiveStageStep(input)
+    setSelectedAttemptId(null)
+    setActiveTab('flow')
+    setSelection(null)
+    setSelectedPlanNodeKey('')
+    setUserPinnedPlanNode(false)
+  }
+
+  function handleReturnToCurrent() {
+    setSelection(null)
+    setSelectedPlanNodeKey('')
+    setUserPinnedPlanNode(false)
+    setSelectedAttemptId(null)
+    setActiveTab(activeStageKey === 'accept' ? 'verify' : 'flow')
+  }
+
+  function toggleContextAside() {
+    if (window.innerWidth < 1200) {
+      setCtxDrawerOpen((v) => !v)
+      return
+    }
+    setCtxCollapsed((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem(CTX_ASIDE_STORAGE_KEY, next ? 'collapsed' : 'open')
+      } catch {
+        // Ignore storage errors
+      }
+      return next
+    })
+  }
+
+  const implementVerifySummary = useMemo(() => {
+    if (!implementStage) return null
+    const verifySteps = implementStage.steps.filter(
+      (s) => s.kind === 'check' || s.kind === 'review',
+    )
+    if (verifySteps.length === 0) return null
+    const parts: string[] = []
+    let targetStepKey = verifySteps[0].key
+    let hasIssue = false
+    for (const vs of verifySteps) {
+      if (vs.status === 'failed' || vs.status === 'blocked' || vs.status === 'waiting_human') {
+        hasIssue = true
+        targetStepKey = vs.key
+      }
+      const att = vs.latestAttemptId ? attempts.find((a) => a.id === vs.latestAttemptId) : undefined
+      if (vs.kind === 'check') {
+        const rep = parseCheckerReport(att?.artifactsJson)
+        if (rep && (rep.commandResults?.length ?? 0) > 0) {
+          const passed = rep.commandResults!.filter((c) => c.passed).length
+          parts.push(`${vs.name} ${rep.passed ? '✓' : '✗'} ${passed}/${rep.commandResults!.length}`)
+        } else {
+          parts.push(`${vs.name} ${vs.status === 'succeeded' ? '✓' : '·'}`)
+        }
+      } else {
+        const rev = parseReviewPayload(att)
+        parts.push(
+          `${vs.name} ${rev?.verdict === 'pass' ? '通过' : rev?.verdict === 'waived' ? '已裁决' : vs.status === 'waiting_human' ? '待仲裁' : vs.status === 'succeeded' ? '✓' : '待处理'}`,
+        )
+      }
+    }
+    return {
+      text: `开发实现 · ${parts.join(' · ')}`,
+      targetStepKey,
+      hasIssue,
+    }
+  }, [implementStage, attempts])
+
+  const blockedImplementStep = useMemo(() => {
+    if (!implementStage) return undefined
+    return implementStage.steps.find(
+      (s) => !s.stale && (s.status === 'failed' || s.status === 'blocked' || s.status === 'waiting_human'),
+    )
+  }, [implementStage])
+
+  const shortWorkspaceLabel = useMemo(() => {
+    if (run.worktreeBranch) return run.worktreeBranch
+    if (!run.workspacePath) return ''
+    const parts = run.workspacePath.replace(/\/+$/, '').split('/')
+    return parts[parts.length - 1] || run.workspacePath
+  }, [run.worktreeBranch, run.workspacePath])
+
+  function togglePkgTrack() {
+    setPkgTrackCollapsed((prev) => {
+      const next = !prev
+      writeStoredBool(PKG_TRACK_STORAGE_KEY, next)
+      return next
+    })
+  }
+
+  function closeOrCollapseInspector() {
+    if (ctxDrawerOpen) {
+      setCtxDrawerOpen(false)
+      return
+    }
+    toggleContextAside()
+  }
+
+  const isFlushAlignmentBody =
+    activeTab === 'flow' &&
+    !isZeroAttemptPreStart &&
+    viewingStage?.status !== 'skipped' &&
+    isAlignmentStage &&
+    showAlignmentChat
+
+  const isExecBody = Boolean(
+    activeTab === 'flow' &&
+      !isZeroAttemptPreStart &&
+      viewingStage?.status !== 'skipped' &&
+      viewingStage &&
+      viewingStage.key !== 'accept' &&
+      (!isAlignmentStage || (!showAlignmentChat && Boolean(viewingStep))),
+  )
+
+  function handleSelectDistill() {
+    setSelection({ stageKey: 'accept' })
+    setActiveTab('verify')
+    window.setTimeout(() => {
+      document.getElementById('distill-section')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }, 60)
+  }
+
+  function updateInspectorWidth(width: number, persist = false) {
+    const next = clampInspectorWidth(width)
+    setInspectorWidth(next)
+    if (persist) writeStoredInspectorWidth(next)
+  }
+
+  function handleInspectorSashPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    inspectorResizeRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: inspectorWidth,
+      width: inspectorWidth,
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setInspectorResizing(true)
+  }
+
+  function handleInspectorSashPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = inspectorResizeRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const next = clampInspectorWidth(drag.startWidth + (drag.startX - event.clientX))
+    drag.width = next
+    setInspectorWidth(next)
+  }
+
+  function finishInspectorSashDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = inspectorResizeRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
+    inspectorResizeRef.current = null
+    setInspectorResizing(false)
+    writeStoredInspectorWidth(drag.width)
+  }
+
+  function handleInspectorSashKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      const delta = event.key === 'ArrowLeft' ? 24 : -24
+      updateInspectorWidth(inspectorWidth + delta, true)
+      return
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      updateInspectorWidth(DEFAULT_INSP_WIDTH, true)
+    }
+  }
+
+  function renderInspectorSash() {
+    return (
+      <div
+        className="exec-panel-sash"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整上下文面板宽度"
+        aria-valuemin={340}
+        aria-valuemax={inspectorWidthMax()}
+        aria-valuenow={inspectorWidth}
+        tabIndex={ctxCollapsed ? -1 : 0}
+        title="拖拽调整宽度，双击或按 Enter 重置"
+        onPointerDown={handleInspectorSashPointerDown}
+        onPointerMove={handleInspectorSashPointerMove}
+        onPointerUp={finishInspectorSashDrag}
+        onPointerCancel={finishInspectorSashDrag}
+        onKeyDown={handleInspectorSashKeyDown}
+        onDoubleClick={() => updateInspectorWidth(DEFAULT_INSP_WIDTH, true)}
+      />
+    )
+  }
+
+  function selectInspectorTab(tab: InspectorTab) {
+    setInspTab(tab)
+    try {
+      window.localStorage.setItem(INSP_TAB_STORAGE_KEY, tab)
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  function renderContextSidebar() {
+    const activeNodeMeta =
+      showPlanNodeRail && activePlanNode ? getPlanNodeStatusLabel(activePlanNode.status) : null
+    const viewingStageMeta = getAttemptStatusLabel(viewingStage?.status || 'pending')
+    const activeNodeSop =
+      showPlanNodeRail && activePlanNode
+        ? resolvePlanNodeSopName(activePlanNode, implementTemplates)
+        : ''
+    const activeNodeNeeds =
+      showPlanNodeRail && activePlanNode?.needs?.length
+        ? activePlanNode.needs.map((k) => {
+            const dep = viewingPlanNodes.find((n) => n.nodeKey === k)
+            return dep?.title || k
+          })
+        : []
+
+    const rawACs = task.agreement.acs ?? []
+    const focusedACSet = new Set(showPlanNodeRail ? (activePlanNode?.acIds ?? []) : [])
+    const sortedACs =
+      focusedACSet.size > 0
+        ? [
+            ...rawACs.filter((ac) => focusedACSet.has(ac.id)),
+            ...rawACs.filter((ac) => !focusedACSet.has(ac.id)),
+          ]
+        : rawACs
+    const visibleACs = sortedACs.length > 6 && !showAllACs ? sortedACs.slice(0, 4) : sortedACs
+    const receiptGroups = new Map<string, ContextReceipt[]>()
+    for (const receipt of contextReceipts) {
+      const key = receipt.attemptId || receipt.nodeKey
+      const group = receiptGroups.get(key) ?? []
+      group.push(receipt)
+      receiptGroups.set(key, group)
+    }
+    const knowledgeGroups = [...receiptGroups.entries()].map(([key, receipts]) => {
+      const receipt = receipts[0]
+      const attempt = attempts.find((item) => item.id === receipt.attemptId)
+      const stage = attempt && progress.stages.find((item) =>
+        attempt.activationId ? item.activationId === attempt.activationId : item.key === attempt.stageKey,
+      )
+      const planNode = stage?.planNodes?.find((item) => item.id === attempt?.planNodeId)
+      const step = (planNode?.steps ?? stage?.steps)?.find((item) => item.key === (attempt?.stepKey || attempt?.nodeKey))
+      const stepLabel = [planNode?.title, step?.name].filter(Boolean).join(' / ') || receipt.nodeKey
+      const label = attempt ? `${stepLabel} · 第 ${attempt.attemptNumber} 次尝试` : stepLabel
+      const isCurrent = attempt
+        ? attemptsForStep.some((item) => item.id === attempt.id)
+        : attemptsForStep.some((item) => item.nodeKey === receipt.nodeKey) || receipt.nodeKey === viewingStep?.key
+      const searchedQueries = receipts.flatMap((item) => item.searchedQueries ?? [])
+      const readItems = [...new Map(receipts.flatMap((item) => item.readItems ?? [])
+        .map((item) => [`${item.knowledgeItemId}:${item.version}`, item])).values()]
+      const historicalItems = [...new Map(receipts.flatMap((item) => {
+        const hasMcpActivity = (item.readItems?.length ?? 0) > 0 || (item.searchedQueries?.length ?? 0) > 0 || (item.flaggedItems?.length ?? 0) > 0
+        return hasMcpActivity ? [] : (item.injectedItems ?? [])
+      }).map((item) => [`${item.knowledgeItemId}:${item.version}`, item])).values()]
+      const flaggedItems = [...new Map(receipts.flatMap((item) => item.flaggedItems ?? [])
+        .map((item) => [`${item.knowledgeItemId}:${item.reason}:${item.source || ''}`, item])).values()]
+      return { key, label, isCurrent, searchedQueries, readItems, historicalItems, flaggedItems }
+    })
+    const hasCurrentKnowledge = knowledgeGroups.some((group) => group.isCurrent)
+    const visibleKnowledgeGroups = hasCurrentKnowledge && !showAllKnowledgeAttempts
+      ? knowledgeGroups.filter((group) => group.isCurrent)
+      : knowledgeGroups
+    const knowledgeCount = visibleKnowledgeGroups.reduce((total, group) => total + group.readItems.length + group.historicalItems.length, 0)
+
+    return (
+      <>
+        {ctxDrawerOpen && (
+          <div
+            className="ctx-drawer-backdrop"
+            aria-hidden="true"
+            onClick={() => setCtxDrawerOpen(false)}
+          />
+        )}
+        <aside
+          className={`exec-inspector ${ctxDrawerOpen ? 'drawer-open' : ''}`}
+          aria-label="任务上下文"
+        >
+          <div className="insp-head">
+            <div className="insp-tabs" role="tablist" aria-label="任务上下文内容">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspTab === 'overview'}
+                className={`insp-tab ${inspTab === 'overview' ? 'active' : ''}`}
+                onClick={() => selectInspectorTab('overview')}
+              >
+                <span>概览</span>
+                {rawACs.length > 0 && <span className="insp-tab-count">{rawACs.length}</span>}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspTab === 'spec'}
+                className={`insp-tab ${inspTab === 'spec' ? 'active' : ''}`}
+                onClick={() => selectInspectorTab('spec')}
+              >
+                <span>需求</span>
+                <span className="insp-tab-count">v{task.agreementVersion}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={inspTab === 'workspace'}
+                className={`insp-tab ${inspTab === 'workspace' ? 'active' : ''}`}
+                onClick={() => selectInspectorTab('workspace')}
+              >
+                <span>工作区</span>
+                {changedFileCount > 0 && <span className="insp-tab-count">{changedFileCount}</span>}
+              </button>
             </div>
+            <button
+              type="button"
+              className="icon-btn insp-close"
+              title="收起任务上下文栏"
+              aria-label="收起上下文"
+              onClick={closeOrCollapseInspector}
+            >
+              <X size={14} />
+            </button>
           </div>
 
-          <div className="workspace-meta-row">
-            <div className="stage-bar" aria-label="流程阶段">
-              {pipelineSteps.map((step, idx) => {
-                const st = getStepVisualState(step.key)
+          <div className="insp-scroll" key={inspTab}>
+            {inspTab === 'overview' && (
+              <>
+                {showPlanNodeRail && activePlanNode && activeNodeMeta ? (
+                  <section className="insp-card">
+                    <div className="insp-card-head">
+                      <span className="insp-card-kicker">当前工作包</span>
+                      <span className={`pill ${activeNodeMeta.tone}`}>{activeNodeMeta.label}</span>
+                    </div>
+                    <div className="insp-pkg-title">{activePlanNode.title || activePlanNode.nodeKey}</div>
+                    {activePlanNode.objective && (
+                      <p className="insp-card-copy" title={activePlanNode.objective}>
+                        {activePlanNode.objective}
+                      </p>
+                    )}
+                    {(activePlanNode.repoKey ||
+                      (activeNodeSop && activePlanNode.kind === 'sub_sop') ||
+                      activeNodeNeeds.length > 0) && (
+                      <div className="insp-fact-grid">
+                        {activePlanNode.repoKey && (
+                          <div className="insp-fact">
+                            <span>目标仓库</span>
+                            <code title={activePlanNode.repoKey}>{activePlanNode.repoKey}</code>
+                          </div>
+                        )}
+                        {activeNodeSop && activePlanNode.kind === 'sub_sop' && (
+                          <div className="insp-fact">
+                            <span>执行 SOP</span>
+                            <span title={activeNodeSop}>{activeNodeSop}</span>
+                          </div>
+                        )}
+                        {activeNodeNeeds.length > 0 && (
+                          <div className="insp-fact is-wide">
+                            <span>依赖</span>
+                            <span title={activeNodeNeeds.join('、')}>{activeNodeNeeds.join('、')}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                ) : (
+                  <section className="insp-card">
+                    <div className="insp-card-head">
+                      <span className="insp-card-kicker">当前阶段</span>
+                      <span className={`pill ${viewingStageMeta.tone}`}>{viewingStageMeta.label}</span>
+                    </div>
+                    <div className="insp-pkg-title">{viewingStage?.name || progress.flowName}</div>
+                    <p className="insp-card-copy">
+                      当前流程按单节点顺序执行，右侧集中展示需求口径、验收标准与工作区状态。
+                    </p>
+                  </section>
+                )}
+
+                <section className="insp-group">
+                  <div className="insp-group-head">
+                    <span>验收标准</span>
+                    <span className="insp-group-count tabular-nums">{rawACs.length}</span>
+                  </div>
+                  {rawACs.length === 0 ? (
+                    <div className="insp-empty">尚未定义结构化 AC 条目</div>
+                  ) : (
+                    <>
+                      <div className="insp-ac-list">
+                        {visibleACs.map((ac) => {
+                          const isFocusedAC = focusedACSet.has(ac.id)
+                          return (
+                            <div key={ac.id} className={`insp-ac-row ${isFocusedAC ? 'is-focused-ac' : ''}`}>
+                              <code>{ac.id}</code>
+                              <span>{ac.text}</span>
+                              {!ac.confirmed && <em>未确认</em>}
+                              {isFocusedAC && <em>本包</em>}
+                            </div>
+                          )
+                        })}
+                      </div>
+                      {sortedACs.length > 6 && (
+                        <button
+                          type="button"
+                          className="link-btn insp-more-link"
+                          onClick={() => setShowAllACs((v) => !v)}
+                        >
+                          {showAllACs ? '收起部分' : `展开其余 ${sortedACs.length - 4} 条`}
+                        </button>
+                      )}
+                    </>
+                  )}
+                </section>
+              </>
+            )}
+
+            {inspTab === 'spec' && (
+              <>
+                <section className="insp-group">
+                  <div className="insp-group-head">
+                    <span>需求摘要 · 口径 v{task.agreementVersion}</span>
+                  </div>
+                  {(task.agreement.decisions?.length ?? 0) > 0 && (
+                    <div className="insp-ac-list" style={{ marginBottom: 10 }}>
+                      {task.agreement.decisions!.map((d, i) => (
+                        <div key={`${d.questionId}-${i}`} className="insp-ac-row" title={d.prompt}>
+                          <code>已拍板</code>
+                          <span>{compactDecisionTopic(d.prompt)}：{d.answer}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {task.agreement.specMarkdown ? (
+                    <div className="insp-spec-prose inline-draft-markdown">
+                      <MarkdownRenderer content={task.agreement.specMarkdown} />
+                    </div>
+                  ) : (
+                    <p className="insp-spec-prose">
+                      {task.agreement.summary || task.businessSymptom || '暂无需求摘要'}
+                    </p>
+                  )}
+                  <div className="insp-meta-line">创建于 {formatRelativeTime(task.createdAt)}</div>
+                </section>
+
+                <section className="insp-group">
+                  <div className="insp-group-head">
+                    <span>知识使用</span>
+                    <span className="insp-group-count tabular-nums">{knowledgeCount}</span>
+                  </div>
+                  {knowledgeGroups.length > 1 && hasCurrentKnowledge && (
+                    <div className="insp-meta-line">
+                      <button type="button" className={`btn xs ${showAllKnowledgeAttempts ? 'ghost' : 'secondary'}`} aria-pressed={!showAllKnowledgeAttempts} onClick={() => setShowAllKnowledgeAttempts(false)}>当前步骤</button>
+                      <button type="button" className={`btn xs ${showAllKnowledgeAttempts ? 'secondary' : 'ghost'}`} aria-pressed={showAllKnowledgeAttempts} onClick={() => setShowAllKnowledgeAttempts(true)}>全部尝试</button>
+                    </div>
+                  )}
+                  {visibleKnowledgeGroups.length === 0 && <div className="insp-empty">本轮 Agent 未主动检索知识</div>}
+                  {visibleKnowledgeGroups.map((group) => (
+                    <div key={group.key}>
+                      <div className="insp-meta-line">{group.label}</div>
+                      {group.searchedQueries.length === 0 && <div className="insp-empty">本次尝试未主动检索知识</div>}
+                      <div className="insp-kn-list">
+                        {group.searchedQueries.map((query, index) => (
+                          <div key={`${index}:${query.query}`} className="insp-kn-item">
+                            <span>检索 · {query.query}</span>
+                            <span className="muted-3">{query.hitCount} 条命中</span>
+                          </div>
+                        ))}
+                        {group.readItems.map((item) => (
+                          <div key={`${item.knowledgeItemId}:${item.version}`} className="insp-kn-item">
+                            <span>展开 · {item.title}</span>
+                            <span className="muted-3">v{item.version}</span>
+                          </div>
+                        ))}
+                        {group.historicalItems.map((item) => (
+                          <div key={`historical:${item.knowledgeItemId}:${item.version}`} className="insp-kn-item">
+                            <span>历史注入 · {item.title}</span>
+                            <span className="muted-3">v{item.version}</span>
+                          </div>
+                        ))}
+                        {group.flaggedItems.map((item) => {
+                          const knowledge = knowledgeItems.find((entry) => entry.id === item.knowledgeItemId)
+                          const title = knowledge?.title || group.readItems.find((entry) => entry.knowledgeItemId === item.knowledgeItemId)?.title || item.knowledgeItemId
+                          const reason = ({ outdated: '内容过期', conflict: '内容冲突', irrelevant: '内容不相关' } as Record<string, string>)[item.reason] || item.reason
+                          const source = item.source === 'gate_feedback' ? 'Gate 提交' : 'MCP 标记'
+                          const status = knowledge && ({ candidate: '待采纳', active: '生效中', needs_review: '待复核', deprecated: '已停用', rejected: '已拒绝' } as Record<string, string>)[knowledge.status]
+                          return (
+                            <div key={`${item.knowledgeItemId}:${item.reason}:${item.source || ''}`} className="insp-kn-item" title={item.detail}>
+                              <span>反馈（{reason} · {source}）· {title}</span>
+                              {status && <span className="muted-3">当前：{status}</span>}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </section>
+              </>
+            )}
+
+            {inspTab === 'workspace' && (
+              <>
+                <section className="insp-card">
+                  <div className="insp-card-head">
+                    <span className="insp-card-kicker">工作区状态</span>
+                    <span className="pill">{changedFileCount} 个文件</span>
+                  </div>
+                  {workspaceState?.repoStates && workspaceState.repoStates.length > 1 ? (
+                    <div className="insp-file-list">
+                      {workspaceState.repoStates.map((rs) => (
+                        <div key={rs.repoKey} className="insp-file-row">
+                          <span>{rs.repoKey}</span>
+                          <code title={`${rs.branch || 'HEAD'} · ${rs.currentSnapshotShort || '-'}`}>
+                            {rs.branch || 'HEAD'} · {rs.currentSnapshotShort || '-'}
+                          </code>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="insp-fact-grid">
+                      <div className="insp-fact">
+                        <span>分支</span>
+                        <code>
+                          {run.worktreeBranch ||
+                            workspaceState?.branch ||
+                            (workspaceState && !workspaceState.isGitRepo ? '按需创建' : 'HEAD')}
+                        </code>
+                      </div>
+                      <div className="insp-fact">
+                        <span>基线</span>
+                        <code>{(run.baseCommit || '-').slice(0, 10)}</code>
+                      </div>
+                      <div className="insp-fact">
+                        <span>快照</span>
+                        <code>{workspaceState?.currentSnapshotShort || '-'}</code>
+                      </div>
+                      {run.workspacePath && (
+                        <div className="insp-fact">
+                          <span>目录</span>
+                          <code title={run.workspacePath}>{shortWorkspaceLabel}</code>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="link-btn insp-diff-link"
+                    onClick={() => {
+                      setCtxDrawerOpen(false)
+                      setActiveTab('diff')
+                    }}
+                  >
+                    <FileDiff size={12} />
+                    <span>查看代码变更 ({changedFileCount}) →</span>
+                  </button>
+                </section>
+
+                <section className="insp-group">
+                  <div className="insp-group-head">
+                    <span>执行口径</span>
+                  </div>
+                  <div className="insp-fact-grid">
+                    <div className="insp-fact">
+                      <span>流程</span>
+                      <span title={progress.flowName}>{progress.flowName}</span>
+                    </div>
+                    <div className="insp-fact">
+                      <span>阶段</span>
+                      <span>{viewingStage?.name || '-'}</span>
+                    </div>
+                  </div>
+                </section>
+              </>
+            )}
+          </div>
+        </aside>
+      </>
+    )
+  }
+
+  const workspaceShellStyle = {
+    '--exec-inspector-width': `${inspectorWidth}px`,
+  } as CSSProperties
+  const execSplitStateClass = `${ctxCollapsed ? 'inspector-collapsed' : ''} ${inspectorResizing ? 'is-resizing' : ''}`
+
+  return (
+    <div className="run-workbench-shell" style={workspaceShellStyle}>
+      {/* Compact 2-Row Precision Sticky Header */}
+      <header className="run-header">
+        <div className="run-header-top">
+          <div className="run-header-title-group">
+            <button type="button" className="btn ghost sm ws-back-btn" onClick={onBackToHub} title="返回任务总览">
+              <ArrowLeft size={14} />
+              <span>任务</span>
+            </button>
+            <span className="header-divider" />
+            <h1 className="workspace-title" title={task.title}>
+              {task.title}
+            </h1>
+            <span className={`pill ws-status-pill ${headerStatus.tone}`}>
+              <span className={`status-dot inline ${headerStatus.tone}`} />
+              <span>{headerStatus.label}</span>
+            </span>
+          </div>
+
+          <div className="workspace-actions">
+            {progress.flowName && (
+              <button
+                type="button"
+                className="ws-meta-chip ws-sop-chip"
+                onClick={() => onInspectStageSOP(progress.flowId, viewingStage?.key)}
+                title={`查看研发流程与阶段 SOP：${progress.flowName}`}
+              >
+                <Workflow size={12} />
+                <span>{progress.flowName}</span>
+              </button>
+            )}
+            {sourceChatId && onOpenSourceChat && (
+              <button
+                type="button"
+                className="ws-meta-chip"
+                onClick={() => onOpenSourceChat(sourceChatId)}
+                title="返回来源对话会话"
+              >
+                <MessageSquare size={12} />
+                <span>来源会话</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="ws-meta-chip"
+              onClick={() => void copyTaskLink()}
+              title={`复制可直达本任务的链接：${buildTaskUrl(task.id)}`}
+            >
+              {copyLinkState === 'copied' ? (
+                <Check size={12} />
+              ) : copyLinkState === 'failed' ? (
+                <AlertCircle size={12} />
+              ) : (
+                <Link2 size={12} />
+              )}
+              <span>{copyLinkLabel}</span>
+            </button>
+            <span className="sr-only" role="status">
+              {copyAnnouncement}
+            </span>
+            {run.workspacePath && (
+              <button
+                type="button"
+                className="path-chip"
+                onClick={handleCopyPath}
+                title={`点击复制工作目录：${run.workspacePath}`}
+              >
+                {copiedPath ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedPath ? '已复制' : shortWorkspaceLabel}</span>
+              </button>
+            )}
+            {canStopRun && (
+              <button
+                type="button"
+                className="btn danger sm"
+                disabled={stopping}
+                onClick={async () => {
+                  if (stopping) return
+                  setStopping(true)
+                  try {
+                    await onStopRun()
+                  } finally {
+                    setStopping(false)
+                  }
+                }}
+              >
+                <Square size={11} />
+                <span>{stopping ? '停止中…' : '停止'}</span>
+              </button>
+            )}
+            {attempts.length > 0 && (
+              <button
+                type="button"
+                className={`btn secondary sm ${historyOpen ? 'active' : ''}`}
+                onClick={() => {
+                  setHistoryOpen((v) => !v)
+                  onOpenHistory?.()
+                }}
+              >
+                <History size={13} />
+                <span className="tabular-nums">历史 ({attempts.length})</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: L1 Macro Stage Bar (left) + 3 View Tabs (right) */}
+        <div className="run-header-bar">
+          <StageBar
+            progress={progress}
+            taskStatus={task.status}
+            hasReceipt={Boolean(latestReceipt)}
+            isRunRunning={isRunning}
+            viewingStageKey={viewingStage?.key ?? activeStageKey}
+            onSelectStage={handleSelectStageChip}
+            onSelectDistill={handleSelectDistill}
+          />
+
+          <div className="run-view-tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'flow'}
+              className={`run-view-tab ${activeTab === 'flow' ? 'active' : ''}`}
+              onClick={() => setActiveTab('flow')}
+            >
+              <Terminal size={13} />
+              <span>执行与对齐</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'diff'}
+              className={`run-view-tab ${activeTab === 'diff' ? 'active' : ''}`}
+              onClick={() => setActiveTab('diff')}
+            >
+              <FileDiff size={13} />
+              <span>代码变更</span>
+              {changedFileCount > 0 && <span className="count-pill tabular-nums">{changedFileCount}</span>}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'verify'}
+              className={`run-view-tab ${activeTab === 'verify' ? 'active' : ''}`}
+              onClick={() => setActiveTab('verify')}
+            >
+              <ShieldCheck size={13} />
+              <span>交付验收</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Full-Width Body */}
+      <div
+        className={`run-body ${isFlushAlignmentBody || isExecBody ? 'run-body-flush' : ''} ${
+          isExecBody ? 'is-exec' : ''
+        }`}
+      >
+        {/* Multi-step inline strip for clarify/plan when extra SOP steps exist */}
+        {activeTab === 'flow' && isAlignmentStage && viewingStage && viewingStage.steps.length > 1 && (
+          <div className="align-step-strip">
+            <div className="align-step-strip-left">
+              <span className="muted" style={{ fontSize: 11.5 }}>{viewingStage.name}</span>
+              {viewingStage.steps.map((st, idx) => {
+                const isSel = st.key === viewingStep?.key
+                const isFailed = !st.stale && (st.status === 'failed' || st.status === 'blocked')
+                const isDone = !st.stale && st.status === 'succeeded'
                 return (
-                  <span key={step.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    {idx > 0 && <span className="stage-sep">›</span>}
+                  <span key={st.key} className="align-step-strip-item">
+                    {idx > 0 && <span className="stage-sep">→</span>}
                     <button
                       type="button"
-                      disabled={!st.clickable}
-                      className={st.cls}
-                      onClick={() => setSelectedStage(step.key === activeStage ? null : step.key)}
+                      className={`align-step-chip ${isSel ? 'selected' : ''} ${isFailed ? 'failed' : isDone ? 'done' : ''}`}
+                      onClick={() => handleSelectStep(viewingStage.key, st.key)}
                     >
-                      {st.done && !st.stale && <IconCheck size={12} />}
-                      <span>{step.label}</span>
-                      {st.rounds > 1 && (step.key === 'implement' || step.key === 'review') && (
-                        <span className="stage-round-badge">×{st.rounds}</span>
-                      )}
-                      {st.stale && <span>(过期)</span>}
+                      <span>{st.name}</span>
+                      {st.status === 'running' && <span className="status-dot inline running" />}
+                      {isDone && <Check size={11} />}
+                      {isFailed && <AlertCircle size={11} />}
                     </button>
                   </span>
                 )
               })}
             </div>
-
-            {/* Hide repository path chip in product clarify stage to keep business view code-free! */}
-            {!isProductView && run.workspacePath && (
-              <button
-                type="button"
-                className="path-chip"
-                title="点击复制仓库目录路径"
-                onClick={handleCopyPath}
-              >
-                {copiedPath ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                <span>
-                  {copiedPath
-                    ? '已复制目录路径'
-                    : run.worktreeBranch
-                      ? `${run.worktreeBranch} · ${run.workspacePath}`
-                      : run.workspacePath}
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
-      </header>
-
-      <div className={`workspace-column ${isAlignmentStage ? 'wide' : ''}`}>
-        <div className="timeline">
-          {/* Read-only History Inspection Banner */}
-          {isViewingHistory && (
-            <div className="history-banner">
-              <div>
-                <strong>正在回看 · {getStageLabel(viewingStage)}（只读）</strong>
-                <span className="muted" style={{ marginLeft: 8 }}>
-                  当前流程实际停留在「{getStageLabel(activeStage)}」
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                {viewingStage !== 'accept' && (
-                  <button
-                    type="button"
-                    className="btn secondary sm"
-                    disabled={isRunning}
-                    onClick={() => onOpenRetry(viewingStage)}
-                  >
-                    <IconRefresh size={13} />
-                    <span>从这一步重跑</span>
-                  </button>
-                )}
+            <div className="align-step-strip-right">
+              {isViewingOther && (
+                <button type="button" className="btn secondary xs" onClick={handleReturnToCurrent}>
+                  <span className="status-dot inline running" />
+                  <span>回到当前进度</span>
+                </button>
+              )}
+              {!showAlignmentChat && viewingStep && (
                 <button
                   type="button"
-                  className="btn primary sm"
-                  onClick={() => setSelectedStage(null)}
+                  className={`btn secondary xs ${!ctxCollapsed ? 'active-ring' : ''}`}
+                  title={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
+                  onClick={toggleContextAside}
                 >
-                  回到当前阶段
+                  <PanelRight size={12} />
+                  <span>上下文</span>
                 </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {isViewingOther && isFlushAlignmentBody && viewingStage && viewingStage.steps.length <= 1 && (
+          <div className="history-banner history-banner-flush">
+            <div>
+              <strong>正在回看 · {viewingStage.name}（只读）</strong>
+              <span className="muted" style={{ marginLeft: 8 }}>
+                当前停留在「{activeStageObj?.name ?? activeStageKey}」
+              </span>
+            </div>
+            <button type="button" className="btn primary sm" onClick={handleReturnToCurrent}>
+              回到当前进度
+            </button>
+          </div>
+        )}
+
+        {/* ==================== TAB 1: 执行与对齐 ==================== */}
+        {isZeroAttemptPreStart && viewingStage && (
+          <div className="prestart-wrap">
+            {viewingStage.key === 'plan' ? (() => {
+              const effectivePlanRepo = (run.workspacePath || project?.repoPath || '').trim()
+              const isMultiRepoRoot =
+                (project?.repos?.length ?? 0) > 1 &&
+                effectivePlanRepo !== '' &&
+                effectivePlanRepo === (project?.repoPath ?? '').trim()
+              const frozenSpec =
+                task.agreement?.specMarkdown?.trim() ||
+                task.agreement?.summary?.trim() ||
+                task.businessSymptom?.trim() ||
+                ''
+              const frozenACs = task.agreement?.acs ?? []
+              const frozenDecisions = task.agreement?.decisions ?? []
+              const decisionMapping = mapDecisionsToACs(frozenACs, frozenDecisions)
+              const confirmedACTotal = frozenACs.filter((ac) => ac.confirmed).length
+              const unconfirmedACTotal = frozenACs.length - confirmedACTotal
+              const acHeading =
+                unconfirmedACTotal === 0
+                  ? `已确认验收场景（${frozenACs.length} 条）`
+                  : confirmedACTotal === 0
+                    ? `验收场景（0/${frozenACs.length} 条已确认 · 均待确认）`
+                    : `验收场景（已确认 ${confirmedACTotal}/${frozenACs.length} 条 · ${unconfirmedACTotal} 条未确认）`
+              const renderDecisionChip = (d: (typeof frozenDecisions extends never ? never : ReturnType<typeof mapDecisionsToACs>['unmatched'][number]), key: string) => (
+                <div
+                  key={key}
+                  className={`handoff-decision-row is-${d.bucket}`}
+                  title={d.record.prompt}
+                >
+                  <span className={`handoff-decision-chip is-${d.bucket}`}>{d.badgeLabel}</span>
+                  <span>
+                    {d.bucket === 'decided' ? d.record.answer : `${d.topic}：${d.record.answer}`}
+                  </span>
+                </div>
+              )
+              return (
+                <section className="surface-card prestart-card">
+                  {justFinalizedRunId === run.id && task.agreementVersion > 0 && (
+                    <div className="handoff-link-banner">
+                      <div>
+                        需求已定稿（口径 v{task.agreementVersion}），把这条直达链接发给研发同事即可接手
+                        <code className="mono handoff-link-url">{buildTaskUrl(task.id)}</code>
+                      </div>
+                      <button type="button" className="btn secondary sm" onClick={() => void copyTaskLink()}>
+                        {copyLinkState === 'copied' ? <Check size={13} /> : <Link2 size={13} />}
+                        <span>{copyLinkState === 'copied' ? '已复制' : copyLinkState === 'failed' ? '复制失败' : '复制直达链接'}</span>
+                      </button>
+                    </div>
+                  )}
+                  <div className="prestart-eyebrow">
+                    {task.agreementVersion > 0
+                      ? `需求已定稿（口径 v${task.agreementVersion}）· 待技术负责人接手`
+                      : `准备启动 · ${viewingStage.name}`}
+                  </div>
+                  <h2 className="prestart-title">{task.title}</h2>
+
+                  {frozenSpec && (
+                    <div className="prestart-spec-wrap" style={{ marginTop: 8 }}>
+                      <div className="prestart-spec-preview" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                        <MarkdownRenderer content={frozenSpec} />
+                      </div>
+                    </div>
+                  )}
+
+                  {frozenDecisions.length > 0 && (
+                    <div className="handoff-decision-summary">
+                      <span>产品拍板</span>
+                      {decisionMapping.summary.decided > 0 && (
+                        <span className="handoff-decision-chip is-decided">已定 {decisionMapping.summary.decided}</span>
+                      )}
+                      {decisionMapping.summary.devToDecide > 0 && (
+                        <span className="handoff-decision-chip is-dev_to_decide">
+                          交由方案定夺 {decisionMapping.summary.devToDecide}
+                        </span>
+                      )}
+                      {decisionMapping.summary.missing > 0 && (
+                        <span className="handoff-decision-chip is-missing">待补充 {decisionMapping.summary.missing}</span>
+                      )}
+                    </div>
+                  )}
+
+                  {frozenACs.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 10 }}>
+                      <div className="muted" style={{ fontSize: 12, fontWeight: 500 }}>
+                        {acHeading}
+                      </div>
+                      {frozenACs.map((ac) => {
+                        const rec = decisionMapping.reconciledByAcId[ac.id]
+                        const linked = decisionMapping.byAcId[ac.id] ?? []
+                        return (
+                          <div
+                            key={ac.id}
+                            className={`context-ac-row handoff-ac-item ${!ac.confirmed ? 'is-unconfirmed-ac' : ''}`}
+                          >
+                            <code style={{ fontSize: 11, color: 'var(--accent)' }}>{ac.id}</code>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <span style={{ fontSize: 12.5 }}>{rec?.text ?? ac.text}</span>
+                              {unconfirmedACTotal > 0 && (
+                                <span className={`tag ${ac.confirmed ? 'ok' : 'warn'}`} style={{ marginLeft: 6 }}>
+                                  {ac.confirmed ? '已确认' : '未确认'}
+                                </span>
+                              )}
+                              {rec?.superseded && (
+                                <span className="tag" style={{ marginLeft: 6 }} title={`已移出旧备选：${rec.superseded}`}>
+                                  已按拍板收口
+                                </span>
+                              )}
+                              {linked.length > 0 && (
+                                <div className="handoff-ac-decisions">
+                                  {linked.map((d, i) => renderDecisionChip(d, `${ac.id}-${i}`))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {decisionMapping.unmatched.length > 0 && (
+                    <div className="handoff-unmatched-decisions">
+                      <div className="muted" style={{ fontSize: 12, fontWeight: 500 }}>
+                        其他已拍板与待定边界（{decisionMapping.unmatched.length} 项）
+                      </div>
+                      {decisionMapping.unmatched.map((d, i) => renderDecisionChip(d, `u-${i}`))}
+                    </div>
+                  )}
+
+                  {effectivePlanRepo ? (
+                    <div className="muted-3" style={{ fontSize: 12, marginTop: 12, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <FolderGit2 size={13} />
+                      <span>工作目录：<code className="mono">{effectivePlanRepo}</code></span>
+                      {isMultiRepoRoot && (
+                        <span className="tag">跨仓只读扫描 · 开发时按需建 Worktree</span>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="bind-repo-box" style={{ marginTop: 12 }}>
+                      <label className="field-label" style={{ marginTop: 0 }}>
+                        当前项目尚未绑定代码仓库，请填写本地仓库或工作区根目录后再发起技术方案
+                      </label>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input
+                          className="field-input"
+                          value={planBindRepoInput}
+                          onChange={(e) => setPlanBindRepoInput(e.target.value)}
+                          placeholder="/Users/.../your-repo-or-workspace"
+                        />
+                        <button
+                          type="button"
+                          className="btn primary sm"
+                          disabled={!planBindRepoInput.trim() || planBindingRepo || advancing}
+                          onClick={async () => {
+                            if (!planBindRepoInput.trim() || planBindingRepo) return
+                            setPlanBindingRepo(true)
+                            try {
+                              await onBindProjectRepo(planBindRepoInput.trim())
+                              await handleAdvanceClick({ promptOverride: planKickoffNote.trim() || undefined })
+                              setPlanKickoffNote('')
+                            } finally {
+                              setPlanBindingRepo(false)
+                            }
+                          }}
+                        >
+                          <FolderGit2 size={13} />
+                          <span>{planBindingRepo || advancing ? '绑定并启动中…' : '绑定仓库并启动「技术方案」'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="field-group" style={{ marginTop: 12 }}>
+                    <label className="field-label" style={{ fontSize: 12 }}>
+                      技术负责人补充说明 / 架构约束（可选）
+                    </label>
+                    <textarea
+                      className="field-textarea"
+                      rows={2}
+                      value={planKickoffNote}
+                      onChange={(e) => setPlanKickoffNote(e.target.value)}
+                      placeholder="例如：优先复用 reportHub-base 现有分页工具、限制变更范围或指定重点排查仓库…"
+                    />
+                  </div>
+
+                  <div className="prestart-actions" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => handleSelectStageChip('clarify')}
+                      >
+                        <span>回看需求澄清</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={isRunning || advancing}
+                        onClick={() => setPlanReturnOpen((v) => !v)}
+                      >
+                        <RotateCcw size={12} />
+                        <span>退回补充需求</span>
+                      </button>
+                    </div>
+                    {effectivePlanRepo && (
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={advancing || isRunning}
+                        onClick={async () => {
+                          await handleAdvanceClick({ promptOverride: planKickoffNote.trim() || undefined })
+                          setPlanKickoffNote('')
+                        }}
+                      >
+                        <Play size={14} />
+                        <span>{advancing ? '正在启动「技术方案」…' : '接手并启动「技术方案」'}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {planReturnOpen && (
+                    <div className="rework-inline-bar" style={{ marginTop: 12 }}>
+                      <input
+                        className="field-input"
+                        value={planReturnReason}
+                        onChange={(e) => setPlanReturnReason(e.target.value)}
+                        placeholder="写明需要产品方补充确认的业务问题…"
+                      />
+                      <button
+                        type="button"
+                        className="btn secondary sm"
+                        onClick={() => {
+                          setPlanReturnOpen(false)
+                          setPlanReturnReason('')
+                        }}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        disabled={!planReturnReason.trim() || planReturning || isRunning}
+                        onClick={async () => {
+                          if (!planReturnReason.trim()) return
+                          setPlanReturning(true)
+                          try {
+                            await onReworkStage({ stageKey: 'clarify', reason: planReturnReason.trim() })
+                            setPlanReturnOpen(false)
+                            setPlanReturnReason('')
+                            setSelection(null)
+                          } finally {
+                            setPlanReturning(false)
+                          }
+                        }}
+                      >
+                        {planReturning ? '退回中…' : '确认退回澄清'}
+                      </button>
+                    </div>
+                  )}
+                </section>
+              )
+            })() : (
+              <section className="surface-card prestart-card">
+                <div className="prestart-eyebrow">准备启动 · {viewingStage.name}</div>
+                <h2 className="prestart-title">{task.title}</h2>
+                {task.businessSymptom && (
+                  <p className="prestart-symptom">{task.businessSymptom}</p>
+                )}
+
+                <div className="prestart-flow-summary">
+                  <span>
+                    共 {progress.stages.length} 个阶段（{progress.stages.map((st) => st.name).join(' → ')}）
+                  </span>
+                  {progress.distillAfterAccept && <span className="tag">验收后沉淀</span>}
+                </div>
+
+                {task.agreement?.specMarkdown && (
+                  <div className="prestart-spec-wrap">
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ fontSize: 12.5 }}
+                      onClick={() => setPreStartSpecOpen((v) => !v)}
+                    >
+                      {preStartSpecOpen ? '收起需求原文' : '展开查看完整需求原文'}
+                    </button>
+                    {preStartSpecOpen && (
+                      <div className="prestart-spec-preview">
+                        <MarkdownRenderer content={task.agreement.specMarkdown} />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {run.workspacePath && (
+                  <div className="muted-3" style={{ fontSize: 12 }}>
+                    工作目录：<code className="mono">{run.workspacePath}</code>
+                  </div>
+                )}
+
+                <div className="prestart-actions">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={advancing}
+                    onClick={() => void handleAdvanceClick()}
+                  >
+                    <Play size={14} />
+                    <span>{advancing ? `正在启动「${viewingStage.name}」…` : `启动「${viewingStage.name}」`}</span>
+                  </button>
+                </div>
+              </section>
+            )}
+          </div>
+        )}
+
+        {!isZeroAttemptPreStart && activeTab === 'flow' && viewingStage?.status === 'skipped' && (
+          <div className="skipped-stage-wrap">
+            <section className="surface-card skipped-stage-card">
+              <div className="skipped-stage-head">
+                <div>
+                  <div className="skipped-stage-title">
+                    「{viewingStage.name}」在本任务中已跳过
+                  </div>
+                  <div className="muted" style={{ fontSize: 12.5, marginTop: 4 }}>
+                    当前主线阶段为「{activeStageObj?.name ?? activeStageKey}」。如需求发生变化，可补跑本阶段。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {isViewingOther && (
+                    <button type="button" className="btn secondary sm" onClick={handleReturnToCurrent}>
+                      回到当前进度
+                    </button>
+                  )}
+                  {!isRunning && task.status !== 'accepted' && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      onClick={() => setReenterOpen((v) => !v)}
+                    >
+                      <RotateCcw size={13} />
+                      <span>重新进入此阶段</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {reenterOpen && !isRunning && task.status !== 'accepted' && (
+                <div className="rework-inline-bar" style={{ marginTop: 14 }}>
+                  <input
+                    className="field-input"
+                    value={reenterReason}
+                    onChange={(e) => setReenterReason(e.target.value)}
+                    placeholder={`说明重新进入「${viewingStage.name}」的原因（将把下游已产出的轮次标为过期）…`}
+                  />
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => {
+                      setReenterOpen(false)
+                      setReenterReason('')
+                    }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={!reenterReason.trim() || reentering}
+                    onClick={async () => {
+                      setReentering(true)
+                      try {
+                        await onReworkStage({
+                          stageKey: viewingStage.key,
+                          reason: reenterReason.trim(),
+                        })
+                        setReenterOpen(false)
+                        setReenterReason('')
+                        setSelection(null)
+                      } finally {
+                        setReentering(false)
+                      }
+                    }}
+                  >
+                    {reentering ? '开启中…' : '确认重新进入'}
+                  </button>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {!isZeroAttemptPreStart &&
+          activeTab === 'flow' &&
+          viewingStage?.status !== 'skipped' &&
+          isAlignmentStage &&
+          showAlignmentChat && (
+            <>
+              <AlignmentStageView
+                stage={viewingStage!.key as 'clarify' | 'plan'}
+                stageName={viewingStage!.name}
+                clarifySkipped={
+                  progress.stages.find((s) => s.key === 'clarify')?.status === 'skipped' ||
+                  !progress.stages.some((s) => s.key === 'clarify')
+                }
+                task={task}
+                run={run}
+                project={project}
+                implementTemplates={implementTemplates}
+                attempts={attempts}
+                liveEvents={liveEvents}
+                elapsedSec={effectiveElapsedSec}
+                isRunning={isRunning}
+                readOnly={isViewingHistoryStage}
+                nextStage={
+                  nextStageAfterViewing
+                    ? { key: nextStageAfterViewing.key, name: nextStageAfterViewing.name }
+                    : undefined
+                }
+                hasClarifyStage={progress.stages.some((s) => s.key === 'clarify')}
+                onReturnToClarify={
+                  viewingStage?.key === 'plan' && !isViewingHistoryStage && task.status !== 'accepted'
+                    ? (reason) => onReworkStage({ stageKey: 'clarify', reason })
+                    : undefined
+                }
+                onSendReply={onReplyStage}
+                onConfirmDraft={handleConfirmStageWrapped}
+                onRegenerate={() =>
+                  handleRetryStageStep({
+                    stageKey: viewingStage!.key,
+                    stepKey: primaryAlignmentStep?.key || viewingStage!.key,
+                    stepName: primaryAlignmentStep?.name || viewingStage!.name,
+                    cascade: false,
+                  })
+                }
+                onCopyTaskLink={() => void copyTaskLink()}
+                copyLinkState={copyLinkState}
+                onAdvanceToPlan={(expectedAttemptId) => handleAdvanceClick({ expectedAttemptId })}
+                onBindProjectRepo={onBindProjectRepo}
+                onOpenRetry={(nodeKey) => onOpenRetry(nodeKey as StageKey)}
+                reviewStatus={alignmentReviewStatus}
+                onInspectExtraStep={(stepKey) => handleSelectStep(viewingStage!.key, stepKey)}
+              />
+            </>
+          )}
+
+        {!isZeroAttemptPreStart &&
+          activeTab === 'flow' &&
+          viewingStage?.status !== 'skipped' &&
+          isAlignmentStage &&
+          !showAlignmentChat &&
+          viewingStage &&
+          viewingStep && (
+            <div className="exec-shell">
+              <div className={`exec-split ${execSplitStateClass}`}>
+                <main className="exec-main">
+                  <StepDetailCard
+                    stage={viewingStage}
+                    step={viewingStep}
+                    attempt={viewingAttempt}
+                    attemptsForStep={attemptsForStep}
+                    selectedAttemptId={selectedAttemptId}
+                    onSelectAttempt={setSelectedAttemptId}
+                    timelineSteps={stageTimelineSteps}
+                    timelineRunning={isDisplayedStepRunning}
+                    latestIsRunning={latestIsRunning}
+                    upstreamHint={upstreamHint}
+                    precedingAgentStep={precedingAgentStep}
+                    downstreamStepNames={downstreamStepNames}
+                    aliases={aliases}
+                    isRunRunning={isRunning}
+                    elapsedSec={effectiveElapsedSec}
+                    changedFileCount={changedFileCount}
+                    onOpenDiff={() => setActiveTab('diff')}
+                    onNavigateStep={(targetStepKey) => handleSelectStep(viewingStage.key, targetStepKey)}
+                    onRetryStep={handleRetryStageStep}
+                  />
+                </main>
+                {renderInspectorSash()}
+                {renderContextSidebar()}
               </div>
             </div>
           )}
 
-          {/* ===================== STAGE 1 & 2: MULTI-TURN SPLIT-PANE ALIGNMENT ===================== */}
-          {isAlignmentStage && (
-            <AlignmentStageView
-              stage={viewingStage as 'clarify' | 'plan'}
-              task={task}
-              run={run}
-              project={project}
-              attempts={attempts}
-              liveEvents={liveEvents}
-              elapsedSec={elapsedSec}
-              isRunning={isRunning}
-              readOnly={isViewingHistory}
-              onSendReply={onReplyStage}
-              onConfirmDraft={onConfirmStage}
-              onAdvanceToPlan={(expectedAttemptId) => handleAdvanceClick({ expectedAttemptId })}
-              onBindProjectRepo={onBindProjectRepo}
-              onOpenRetry={onOpenRetry}
-            />
-          )}
+        {!isZeroAttemptPreStart &&
+          activeTab === 'flow' &&
+          viewingStage?.status !== 'skipped' &&
+          !isAlignmentStage &&
+          viewingStage &&
+          viewingStage.key !== 'accept' && (() => {
+            const activeSopLabel =
+              showPlanNodeRail && activePlanNode
+                ? activePlanNode.kind === 'sub_sop'
+                  ? resolvePlanNodeSopName(activePlanNode, implementTemplates)
+                  : undefined
+                : viewingStage.sopName
+            const showStepFlowStrip = Boolean(
+              effectiveViewingStage &&
+                effectiveViewingStage.steps.length > 1 &&
+                viewingStep &&
+                activePlanNode?.kind !== 'checkpoint' &&
+                !activePlanNode?.isForEachParent,
+            )
+            const activeForEachChildren =
+              showPlanNodeRail && activePlanNode?.isForEachParent
+                ? viewingPlanNodes.filter((pn) => pn.parentNodeKey === activePlanNode.nodeKey)
+                : []
+            const pkgSummary = showPlanNodeRail ? summarizePlanNodes(viewingPlanNodes) : null
 
-          {/* ===================== STAGES 3-5: IMPLEMENT / REVIEW / ACCEPT ===================== */}
-          {!isAlignmentStage && (
-            <>
-              <section className="surface-card">
-                <div className="card-eyebrow">
-                  <span>{project?.name ?? '项目'} · 冻结需求摘要</span>
-                  <span>提出于 {formatRelativeTime(task.createdAt)}</span>
-                </div>
-                <p className="symptom-text">{task.agreement.summary || task.businessSymptom}</p>
-              </section>
-
-              {viewingStage !== 'accept' && (traceAttempt || (isRunning && !isViewingHistory)) && (
-                <section className="trace-card">
-                  <button
-                    type="button"
-                    className="trace-header"
-                    onClick={() => setTraceOpen((v) => !v)}
-                  >
-                    <div className="trace-header-left">
-                      {isRunning && latestRunningAttempt?.nodeKey === viewingStage ? (
-                        <span className="status-dot inline running" />
-                      ) : (
-                        <IconTerminal size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+            return (
+              <div className="exec-shell">
+                {/* Compact 40px Stage Context Band */}
+                <div className="exec-band">
+                  <div className="exec-band-left">
+                    <h2 className="exec-band-title">
+                      {viewingStage.name}
+                      {(viewingStage.round ?? 0) > 1 && (
+                        <span className="stage-exec-round tabular-nums">
+                          {' '}
+                          · 第 {viewingStage.round} 轮
+                        </span>
                       )}
-                      <span className="trace-summary-text">
-                        {isRunning && latestRunningAttempt?.nodeKey === viewingStage ? (
-                          <>
-                            <strong>
-                              {formatModelLabel(traceAttempt?.resolvedProvider, traceAttempt?.resolvedModel)}
-                            </strong>{' '}
-                            正在执行「{getStageLabel(viewingStage)}」… · 已耗时 {elapsedSec}s
-                          </>
-                        ) : traceAttempt ? (
-                          <>
-                            「{getStageLabel(viewingStage)}」
-                            {traceAttempt.status === 'failed' ? '执行未完成' : '已完成'} · 命中 {injectedCount}{' '}
-                            条经验 · {toolCallCount} 次工具调用 · 耗时 {formatDuration(traceAttempt.durationMs)} ·{' '}
-                            {formatModelLabel(traceAttempt.resolvedProvider, traceAttempt.resolvedModel)}
-                          </>
-                        ) : (
-                          `等待启动「${getStageLabel(viewingStage)}」…`
-                        )}
-                      </span>
-                    </div>
-
-                    <div className="trace-header-right">
-                      <span>{traceOpen ? '收起过程' : '展开过程'}</span>
-                      {traceOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
-                    </div>
-                  </button>
-
-                  {traceOpen && (
-                    <div className="trace-body">
-                      {stageContext && (
-                        <div className="injected-row">
-                          <span className="muted">按触发条件命中的项目经验：</span>
-                          {stageContext.injectedItems.length === 0 ? (
-                            <span className="pill">未命中特定经验（已静音）</span>
-                          ) : (
-                            stageContext.injectedItems.map((it) => (
-                              <span key={it.knowledgeItemId} className="pill">
-                                {it.title} (v{it.version})
-                              </span>
-                            ))
-                          )}
-                        </div>
-                      )}
-
-                      <div className="trace-log-box">
-                        {formattedLines.length === 0 ? (
-                          <div className="muted">正在连接本机 CLI 实时输出流…</div>
-                        ) : (
-                          formattedLines.map(({ id, line }) => (
-                            <div key={id} className={`trace-line ${line.kind}`}>
-                              <span className="trace-line-label">[{line.label}]</span>
-                              <span>{line.text}</span>
-                            </div>
-                          ))
-                        )}
-                        <div ref={logBottomRef} />
-                      </div>
-
-                      {traceAttempt && (
-                        <div className="trace-footer">
-                          <span>
-                            耗时：
-                            {isRunning && latestRunningAttempt?.id === traceAttempt.id
-                              ? `${elapsedSec}s（进行中）`
-                              : formatDuration(traceAttempt.durationMs)}
-                          </span>
-                          <span>{formatUsage(traceAttempt)}</span>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {!isRunning &&
-                viewingStage !== 'accept' &&
-                viewingAttempt?.status === 'failed' && (
-                  <section className="surface-card hero-danger">
-                    <div className="hero-header">
-                      <h2 className="hero-title" style={{ color: 'var(--danger)' }}>
-                        <IconAlert size={17} />
-                        <span>{getStageLabel(viewingStage)}执行失败</span>
-                      </h2>
-                      {!isViewingHistory && (
-                        <button
-                          type="button"
-                          className="btn primary sm"
-                          onClick={() => onOpenRetry(viewingStage)}
-                        >
-                          <IconRefresh size={13} />
-                          <span>带意见或换模型重跑</span>
-                        </button>
-                      )}
-                    </div>
-                    <p style={{ margin: 0, fontSize: 13 }}>{viewingAttempt.errorMessage || '未知执行错误'}</p>
-                  </section>
-                )}
-
-              {viewingStage === 'implement' && (
-                <section className="surface-card">
-                  <div className="hero-header">
-                    <h2 className="hero-title">
-                      <span>编码实现与确定性自检</span>
                     </h2>
-                    {implementAttempt && (
-                      <span
-                        className={`pill ${
-                          implementAttempt.status === 'running'
-                            ? 'running'
-                            : implementCheckerReport?.passed
-                              ? 'success'
-                              : implementAttempt.status === 'failed'
-                                ? 'danger'
-                                : 'neutral'
-                        }`}
-                      >
-                        {implementAttempt.status === 'running'
-                          ? '编码自检中'
-                          : implementCheckerReport?.passed
-                            ? '自检已通过'
-                            : implementAttempt.status === 'failed'
-                              ? '需要介入'
-                              : '待检查'}
+                    {activeSopLabel && (
+                      <span className="tag" title="当前执行节点的子 SOP 快照">
+                        {activeSopLabel}
                       </span>
+                    )}
+                    {showPlanNodeRail && activePlanNode?.repoKey && (
+                      <span className="tag mono">@{activePlanNode.repoKey}</span>
+                    )}
+                    {isViewingOther && (
+                      <button
+                        type="button"
+                        className="btn secondary xs"
+                        onClick={handleReturnToCurrent}
+                      >
+                        <span className="status-dot inline running" />
+                        <span>回到当前进度</span>
+                      </button>
                     )}
                   </div>
 
-                  {implementCheckerReport ? (
-                    <CheckerReportPanel report={implementCheckerReport} defaultExpanded />
-                  ) : (
-                    <div className="muted">
-                      {isRunning
-                        ? '编码完成后将自动执行仓库确定性检查与增量 Diff 红线扫描（失败自动回灌模型修复，最多 2 轮）。'
-                        : '尚未产出确定性自检报告。'}
-                    </div>
-                  )}
+                  <div className="exec-band-spacer" />
 
-                  {!isViewingHistory && !isRunning && (
-                    <div className="hero-footer">
-                      <button
-                        type="button"
-                        className="btn secondary sm"
-                        onClick={() => onOpenRetry('implement')}
-                      >
-                        <IconRefresh size={13} />
-                        <span>带意见重跑编码自检</span>
-                      </button>
-                      {implementCheckerReport?.passed && (
+                  <div className="exec-band-actions">
+                    {pkgSummary && (
+                      <>
+                        <span className="exec-band-meta tabular-nums">
+                          {pkgSummary.total} 个工作包 · {pkgSummary.waveCount} 波次 · 已完成{' '}
+                          {pkgSummary.done}/{pkgSummary.total}
+                        </span>
                         <button
                           type="button"
-                          className="btn primary sm"
-                          disabled={advancing}
-                          onClick={() => handleAdvanceClick()}
+                          className="btn ghost xs"
+                          aria-expanded={!pkgTrackCollapsed}
+                          onClick={togglePkgTrack}
                         >
-                          {advancing ? '正在启动审查…' : '进入异构审查'}
+                          {pkgTrackCollapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                          <span>{pkgTrackCollapsed ? '展开轨道' : '收起轨道'}</span>
                         </button>
-                      )}
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {viewingStage === 'review' && (
-                <section className="surface-card">
-                  <div className="hero-header">
-                    <h2 className="hero-title">
-                      <span>异构模型交叉审查</span>
-                    </h2>
-                    <span
-                      className={`pill ${
-                        isRunning ? 'running' : reviewAttempt?.status === 'succeeded' ? 'success' : 'neutral'
-                      }`}
-                    >
-                      {isRunning ? '正在审查真实 Diff' : reviewAttempt?.status === 'succeeded' ? '审查通过' : '等待审查'}
-                    </span>
-                  </div>
-                  <p className="muted" style={{ margin: 0 }}>
-                    异构审查模型基于真实增量 Git Diff 与确定性自检实测报告逐条核对验收场景；发现阻塞项将自动回灌编码模型修复，通过后生成可验收交付回执。
-                  </p>
-                  {!isViewingHistory && !isRunning && (
-                    <div className="hero-footer">
+                      </>
+                    )}
+                    {!isRunning && task.status !== 'accepted' && viewingStage.activationId && (
                       <button
                         type="button"
-                        className="btn secondary sm"
-                        onClick={() => onOpenRetry('review')}
+                        className="btn ghost xs"
+                        onClick={() => setReworkOpen((v) => !v)}
                       >
-                        <IconRefresh size={13} />
-                        <span>重跑异构审查</span>
+                        <RotateCcw size={12} />
+                        <span>重新进入本阶段</span>
                       </button>
-                    </div>
-                  )}
-                </section>
-              )}
+                    )}
+                    <button
+                      type="button"
+                      className={`btn secondary xs ${!ctxCollapsed ? 'active-ring' : ''}`}
+                      title={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
+                      onClick={toggleContextAside}
+                    >
+                      <PanelRight size={12} />
+                      <span>上下文</span>
+                    </button>
+                  </div>
+                </div>
 
-              {viewingStage === 'accept' && latestReceipt && (
-                <>
-                  <AcceptanceReceiptCard
-                    task={task}
-                    run={run}
-                    receipt={latestReceipt}
-                    workspaceState={workspaceState}
-                    decisions={acceptanceDecisions}
-                    busy={isRunning || advancing}
-                    onAccept={(receiptId) =>
-                      onDecideAcceptance({
-                        deliveryReceiptId: receiptId,
-                        outcome: 'accepted',
-                      })
+                {reworkOpen && !isRunning && (
+                  <div className="rework-inline-bar in-band">
+                    <input
+                      className="field-input"
+                      value={reworkReason}
+                      onChange={(e) => setReworkReason(e.target.value)}
+                      placeholder={`说明重新进入「${viewingStage.name}」的原因（将开启第 ${(viewingStage.round ?? 1) + 1} 轮并固化最新阶段 SOP）…`}
+                    />
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => {
+                        setReworkOpen(false)
+                        setReworkReason('')
+                      }}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={!reworkReason.trim() || reworking}
+                      onClick={() => void handleConfirmRework()}
+                    >
+                      <span>{reworking ? '开启中…' : '确认开启新一轮'}</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Compact Controlled Work Package Track Band */}
+                {showPlanNodeRail && (
+                  <PlanNodeTrack
+                    variant="band"
+                    collapsed={pkgTrackCollapsed}
+                    onToggleCollapsed={togglePkgTrack}
+                    planNodes={viewingPlanNodes}
+                    selectedKey={activePlanNode?.nodeKey || ''}
+                    userPinnedSelection={userPinnedPlanNode}
+                    implementTemplates={implementTemplates}
+                    canRetry={!isRunning && task.status !== 'accepted' && Boolean(onRetryPlanNode)}
+                    retryingNodeKey={retryingNodeKey}
+                    isRunRunning={isRunning}
+                    onSelect={(nodeKey) => {
+                      if (
+                        viewingStage.key === activeStageKey &&
+                        livePlanNode &&
+                        nodeKey === livePlanNode.nodeKey
+                      ) {
+                        setUserPinnedPlanNode(false)
+                        setSelectedPlanNodeKey('')
+                        setSelection(null)
+                      } else {
+                        setUserPinnedPlanNode(true)
+                        setSelectedPlanNodeKey(nodeKey)
+                        setSelection({ stageKey: viewingStage.key })
+                      }
+                      setSelectedAttemptId(null)
+                    }}
+                    onRetry={
+                      onRetryPlanNode
+                        ? (nodeKey) => {
+                            setRetryingNodeKey(nodeKey)
+                            void onRetryPlanNode({
+                              stageKey: 'implement',
+                              nodeKey,
+                            })
+                              .then(() => {
+                                setSelection(null)
+                                setSelectedPlanNodeKey('')
+                                setUserPinnedPlanNode(false)
+                                setSelectedAttemptId(null)
+                              })
+                              .finally(() => setRetryingNodeKey(''))
+                          }
+                        : undefined
                     }
-                    onReject={({ receiptId, reason, targetReworkNode, autoStartRework }) =>
-                      onDecideAcceptance({
-                        deliveryReceiptId: receiptId,
-                        outcome: 'rejected',
-                        reason,
-                        targetReworkNode,
-                        autoStartRework,
-                      })
-                    }
-                    onRerunReview={() => handleAdvanceClick()}
                   />
+                )}
 
-                  {task.status !== 'accepted' && !isViewingHistory && (
-                    <section className="surface-card">
-                      {!showAddACFrozen ? (
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                          <span className="muted" style={{ fontSize: 12.5 }}>
-                            发现遗漏验收场景？可补充新条目（系统会自动升级口径并拦截旧回执）。
-                          </span>
+                {/* Viewport-Locked 2-Col Split: Independent Main Execution + Collapsible Inspector */}
+                <div className={`exec-split ${execSplitStateClass}`}>
+                  <main className="exec-main">
+                    {showStepFlowStrip && effectiveViewingStage && viewingStep && (
+                      <StepFlow
+                        stage={effectiveViewingStage}
+                        attempts={attempts}
+                        planNodeId={activePlanNode?.id}
+                        planNodeStatus={activePlanNode?.status}
+                        hasWaitingUpstreamPackage={hasWaitingUpstreamPackage}
+                        selectedStepKey={viewingStep.key}
+                        isRunRunning={isRunning}
+                        elapsedSec={effectiveElapsedSec}
+                        onSelectStep={(k) => handleSelectStep(viewingStage.key, k)}
+                      />
+                    )}
+
+                    {showPlanNodeRail && activePlanNode?.kind === 'checkpoint' ? (
+                      <div className="exec-main-scroll">
+                        <section className="surface-card hero-warning" style={{ padding: 18 }}>
+                          <div className="hero-header" style={{ marginBottom: 8 }}>
+                            <strong style={{ fontSize: 15 }}>
+                              阶段确认卡点：{activePlanNode.title || activePlanNode.nodeKey}
+                            </strong>
+                            <span className={`pill ${getPlanNodeStatusLabel(activePlanNode.status).tone}`}>
+                              {getPlanNodeStatusLabel(activePlanNode.status).label}
+                            </span>
+                          </div>
+                          {activePlanNode.checkpoint?.prompt && (
+                            <p style={{ margin: '0 0 12px', fontSize: 13 }}>
+                              {activePlanNode.checkpoint.prompt}
+                            </p>
+                          )}
+                          {activePlanNode.status === 'waiting_human' && onSignalPlanNode && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                              {(activePlanNode.checkpoint?.options?.length ?? 0) > 0 && (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                  {activePlanNode.checkpoint!.options!.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      className={`btn xs ${signalOption === opt ? 'primary' : 'secondary'}`}
+                                      onClick={() => setSignalOption(opt)}
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                                <input
+                                  className="field-input"
+                                  style={{ flex: 1, minWidth: 200 }}
+                                  value={signalComment}
+                                  onChange={(e) => setSignalComment(e.target.value)}
+                                  placeholder="输入确认意见或退回原因（将传入下游工作包）…"
+                                />
+                                <button
+                                  type="button"
+                                  className="btn secondary sm"
+                                  disabled={signalBusy}
+                                  onClick={() => {
+                                    setSignalBusy(true)
+                                    void onSignalPlanNode({
+                                      nodeKey: activePlanNode.nodeKey,
+                                      decision: 'reject',
+                                      comment: signalComment.trim() || '人工中止并要求调整',
+                                      selectedOption: signalOption || undefined,
+                                    }).finally(() => {
+                                      setSignalBusy(false)
+                                      setSignalComment('')
+                                    })
+                                  }}
+                                >
+                                  退回中止
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn primary sm"
+                                  disabled={signalBusy}
+                                  onClick={() => {
+                                    setSignalBusy(true)
+                                    void onSignalPlanNode({
+                                      nodeKey: activePlanNode.nodeKey,
+                                      decision: 'approve',
+                                      comment: signalComment.trim() || undefined,
+                                      selectedOption: signalOption || undefined,
+                                    })
+                                      .then(() => {
+                                        setSelection(null)
+                                        setSelectedPlanNodeKey('')
+                                        setUserPinnedPlanNode(false)
+                                        setSelectedAttemptId(null)
+                                      })
+                                      .finally(() => {
+                                        setSignalBusy(false)
+                                        setSignalComment('')
+                                      })
+                                  }}
+                                >
+                                  {signalBusy ? '提交中…' : '批准并继续后续工作包'}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </section>
+                      </div>
+                    ) : viewingStep && effectiveViewingStage ? (
+                      <StepDetailCard
+                        stage={effectiveViewingStage}
+                        step={viewingStep}
+                        attempt={viewingAttempt}
+                        attemptsForStep={attemptsForStep}
+                        selectedAttemptId={selectedAttemptId}
+                        onSelectAttempt={setSelectedAttemptId}
+                        timelineSteps={stageTimelineSteps}
+                        timelineRunning={isDisplayedStepRunning}
+                        latestIsRunning={latestIsRunning}
+                        upstreamHint={upstreamHint}
+                        planNode={activePlanNode}
+                        hasWaitingUpstreamPackage={hasWaitingUpstreamPackage}
+                        precedingAgentStep={precedingAgentStep}
+                        downstreamStepNames={downstreamStepNames}
+                        aliases={aliases}
+                        isRunRunning={isRunning}
+                        elapsedSec={effectiveElapsedSec}
+                        changedFileCount={changedFileCount}
+                        onOpenDiff={() => setActiveTab('diff')}
+                        onStartStage={
+                          viewingStage.status === 'pending' && viewingStage.key === activeStageKey
+                            ? () => handleAdvanceClick()
+                            : undefined
+                        }
+                        onNavigateStep={(targetStepKey) => handleSelectStep(viewingStage.key, targetStepKey)}
+                        onRetryStep={handleRetryStageStep}
+                        onWaiveStep={onWaiveStageStep ? handleWaiveStageStep : undefined}
+                      />
+                    ) : activePlanNode?.isForEachParent ? (
+                      <div className="exec-main-scroll">
+                        <section className="surface-card foreach-stage-summary">
+                          <div className="hero-header" style={{ marginBottom: 10 }}>
+                            <h3 className="hero-title" style={{ fontSize: 15 }}>
+                              {activePlanNode.title || activePlanNode.nodeKey} · 扇出子项总览
+                            </h3>
+                            <span className="tag tabular-nums">
+                              {activeForEachChildren.filter((c) => c.status === 'succeeded').length}/
+                              {activeForEachChildren.length} 完成
+                            </span>
+                          </div>
+                          {activeForEachChildren.length === 0 ? (
+                            <p className="muted" style={{ margin: 0 }}>
+                              子项尚未实例化。
+                            </p>
+                          ) : (
+                            <div className="foreach-stage-list">
+                              {activeForEachChildren.map((ch) => {
+                                const st = getPlanNodeStatusLabel(ch.status)
+                                const sopText = resolvePlanNodeSopName(ch, implementTemplates)
+                                return (
+                                  <button
+                                    key={ch.nodeKey}
+                                    type="button"
+                                    className="foreach-stage-item"
+                                    onClick={() => {
+                                      if (
+                                        viewingStage.key === activeStageKey &&
+                                        livePlanNode &&
+                                        ch.nodeKey === livePlanNode.nodeKey
+                                      ) {
+                                        setUserPinnedPlanNode(false)
+                                        setSelectedPlanNodeKey('')
+                                        setSelection(null)
+                                      } else {
+                                        setUserPinnedPlanNode(true)
+                                        setSelectedPlanNodeKey(ch.nodeKey)
+                                        setSelection({ stageKey: viewingStage.key })
+                                      }
+                                      setSelectedAttemptId(null)
+                                    }}
+                                  >
+                                    <span className={`pill ${st.tone}`}>{st.label}</span>
+                                    <span className="foreach-stage-item-title">
+                                      {ch.title || ch.itemKey || ch.nodeKey}
+                                    </span>
+                                    {ch.repoKey && <span className="tag mono">{ch.repoKey}</span>}
+                                    <span className="muted" style={{ fontSize: 12 }}>
+                                      {sopText}
+                                    </span>
+                                    <ChevronRight size={13} className="muted-3" style={{ marginLeft: 'auto' }} />
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </section>
+                      </div>
+                    ) : (
+                      <div className="exec-main-scroll">
+                        <section className="surface-card">
+                          <p className="muted" style={{ margin: 0 }}>
+                            该阶段当前暂无已配置的 SOP 步骤。
+                          </p>
+                        </section>
+                      </div>
+                    )}
+                  </main>
+                  {renderInspectorSash()}
+                  {renderContextSidebar()}
+                </div>
+              </div>
+            )
+          })()}
+
+        {/* Fallback when user clicked 'accept' while on flow tab */}
+        {!isZeroAttemptPreStart && activeTab === 'flow' && viewingStage?.key === 'accept' && (
+          <div className="run-verify-col">
+            <section className="surface-card">
+              <div className="hero-header">
+                <h2 className="hero-title">
+                  <ShieldCheck size={17} />
+                  <span>人工验收在「交付验收」页签中进行</span>
+                </h2>
+                <button type="button" className="btn primary sm" onClick={() => setActiveTab('verify')}>
+                  <span>前往交付验收</span>
+                  <ArrowRight size={13} />
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* ==================== TAB 2: 代码变更 (Unified Diff Viewer) ==================== */}
+        {activeTab === 'diff' && (() => {
+          const repos = diffData?.repos ?? []
+          const activeRepo = repos.find((r) => r.repoKey === selectedDiffRepo)
+          const diffFiles =
+            repos.length > 1
+              ? selectedDiffRepo === 'all'
+                ? repos.flatMap((r) =>
+                    (r.files ?? []).map((f) => ({ ...f, path: `[${r.repoKey}] ${f.path}` })),
+                  )
+                : activeRepo?.files ?? []
+              : diffData?.files ?? []
+          const activeBase = activeRepo?.baseCommit ?? diffData?.baseCommit
+          const activeHead = activeRepo?.headCommit ?? diffData?.headCommit
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {repos.length > 1 && (
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    className={`btn xs ${selectedDiffRepo === 'all' ? 'primary' : 'secondary'}`}
+                    onClick={() => setSelectedDiffRepo('all')}
+                  >
+                    全部仓库 ({repos.reduce((n, r) => n + (r.files?.length ?? 0), 0)})
+                  </button>
+                  {repos.map((r) => (
+                    <button
+                      key={r.repoKey}
+                      type="button"
+                      className={`btn xs ${selectedDiffRepo === r.repoKey ? 'primary' : 'secondary'}`}
+                      onClick={() => setSelectedDiffRepo(r.repoKey)}
+                    >
+                      {r.repoKey} ({r.files?.length ?? 0})
+                    </button>
+                  ))}
+                </div>
+              )}
+              <DiffViewer
+                files={diffFiles}
+                baseCommit={activeBase}
+                headCommit={activeHead}
+                loading={diffLoading}
+                error={diffError || (!diffData?.isGitRepo && diffData?.reason ? diffData.reason : undefined)}
+                onRefresh={() => void loadDiff()}
+              />
+            </div>
+          )
+        })()}
+
+        {/* ==================== TAB 3: 交付验收 (Deduplicated from intra-stage checks) ==================== */}
+        {activeTab === 'verify' && (
+          <div className="run-verify-col">
+            {latestReceipt && implementVerifySummary && (
+              <div className={`verify-summary-strip ${implementVerifySummary.hasIssue ? 'warn' : ''}`}>
+                <span>{implementVerifySummary.text}</span>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => handleSelectStep('implement', implementVerifySummary.targetStepKey)}
+                >
+                  <span>查看步骤详情 →</span>
+                </button>
+              </div>
+            )}
+
+            {latestReceipt ? (
+              <>
+                <AcceptanceReceiptCard
+                  task={task}
+                  run={run}
+                  receipt={latestReceipt}
+                  workspaceState={workspaceState}
+                  decisions={acceptanceDecisions}
+                  rejectTargets={rejectTargets}
+                  planNodes={implementStage?.planNodes}
+                  distill={progress.distill}
+                  distillAfterAccept={progress.distillAfterAccept}
+                  busy={isRunning || advancing}
+                  onAccept={({ receiptId, confirmedAcIds, confirmAllAcs }) =>
+                    onDecideAcceptance({
+                      deliveryReceiptId: receiptId,
+                      outcome: 'accepted',
+                      confirmedAcIds,
+                      confirmAllAcs,
+                    })
+                  }
+                  onReject={({ receiptId, reason, targetReworkNode, reworkNodeKeys, autoStartRework }) =>
+                    onDecideAcceptance({
+                      deliveryReceiptId: receiptId,
+                      outcome: 'rejected',
+                      reason,
+                      targetReworkNode,
+                      reworkNodeKeys,
+                      autoStartRework,
+                    })
+                  }
+                  onTriggerDistill={onTriggerDistill}
+                  onOpenKnowledge={onOpenKnowledge}
+                  knowledgeItems={knowledgeItems}
+                  onKnowledgeRefresh={onKnowledgeRefresh}
+                  onRerunCheck={async () => {
+                    const verifyStep = implementStage?.steps.find(
+                      (s) => s.kind === 'check' || s.kind === 'review',
+                    )
+                    if (verifyStep) {
+                      await onRetryStageStep({
+                        stageKey: 'implement',
+                        stepKey: verifyStep.key,
+                        cascade: true,
+                      })
+                    } else {
+                      await handleAdvanceClick()
+                    }
+                  }}
+                />
+
+                {task.status !== 'accepted' && (
+                  <section className="surface-card">
+                    {!showAddACFrozen ? (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span className="muted" style={{ fontSize: 12.5 }}>
+                          发现遗漏验收场景？补充后将自动升级口径并拦截旧回执。
+                        </span>
+                        <button
+                          type="button"
+                          className="btn secondary sm"
+                          onClick={() => setShowAddACFrozen(true)}
+                        >
+                          <span>+ 补充验收场景</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        <label className="field-label" style={{ marginTop: 0, color: 'var(--warning)' }}>
+                          新增验收场景将升级口径至 v{task.agreementVersion + 1}，当前回执会标为过期
+                        </label>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <input
+                            className="field-input"
+                            value={frozenExtraAC}
+                            onChange={(e) => setFrozenExtraAC(e.target.value)}
+                            placeholder="输入新增或调整后的验收场景…"
+                          />
+                          <button
+                            type="button"
+                            className="btn primary sm"
+                            disabled={!frozenExtraAC.trim() || addingAC}
+                            onClick={handleAddFrozenAC}
+                          >
+                            {addingAC ? '保存中…' : '确认升级'}
+                          </button>
                           <button
                             type="button"
                             className="btn secondary sm"
-                            onClick={() => setShowAddACFrozen(true)}
+                            onClick={() => setShowAddACFrozen(false)}
                           >
-                            <IconPlus size={13} />
-                            <span>补充或变更验收场景</span>
+                            取消
                           </button>
                         </div>
-                      ) : (
-                        <div>
-                          <label className="field-label" style={{ marginTop: 0, color: 'var(--warning)' }}>
-                            注意：新增或变更验收场景将升级口径至 v{task.agreementVersion + 1}，并让当前编码与回执标为已过期
-                          </label>
-                          <div style={{ display: 'flex', gap: 8 }}>
-                            <input
-                              className="field-input"
-                              value={frozenExtraAC}
-                              onChange={(e) => setFrozenExtraAC(e.target.value)}
-                              placeholder="输入新增或调整后的验收场景…"
-                            />
-                            <button
-                              type="button"
-                              className="btn primary sm"
-                              disabled={!frozenExtraAC.trim() || addingAC}
-                              onClick={handleAddFrozenAC}
-                            >
-                              {addingAC ? '保存中…' : '确认升级口径'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn secondary sm"
-                              onClick={() => setShowAddACFrozen(false)}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </section>
-                  )}
-                </>
-              )}
-            </>
-          )}
-        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            ) : blockedImplementStep ? (
+              <section className="surface-card hero-danger">
+                <div className="hero-header">
+                  <h2 className="hero-title" style={{ color: 'var(--danger)' }}>
+                    <AlertCircle size={17} />
+                    <span>开发实现阶段「{blockedImplementStep.name}」未通过，暂未生成交付回执</span>
+                  </h2>
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() => handleSelectStep('implement', blockedImplementStep.key)}
+                  >
+                    <span>前往处理「{blockedImplementStep.name}」</span>
+                    <ArrowRight size={13} />
+                  </button>
+                </div>
+                <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                  {blockedImplementStep.errorMessage || '请在「开发实现」阶段查看失败详情、重跑检查或退回编码步骤修复。'}
+                </p>
+              </section>
+            ) : (
+              <section className="surface-card">
+                <div className="hero-header">
+                  <h2 className="hero-title">
+                    <CheckCircle2 size={17} />
+                    <span>交付验收</span>
+                  </h2>
+                  <span className="pill neutral">待开发实现完成</span>
+                </div>
+                <p className="muted" style={{ margin: 0 }}>
+                  「开发实现」阶段全部 SOP 步骤通过后，将自动生成绑定最新代码快照的交付回执，届时可在此核对验收标准并拍板。
+                </p>
+              </section>
+            )}
+          </div>
+        )}
       </div>
-    </>
+
+      {historyOpen && (
+        <div className="history-drawer-backdrop" onClick={() => setHistoryOpen(false)}>
+          <aside
+            className="history-drawer"
+            aria-label="执行历史"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="history-drawer-head">
+              <div>
+                <strong>执行历史</strong>
+                <span className="muted" style={{ fontSize: 12, marginLeft: 8 }}>
+                  共 {attempts.length} 次尝试
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn ghost xs"
+                onClick={() => setHistoryOpen(false)}
+                aria-label="关闭执行历史"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="history-drawer-body">
+              {[...attempts].reverse().map((att) => {
+                const stepKey = att.stepKey || att.nodeKey
+                const stageKey = (att.stageKey ||
+                  progress.stages.find((st) => st.steps.some((sp) => sp.key === stepKey))?.key ||
+                  (stepKey === 'check' || stepKey === 'review' ? 'implement' : stepKey)) as StageKey
+                const stageObj = progress.stages.find((st) => st.key === stageKey)
+                const stepObj = stageObj?.steps.find((sp) => sp.key === stepKey)
+                const stBadge = getAttemptStatusLabel(att.status)
+                return (
+                  <button
+                    key={att.id}
+                    type="button"
+                    className={`history-item ${att.stale ? 'stale' : ''}`}
+                    onClick={() => {
+                      handleSelectStep(stageKey, stepKey)
+                      setHistoryOpen(false)
+                    }}
+                  >
+                    <div className="history-item-top">
+                      <span className="history-item-title">
+                        {stageObj?.name || getStageLabel(stageKey)}
+                        {stepObj?.name && stepObj.name !== (stageObj?.name || getStageLabel(stageKey))
+                          ? ` · ${stepObj.name}`
+                          : ''}
+                      </span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        {att.stale && <span className="tag">已过期</span>}
+                        <span className={`task-row-status ${stBadge.tone === 'neutral' ? '' : stBadge.tone}`}>
+                          {stBadge.label}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="history-item-meta">
+                      <span>{formatModelLabel(att.resolvedProvider, att.resolvedModel)}</span>
+                      <span>·</span>
+                      <span className="tabular-nums">{formatDuration(att.durationMs)}</span>
+                      {att.startedAt && (
+                        <>
+                          <span>·</span>
+                          <span>{formatRelativeTime(att.startedAt)}</span>
+                        </>
+                      )}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </aside>
+        </div>
+      )}
+    </div>
   )
 }

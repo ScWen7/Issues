@@ -10,7 +10,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -257,8 +259,8 @@ func RunProfileWithDiff(
 		report.HeadCommit = snap.Token
 	}
 
-	if len(profile.Commands) == 0 {
-		report.SkippedChecks = append(report.SkippedChecks, "未配置仓库编译/单测命令检查项")
+	if len(profile.Commands) == 0 && profile.ID != "workspace-snapshot" && profile.ID != "workspace-diff" {
+		report.SkippedChecks = append(report.SkippedChecks, "该检查节点暂未配置检查命令")
 	}
 
 	// Run configured deterministic commands.
@@ -377,6 +379,14 @@ func runCommandCheck(ctx context.Context, workspacePath string, spec domain.Chec
 	start := time.Now()
 	cmd := exec.CommandContext(cctx, "sh", "-c", spec.Command)
 	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -390,6 +400,12 @@ func runCommandCheck(ctx context.Context, workspacePath string, spec domain.Chec
 			exitCode = -1
 		}
 	}
+	rawOut := stdout.String()
+	rawErr := stderr.String()
+	excerpt := ""
+	if err != nil {
+		excerpt = ExtractFailureExcerpt(rawOut, rawErr, 40)
+	}
 	return domain.CheckerCommandResult{
 		ID:         spec.ID,
 		Name:       spec.Name,
@@ -398,9 +414,128 @@ func runCommandCheck(ctx context.Context, workspacePath string, spec domain.Chec
 		Passed:     err == nil,
 		Required:   spec.Required,
 		DurationMS: time.Since(start).Milliseconds(),
-		Stdout:     stdout.String(),
-		Stderr:     stderr.String(),
+		Excerpt:    excerpt,
+		Stdout:     clipCommandOutput(rawOut),
+		Stderr:     clipCommandOutput(rawErr),
 	}
+}
+
+var (
+	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
+	springExitRe     = regexp.MustCompile(`^(\[(INFO|ERROR|WARN)\]|\d{4}-\d{2}-\d{2}|Tests run:)`)
+	excerptNoiseRe   = regexp.MustCompile(`(?i)^(WARNING: |OpenJDK .*VM warning|Java HotSpot|.*Mockito is currently self-attaching|\s*-javaagent|\[INFO\] (Download|Progress)|\[ERROR\] (-> \[Help|To see the full|Re-run Maven|For more information|\[Help \d)|\[ERROR\]\s*$)`)
+	excerptSignalRe  = regexp.MustCompile(`(?i)(\[ERROR\]|BUILD FAILURE|<<< (FAILURE|ERROR)!|Tests run:.*(Failures|Errors): [1-9]|^\s*(--- )?FAIL\b|panic:|npm ERR!|error TS\d+|\berror(\[E\d+\])?:|Caused by:|AssertionError|Exception:)`)
+)
+
+// ExtractFailureExcerpt filters JVM/Spring/Maven noise across combined stdout+stderr and
+// extracts high-signal failure lines with small surrounding context.
+func ExtractFailureExcerpt(stdout, stderr string, maxLines int) string {
+	if maxLines <= 0 {
+		maxLines = 40
+	}
+	combined := strings.TrimSpace(stdout)
+	if trimmedErr := strings.TrimSpace(stderr); trimmedErr != "" {
+		if combined != "" {
+			combined += "\n" + trimmedErr
+		} else {
+			combined = trimmedErr
+		}
+	}
+	if combined == "" {
+		return ""
+	}
+
+	rawLines := strings.Split(strings.ReplaceAll(combined, "\r\n", "\n"), "\n")
+	lines := make([]string, 0, len(rawLines))
+	inSpringReport := false
+	for _, raw := range rawLines {
+		clean := strings.TrimRight(ansiEscapeRe.ReplaceAllString(raw, ""), " \t")
+		if strings.Contains(clean, "CONDITIONS EVALUATION REPORT") {
+			inSpringReport = true
+			continue
+		}
+		if inSpringReport && springExitRe.MatchString(clean) {
+			inSpringReport = false
+		}
+		if inSpringReport || excerptNoiseRe.MatchString(clean) {
+			continue
+		}
+		if len(lines) > 0 && clean == lines[len(lines)-1] {
+			continue
+		}
+		lines = append(lines, clean)
+	}
+
+	keep := make([]bool, len(lines))
+	matchedCount := 0
+	for i, l := range lines {
+		if excerptSignalRe.MatchString(l) {
+			for j := i - 1; j <= i+2; j++ {
+				if j >= 0 && j < len(lines) && strings.TrimSpace(lines[j]) != "" && !keep[j] {
+					keep[j] = true
+					matchedCount++
+				}
+			}
+		}
+	}
+
+	var picked []string
+	if matchedCount > 0 {
+		picked = make([]string, 0, matchedCount)
+		for i, l := range lines {
+			if keep[i] {
+				picked = append(picked, l)
+			}
+		}
+	} else {
+		nonEmpty := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if strings.TrimSpace(l) != "" {
+				nonEmpty = append(nonEmpty, l)
+			}
+		}
+		if len(nonEmpty) > 30 {
+			picked = nonEmpty[len(nonEmpty)-30:]
+		} else {
+			picked = nonEmpty
+		}
+	}
+
+	if len(picked) <= maxLines {
+		return strings.Join(picked, "\n")
+	}
+	if maxLines < 15 {
+		return strings.Join(picked[:maxLines], "\n")
+	}
+	headLen := 10
+	tailLen := maxLines - headLen - 1
+	out := make([]string, 0, maxLines)
+	out = append(out, picked[:headLen]...)
+	out = append(out, "…")
+	out = append(out, picked[len(picked)-tailLen:]...)
+	return strings.Join(out, "\n")
+}
+
+func clipCommandOutput(s string) string {
+	const (
+		headBudget = 4 * 1024
+		tailBudget = 60 * 1024
+	)
+	if len(s) <= headBudget+tailBudget {
+		return s
+	}
+	headEnd := headBudget
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - tailBudget
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if tailStart <= headEnd {
+		return s
+	}
+	return s[:headEnd] + "\n... [输出过长，已保留头部 4KB 与尾部 60KB] ...\n" + s[tailStart:]
 }
 
 func collectIncrementalDiff(

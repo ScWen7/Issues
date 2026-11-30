@@ -151,3 +151,49 @@ func TestRunProfileMultiCommitRangeCatchesEarlierCommitRedline(t *testing.T) {
 		t.Fatalf("expected receipt markdown to include R1 blocker, got:\n%s", md)
 	}
 }
+
+func TestExtractFailureExcerptPrioritizesMavenErrorOverSpringNoise(t *testing.T) {
+	stdout := strings.Join([]string{
+		"[INFO] Scanning for projects...",
+		"[INFO] Downloading from central: https://repo.maven.apache.org/foo.jar",
+		"[INFO] Progress (1): 12/40 kB",
+		"[INFO] -------------------------------------------------------",
+		"[INFO]  T E S T S",
+		"[INFO] -------------------------------------------------------",
+		"[ERROR] Tests run: 106, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 3.2 s <<< FAILURE! -- in com.reporthub.ResponseRowExtractorTest",
+		"[ERROR] com.reporthub.ResponseRowExtractorTest.extractEmptyRows -- Time elapsed: 0.1 s <<< ERROR!",
+		"java.lang.NullPointerException: row cannot be null",
+		"\tat com.reporthub.ResponseRowExtractor.extract(ResponseRowExtractor.java:42)",
+		"[INFO] ------------------------------------------------------------------------",
+		"[INFO] BUILD FAILURE",
+		"[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.5.4:test (default-test) on project reportHub-api",
+		"[ERROR] -> [Help 1]",
+		"[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.",
+	}, "\n")
+
+	stderr := strings.Join([]string{
+		"WARNING: A Java agent has been loaded dynamically (/path/mockito-core.jar)",
+		"Mockito is currently self-attaching to enable the inline-mock-agent.",
+		"OpenJDK 64-Bit Server VM warning: Sharing is only supported for boot loader classes",
+		"============================",
+		"CONDITIONS EVALUATION REPORT",
+		"============================",
+		"Positive matches:",
+		"   AopAutoConfiguration matched:",
+		strings.Repeat("      - @ConditionalOnProperty matched\n", 100),
+	}, "\n")
+
+	excerpt := checker.ExtractFailureExcerpt(stdout, stderr, 40)
+	if !strings.Contains(excerpt, "ResponseRowExtractorTest") {
+		t.Fatalf("expected failing test name in excerpt, got:\n%s", excerpt)
+	}
+	if !strings.Contains(excerpt, "BUILD FAILURE") {
+		t.Fatalf("expected BUILD FAILURE in excerpt, got:\n%s", excerpt)
+	}
+	if strings.Contains(excerpt, "CONDITIONS EVALUATION REPORT") || strings.Contains(excerpt, "AopAutoConfiguration") {
+		t.Fatalf("expected Spring CONDITIONS EVALUATION REPORT stripped, got:\n%s", excerpt)
+	}
+	if strings.Contains(excerpt, "Mockito is currently self-attaching") || strings.Contains(excerpt, "re-run Maven with the -e switch") {
+		t.Fatalf("expected JVM/Maven footer noise stripped, got:\n%s", excerpt)
+	}
+}

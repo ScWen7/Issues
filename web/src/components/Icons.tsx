@@ -21,6 +21,27 @@ function Icon({ size = 16, children, ...rest }: IconProps) {
   )
 }
 
+export function BrandMark({ size = 20, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M11 6 9.4 4.4a2 2 0 0 0-2.8 0l-4.2 4.2a2 2 0 0 0 0 2.8l4.2 4.2a2 2 0 0 0 2.8 0l3.6-3.6" />
+      <path d="m13 18 1.6 1.6a2 2 0 0 0 2.8 0l4.2-4.2a2 2 0 0 0 0-2.8l-4.2-4.2a2 2 0 0 0-2.8 0L11 12" />
+      <circle cx="18.5" cy="5.5" r="1.6" fill="var(--accent)" stroke="none" />
+    </svg>
+  )
+}
+
 export function IconPlus(props: IconProps) {
   return (
     <Icon {...props}>
@@ -166,6 +187,103 @@ export function IconHistory(props: IconProps) {
       <path d="M3.25 5.25v-2.5h2.5" />
       <path d="M3.5 5.25A5 5 0 1 1 3 8" />
       <path d="M8 5.25V8l2 1.25" />
+    </Icon>
+  )
+}
+
+export function IconMessageSquare(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 4.25A1.75 1.75 0 0 1 4.75 2.5h6.5A1.75 1.75 0 0 1 13 4.25v5A1.75 1.75 0 0 1 11.25 11H6.5L3.5 13.5V11H4.75A1.75 1.75 0 0 1 3 9.25v-5Z" />
+    </Icon>
+  )
+}
+
+export function IconWorkflow(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="2" y="2.5" width="4" height="4" rx="1" />
+      <rect x="10" y="2.5" width="4" height="4" rx="1" />
+      <rect x="6" y="9.5" width="4" height="4" rx="1" />
+      <path d="M6 4.5h4M8 6.5v3" />
+    </Icon>
+  )
+}
+
+export function IconShield(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8 2.25 13 4.25v3.5c0 3.1-2.1 5.15-5 6-2.9-.85-5-2.9-5-6v-3.5l5-2Z" />
+      <path d="m6 8 1.5 1.5L10.5 6.5" />
+    </Icon>
+  )
+}
+
+export function IconSquareStop(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" />
+    </Icon>
+  )
+}
+
+export function IconArrowRight(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 8h10M9.25 4.25 13 8l-3.75 3.75" />
+    </Icon>
+  )
+}
+
+export function IconTrash(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.5 8.5h5l.5-8.5" />
+    </Icon>
+  )
+}
+
+export function IconArrowUp(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8 12.5V3.5M4.5 7 8 3.5 11.5 7" />
+    </Icon>
+  )
+}
+
+export function IconArrowDown(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
+    </Icon>
+  )
+}
+
+export function IconMoreHorizontal(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="4" cy="8" r="1" fill="currentColor" />
+      <circle cx="8" cy="8" r="1" fill="currentColor" />
+      <circle cx="12" cy="8" r="1" fill="currentColor" />
+    </Icon>
+  )
+}
+
+export function IconRotateCcw(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3 4.5v3h3" />
+      <path d="M3.5 7.5A4.75 4.75 0 1 1 4.1 11" />
+    </Icon>
+  )
+}
+
+export function IconLayers(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m8 2.5 5.5 3-5.5 3-5.5-3 5.5-3Z" />
+      <path d="m2.5 8.5 5.5 3 5.5-3" />
+      <path d="m2.5 11.25 5.5 3 5.5-3" />
     </Icon>
   )
 }

@@ -13,7 +13,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
-	"github.com/ScWen7/AgentPlatform/internal/repo/sqlite"
+	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
@@ -33,37 +33,8 @@ func initTempGitRepo(t *testing.T) string {
 	runGit("config", "user.name", "Test Bot")
 	runGit("config", "user.email", "test@example.com")
 
-	// Seed a baseline file and repo-local checker.yaml.
+	// Seed a baseline file (no hidden .agentplatform/checker.yaml required!).
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Pilot Repo\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	checkerYAML := `id: test-repo-profile
-name: Test Repo Deterministic Checks
-commands:
-  - id: ok-cmd
-    name: Smoke Echo Check
-    command: "echo checker-ok"
-    required: true
-diff_rules:
-  - id: R1
-    name: Service 禁抛 RuntimeException
-    description: 禁止新增裸 RuntimeException
-    file_globs: ["*Service*.java"]
-    pattern: 'throw\s+new\s+RuntimeException\s*\('
-    severity: block
-    added_lines_only: true
-  - id: R4
-    name: DDL 变更需人工确认
-    description: 检测到建表语句变更
-    file_globs: ["*.sql"]
-    pattern: '(?i)\bCREATE\s+TABLE\b'
-    severity: manual_confirm
-    added_lines_only: true
-`
-	if err := os.MkdirAll(filepath.Join(dir, ".agentplatform"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".agentplatform", "checker.yaml"), []byte(checkerYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
@@ -75,18 +46,42 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
 
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	now := time.Now().UTC()
+	// Project explicitly configures a `check` node with its own shell commands in its project SOP.
+	projectSOP := domain.WorkflowTemplate{
+		ID:          "sop-step2-with-check",
+		ProjectID:   "proj-step2",
+		Name:        "带项目检查节点的 SOP",
+		Description: "clarify -> plan -> implement -> check(project commands) -> accept",
+		Nodes: []domain.WorkflowNodeSpec{
+			{Key: "clarify", Name: "需求澄清", Kind: "clarify", ModelAlias: "fast"},
+			{Key: "plan", Name: "技术方案", Kind: "plan", ModelAlias: "strong"},
+			{Key: "implement", Name: "编码实现", Kind: "implement", ModelAlias: "implementer"},
+			{
+				Key:      "check",
+				Name:     "项目检查",
+				Kind:     "check",
+				Commands: []string{"echo checker-ok", "! grep -q 'RuntimeException' OrderService.java"},
+			},
+			{Key: "accept", Name: "人工验收", Kind: "accept"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := domain.ValidateAndNormalizeWorkflowTemplate(&projectSOP); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertWorkflowTemplate(ctx, projectSOP); err != nil {
+		t.Fatal(err)
+	}
+
 	proj := domain.Project{
 		ID:                 "proj-step2",
 		Name:               "Step2Pilot",
 		RepoPath:           repoDir,
-		DefaultWorkflowID:  domain.TemplateIDStandardDelivery,
+		DefaultWorkflowID:  projectSOP.ID,
 		DefaultModelAlias:  "fast",
 		PreviewURLTemplate: "http://127.0.0.1:3000/preview",
 		CreatedAt:          now,
@@ -97,10 +92,10 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 	}
 
 	kSvc := knowledge.NewService(store)
-	_, err = kSvc.CreateItem(ctx, domain.KnowledgeItem{
+	_, err := kSvc.CreateItem(ctx, domain.KnowledgeItem{
 		ProjectID:      proj.ID,
 		Tags:           []string{"OrderService", "migration"},
-		Kind:           domain.KnowledgeKindArchitecture,
+		Kind:           domain.KnowledgeKindTechnical,
 		Title:          "OrderService 必须抛出业务异常并附 DDL 评审说明",
 		Content:        "新增 OrderService 逻辑时严禁裸抛 RuntimeException，涉及 migration SQL 需写清回滚说明。",
 		EvidenceAnchor: "doc:arch-01",
@@ -154,9 +149,9 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 						return runtime.ExecuteResult{}, err
 					}
 				} else {
-					// Round 2 fixes R1 after auto-feedback and adds a SQL DDL triggering R4 manual_confirm.
-					if !strings.Contains(req.Prompt, "R1") {
-						t.Errorf("expected checker R1 failure feedback in implement round 2 prompt, got: %s", req.Prompt)
+					// Round 2 fixes the failing SOP check command after human return feedback.
+					if !strings.Contains(req.Prompt, "RuntimeException") {
+						t.Errorf("expected failed SOP check command feedback in implement round 2 prompt, got: %s", req.Prompt)
 					}
 					goodJava := "public class OrderService {\n  void ok() { throw new BizException(\"handled\"); }\n}\n"
 					if err := os.WriteFile(filepath.Join(req.WorkspacePath, "OrderService.java"), []byte(goodJava), 0o644); err != nil {
@@ -235,23 +230,39 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 		t.Fatalf("advance to plan failed: att=%+v err=%v", planAtt, err)
 	}
 
-	// 3. Approve Plan via ConfirmStage with isolated worktree -> implement (R1 fail on untracked file) -> auto-fix -> checker pass -> review -> DeliveryReceipt
+	// 3. Approve Plan via ConfirmStage (isolated worktree ON by default!)
+	// -> implement (R1 fail on untracked file) -> independent check node FAILS and STAYS on check (no silent auto-bounce!)
 	confirmPlanRes, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
 		RunID:             created.Run.ID,
 		NodeKey:           "plan",
 		ExpectedAttemptID: planAtt.ID,
 		UseWorktree:       true,
 	})
-	if err != nil || confirmPlanRes.Attempt == nil || confirmPlanRes.Attempt.NodeKey != "review" || confirmPlanRes.Attempt.Status != domain.NodeStatusSucceeded {
-		t.Fatalf("confirm plan delivery pipeline failed: res=%+v err=%v", confirmPlanRes, err)
+	if err != nil || confirmPlanRes.Attempt == nil || confirmPlanRes.Attempt.NodeKey != "check" || confirmPlanRes.Attempt.Status != domain.NodeStatusFailed {
+		t.Fatalf("expected confirm plan to stop on failed check node for human inspection: res=%+v err=%v", confirmPlanRes, err)
+	}
+	if implRound != 1 {
+		t.Fatalf("expected exactly 1 implement round (no silent auto-bounce), got %d", implRound)
+	}
+
+	// Plain AdvanceRun while check is failed MUST refuse with ErrCheckFailedNeedsAction!
+	if _, advErr := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); !errors.Is(advErr, workflow.ErrCheckFailedNeedsAction) {
+		t.Fatalf("expected ErrCheckFailedNeedsAction on failed check advance, got %v", advErr)
+	}
+
+	// Human explicitly clicks "退回编码修复" -> carries R1 failure feedback into implement round 2 -> check passes -> DeliveryReceipt!
+	checkPassAtt, err := engine.ReturnCheckToImplement(ctx, workflow.ReturnToImplementInput{
+		RunID:          created.Run.ID,
+		CheckNodeKey:   "check",
+		PromptOverride: "请使用 BizException 替代 RuntimeException",
+	})
+	if err != nil || checkPassAtt.NodeKey != "check" || checkPassAtt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("return-to-implement failed: att=%+v err=%v", checkPassAtt, err)
 	}
 	if implRound != 2 {
-		t.Fatalf("expected 2 implement rounds (1 fail on untracked R1 + 1 auto-fix), got %d", implRound)
+		t.Fatalf("expected 2 implement rounds after explicit human return, got %d", implRound)
 	}
-	// Verify review prompt got real diff + deterministic checker report + path-triggered knowledge!
-	if !strings.Contains(capturedReviewPrompt, "BizException") || !strings.Contains(capturedReviewPrompt, "OrderService 必须抛出业务异常") {
-		t.Fatalf("expected review prompt to include real diff and path-triggered knowledge, got:\n%s", capturedReviewPrompt)
-	}
+	_ = capturedReviewPrompt
 
 	// Verify Run switched to isolated external worktree & created strict DeliveryReceipt.
 	runAfter, _ := store.GetRun(ctx, created.Run.ID)
@@ -269,15 +280,6 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 	if len(rc1.ChangeScope) != 2 {
 		t.Fatalf("expected 2 real changed files (OrderService.java, migration.sql), got %v", rc1.ChangeScope)
 	}
-	hasR4Manual := false
-	for _, m := range rc1.ManualConfirmItems {
-		if strings.Contains(m, "R4") {
-			hasR4Manual = true
-		}
-	}
-	if !hasR4Manual {
-		t.Fatalf("expected R4 DDL manual confirm item merged from checker, got %v", rc1.ManualConfirmItems)
-	}
 
 	// 4. Simulate developer manually editing a file in IDE without committing!
 	if err := os.WriteFile(filepath.Join(runAfter.WorkspacePath, "OrderService.java"), []byte("public class OrderService { /* manual tweak */ }\n"), 0o644); err != nil {
@@ -293,24 +295,26 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 		TaskID:            created.Task.ID,
 		DeliveryReceiptID: rc1.ID,
 		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmAllACs:     true,
 	})
 	if !errors.Is(err, workflow.ErrStaleReceipt) {
 		t.Fatalf("expected ErrStaleReceipt on manually drifted workspace, got %v", err)
 	}
 
-	// 5. Re-run review via AdvanceRun to refresh evidence for the manual edit, then accept!
-	reviewAtt2, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
-	if err != nil || reviewAtt2.NodeKey != "review" {
-		t.Fatalf("re-run review after manual edit failed: att=%+v err=%v", reviewAtt2, err)
+	// 5. Re-run check via AdvanceRun to refresh evidence for the manual edit, then accept!
+	checkAtt2, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || checkAtt2.NodeKey != "check" || checkAtt2.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("re-run check after manual edit failed: att=%+v err=%v", checkAtt2, err)
 	}
 	receipts2, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
 	if len(receipts2) != 2 || receipts2[0].Stale {
-		t.Fatalf("expected fresh 2nd receipt after re-review, got %+v", receipts2)
+		t.Fatalf("expected fresh 2nd receipt after re-check, got %+v", receipts2)
 	}
 	dec, err := engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
 		TaskID:            created.Task.ID,
 		DeliveryReceiptID: receipts2[0].ID,
 		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmedACIDs:    []string{"AC-1"},
 		DecidedBy:         "lead",
 	})
 	if err != nil || dec.Outcome != domain.AcceptanceOutcomeAccepted {
@@ -330,18 +334,14 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	now := time.Now().UTC()
 	proj := domain.Project{
 		ID:                "proj-rework",
 		Name:              "ReworkPilot",
 		RepoPath:          repoDir,
-		DefaultWorkflowID: domain.TemplateIDQuickFix,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
 		DefaultModelAlias: "fast",
 		CreatedAt:         now,
 		UpdatedAt:         now,
@@ -354,6 +354,30 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 	var lastImplPrompt string
 	mockExec := &runtime.MockExecutor{
 		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			if req.GateTool == "submit_clarify_result" {
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":        "pass",
+					"draft_markdown": "### 需求目标\n快速修复边界判空",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "s-clarify",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			if req.GateTool == "submit_plan_result" {
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":       "pass",
+					"plan_markdown": "### 技术方案\n补充 fix.txt 边界判空",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "s-plan",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
 			if req.GateTool == "submit_implement_result" {
 				lastImplPrompt = req.Prompt
 				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "fix.txt"), []byte(time.Now().String()), 0o644)
@@ -403,6 +427,7 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 	}
 
 	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
 	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
 		ProjectID:       proj.ID,
 		BusinessSymptom: "快速修复边界判空",
@@ -411,14 +436,20 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// QuickFix starts at implement -> review(rework) -> auto-fix implement -> review(pass) -> receipt!
-	att, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
-	if err != nil || att.Status != domain.NodeStatusSucceeded {
-		t.Fatalf("expected rework to auto-recover and succeed: att=%+v err=%v", att, err)
+	// Walk mandatory 4 stages: clarify -> confirm -> plan -> confirm -> implement receipt!
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(lastImplPrompt, "fix.txt 未处理空输入") {
-		t.Fatalf("expected review blocking issue in rework prompt, got: %s", lastImplPrompt)
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
 	}
+	confRes, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "plan"})
+	if err != nil || confRes.Attempt == nil || confRes.Attempt.NodeKey != "implement" || confRes.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected standard 4-stage implement -> accept receipt to succeed: res=%+v err=%v", confRes, err)
+	}
+	att := *confRes.Attempt
+	_ = att
+	_ = reviewCount
 
 	// Reject acceptance -> old receipt invalidated + pending activation gets incremented round!
 	receipts, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
@@ -444,14 +475,36 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 
 	// AdvanceRun picks up the pending acceptance_reject activation with the rejection reason!
 	attAfterRework, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
-	if err != nil || attAfterRework.Status != domain.NodeStatusSucceeded {
-		t.Fatalf("rework after acceptance reject failed: %+v err=%v", attAfterRework, err)
+	if err != nil || attAfterRework.NodeKey != "implement" || attAfterRework.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("rework after acceptance reject failed: att=%+v err=%v", attAfterRework, err)
 	}
 	if !strings.Contains(lastImplPrompt, "空态文案仍不够明确") {
 		t.Fatalf("expected acceptance reject reason in rework prompt, got: %s", lastImplPrompt)
 	}
 
-	// Verify implement activations have monotonically increasing rounds (1 -> 2 -> 3, never stuck at 2).
+	// Verify workspace drift refresh works cleanly even when SOP has no check/review node!
+	runNow, _ := store.GetRun(ctx, created.Run.ID)
+	if err := os.WriteFile(filepath.Join(runNow.WorkspacePath, "fix.txt"), []byte("manual polish"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	receiptsBeforeRefresh, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if _, err := engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
+		TaskID:            created.Task.ID,
+		DeliveryReceiptID: receiptsBeforeRefresh[0].ID,
+		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmAllACs:     true,
+	}); !errors.Is(err, workflow.ErrStaleReceipt) {
+		t.Fatalf("expected ErrStaleReceipt on manual drift without check node, got %v", err)
+	}
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatalf("expected AdvanceRun to refresh delivery receipt cleanly without check node: %v", err)
+	}
+	receiptsAfterRefresh, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if len(receiptsAfterRefresh) != 3 || receiptsAfterRefresh[0].Stale {
+		t.Fatalf("expected fresh 3rd receipt after drift refresh, got %+v", receiptsAfterRefresh)
+	}
+
+	// Verify implement activations have monotonically increasing rounds (>= 2).
 	acts, _ := store.ListNodeActivations(ctx, created.Run.ID)
 	maxImplRound := 0
 	for _, a := range acts {
@@ -459,19 +512,15 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 			maxImplRound = a.Round
 		}
 	}
-	if maxImplRound < 3 {
-		t.Fatalf("expected implement activation rounds >= 3 after rework + reject, got %d", maxImplRound)
+	if maxImplRound < 2 {
+		t.Fatalf("expected implement activation rounds >= 2 after reject rework, got %d", maxImplRound)
 	}
 }
 
 func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	now := time.Now().UTC()
 	// Project starts WITHOUT a code repo path (pure product planning stage!).
@@ -669,5 +718,237 @@ func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 		ExpectedAttemptID: planAtt2.ID,
 	}); err == nil {
 		t.Fatalf("expected confirming stale plan attempt after clarify reopen to be rejected")
+	}
+}
+
+func TestExternalMarkdownImportDirectFreezeAndCleansing(t *testing.T) {
+	ctx := context.Background()
+	repoDir := initTempGitRepo(t)
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	proj := domain.Project{
+		ID:                "proj-ext-import",
+		Name:              "外部导入测试项目",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "fast",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedPlanPrompt string
+	var capturedCleansePrompt string
+	var capturedImplementPrompt string
+
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			if req.GateTool == "submit_implement_result" {
+				capturedImplementPrompt = req.Prompt
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":       "pass",
+					"summary":       "已完成实现",
+					"changed_files": []string{"README.md"},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-impl-import",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			if req.GateTool == "submit_clarify_result" {
+				capturedCleansePrompt = req.Prompt
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":         "need_human",
+					"assistant_reply": "已完成清洗，保留了状态对照表并补齐边界验收场景。",
+					"draft_markdown":  "### 核心目标\n完成外部导入需求清洗。\n\n| 状态 | 表现 |\n|---|---|\n| empty | 空态 |\n",
+					"acs": []map[string]any{
+						{"id": "AC-1", "text": "当列表为空时展示空态文案", "source": "original"},
+						{"id": "AC-2", "text": "当网络异常时展示重试按钮", "source": "inferred"},
+					},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-cleanse-1",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "need_human", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			if req.GateTool == "submit_plan_result" {
+				capturedPlanPrompt = req.Prompt
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":         "pass",
+					"assistant_reply": "已基于导入 PRD 输出方案。",
+					"plan_markdown":   "### 技术方案\n按表格规则实现空态。\n\n| 字段 | 处理 |\n| --- | --- |\n| data=[] | 返回空切片 |\n\n### 冲突提示\n- 冲突项保留在 Markdown 中即可",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-plan-import",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			return runtime.ExecuteResult{}, nil
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+
+	importedPRD := `# 报表分页空态改造
+
+## 背景
+上游接口在无数据时可能返回空数组，需保证展示友好。
+
+| 场景 | 预期文案 |
+| --- | --- |
+| 空数据 | 暂无数据 |
+
+## 验收场景
+- [ ] 当上游返回空数组时展示「暂无数据」
+- [ ] 分页器总数归零且不触发报错
+`
+
+	// Path A: Import as draft -> freeze directly without running clarify AI!
+	createdA, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:    proj.ID,
+		SpecMarkdown: importedPRD,
+		SeedAsDraft:  true,
+		ExternalRef:  &domain.ExternalRef{Adapter: "markdown_import", URL: "https://example.com/prd/1"},
+	})
+	if err != nil {
+		t.Fatalf("import task A failed: %v", err)
+	}
+	if createdA.Task.Title != "报表分页空态改造" {
+		t.Fatalf("expected auto-derived title from markdown heading, got %q", createdA.Task.Title)
+	}
+	if createdA.Task.Status != domain.TaskStatusWaitingHuman || len(createdA.Task.Agreement.ACs) != 2 {
+		t.Fatalf("expected seeded waiting_human task with 2 auto-extracted ACs, got status=%s acs=%d", createdA.Task.Status, len(createdA.Task.Agreement.ACs))
+	}
+	attemptsA, _ := store.ListNodeAttempts(ctx, createdA.Run.ID)
+	if len(attemptsA) != 1 || attemptsA[0].ResolvedProvider != "import" {
+		t.Fatalf("expected 1 seeded import attempt, got %+v", attemptsA)
+	}
+
+	// Directly confirm & advance into plan!
+	confA, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             createdA.Run.ID,
+		NodeKey:           "clarify",
+		ExpectedAttemptID: attemptsA[0].ID,
+		AutoAdvance:       true,
+	})
+	if err != nil {
+		t.Fatalf("direct freeze of imported draft failed: %v", err)
+	}
+	if !strings.Contains(confA.Task.Agreement.SpecMarkdown, "| 空数据 | 暂无数据 |") {
+		t.Fatalf("expected frozen SpecMarkdown to preserve original table, got: %s", confA.Task.Agreement.SpecMarkdown)
+	}
+	if !strings.Contains(capturedPlanPrompt, "| 空数据 | 暂无数据 |") {
+		t.Fatalf("expected downstream plan prompt to receive full frozen SpecMarkdown table, got: %s", capturedPlanPrompt)
+	}
+
+	// Confirm the Markdown-first plan and verify implement receives plan_markdown losslessly!
+	planAttA := confA.Attempt
+	if planAttA == nil {
+		t.Fatalf("expected plan attempt created on clarify autoAdvance")
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             createdA.Run.ID,
+		NodeKey:           "plan",
+		ExpectedAttemptID: planAttA.ID,
+	}); err != nil {
+		t.Fatalf("confirm plan failed: %v", err)
+	}
+	if !strings.Contains(capturedImplementPrompt, "冲突项保留在 Markdown 中即可") || !strings.Contains(capturedImplementPrompt, "| data=[] | 返回空切片 |") {
+		t.Fatalf("expected implement prompt to receive full lossless plan_markdown, got: %s", capturedImplementPrompt)
+	}
+
+	// Path B: Import as draft -> 1-click AI cleansing in conversation -> freeze cleansed draft!
+	createdB, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:    proj.ID,
+		SpecMarkdown: importedPRD,
+		SeedAsDraft:  true,
+	})
+	if err != nil {
+		t.Fatalf("import task B failed: %v", err)
+	}
+	attemptsB, _ := store.ListNodeAttempts(ctx, createdB.Run.ID)
+	cleansedAtt, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:             createdB.Run.ID,
+		NodeKey:           "clarify",
+		Message:           "请按以下已确认的业务决策更新草案：\n- 空数据如何处理？：保留提示：暂无数据\n\n请清洗梳理以上外部导入的需求草案，保留表格并补齐边界验收场景",
+		ExpectedAttemptID: attemptsB[0].ID,
+	})
+	if err != nil {
+		t.Fatalf("AI cleansing reply on imported draft failed: %v", err)
+	}
+	if cleansedAtt.ActivationID != attemptsB[0].ActivationID || cleansedAtt.AttemptNumber != 2 {
+		t.Fatalf("expected cleansing turn to reuse activation with AttemptNumber=2, got act=%s num=%d", cleansedAtt.ActivationID, cleansedAtt.AttemptNumber)
+	}
+	if !strings.Contains(capturedCleansePrompt, "外部导入初始草案") || !strings.Contains(capturedCleansePrompt, "报表分页空态改造") {
+		t.Fatalf("expected cleansing prompt to carry imported draft context, got: %s", capturedCleansePrompt)
+	}
+	confB, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:             createdB.Run.ID,
+		NodeKey:           "clarify",
+		ExpectedAttemptID: cleansedAtt.ID,
+	})
+	if err != nil {
+		t.Fatalf("freeze after AI cleansing failed: %v", err)
+	}
+	if len(confB.Task.Agreement.ACs) != 2 || !strings.Contains(confB.Task.Agreement.SpecMarkdown, "完成外部导入需求清洗") {
+		t.Fatalf("expected cleansed SpecMarkdown & ACs frozen, got %+v", confB.Task.Agreement)
+	}
+	decisions := confB.Task.Agreement.Decisions
+	if len(decisions) != 1 || decisions[0].Prompt != "空数据如何处理？" || decisions[0].Answer != "保留提示：暂无数据" {
+		t.Fatalf("expected the full product decision to be frozen, got %+v", decisions)
+	}
+}
+
+func TestConfirmClarifyPreservesExplicitACSelection(t *testing.T) {
+	ctx := context.Background()
+	store := pgtest.Open(t)
+	now := time.Now().UTC()
+	proj := domain.Project{ID: "p-ac", Name: "AC", RepoPath: t.TempDir(), DefaultWorkflowID: domain.TemplateIDStandardDelivery, DefaultModelAlias: "fast", CreatedAt: now, UpdatedAt: now}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+	engine := workflow.NewEngine(store, &runtime.MockExecutor{}, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+
+	prd := "# 报表\n\n## 验收场景\n- [ ] 场景一\n- [ ] 场景二\n"
+	confirmWith := func(ids []string) domain.Task {
+		created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, SpecMarkdown: prd, SeedAsDraft: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		atts, _ := store.ListNodeAttempts(ctx, created.Run.ID)
+		res, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+			RunID: created.Run.ID, NodeKey: "clarify", ExpectedAttemptID: atts[0].ID, ConfirmedACIDs: ids,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Task
+	}
+	count := func(task domain.Task) int {
+		n := 0
+		for _, ac := range task.Agreement.ACs {
+			if ac.Confirmed {
+				n++
+			}
+		}
+		return n
+	}
+	if n := count(confirmWith(nil)); n != 2 {
+		t.Fatalf("nil confirmedAcIds should confirm all, got %d", n)
+	}
+	if n := count(confirmWith([]string{})); n != 0 {
+		t.Fatalf("empty confirmedAcIds should confirm none, got %d", n)
+	}
+	if n := count(confirmWith([]string{"AC-1"})); n != 1 {
+		t.Fatalf("partial confirmedAcIds should confirm 1, got %d", n)
 	}
 }

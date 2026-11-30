@@ -1,40 +1,67 @@
 # 02 · 系统架构与代码复用蓝图
 
-> 原则：**长期可演进、极简可理解、能直接复用成熟代码就不从零重写，同时避免层层套外部 CLI 桥接。**  
+> 原则：**长期可演进、极简可理解、能直接复用成熟代码就不从零重写，同时避免层层套外部 CLI 桥接或维护双套重型前端。**  
 > 底层踩坑与 78 份历史调研实测反例收在 [empirical-evidence-digest.md](../research/empirical-evidence-digest.md)，编码遇到具体细节时按需查阅，不塞入主设计。
 
-## 1. 总体技术栈（单机起步，同一套代码平滑团队化）
+## 1. 总体 4 层彻底解耦架构（单向依赖，单机起步、平滑演进团队化）
 
-- **单二进制后端与内核**：Go（本地 HTTP/SSE 服务 + CLI + 内置 Gate MCP）。
-- **数据存储**：仓储接口抽象（`internal/repo`），单机阶段用纯 Go SQLite（单文件零运维），团队共享阶段直接切 PostgreSQL 实现，核心业务层不改写。
-- **前端工作台**：React + TypeScript + Vite（`web/`），构建产物通过 `go:embed` 嵌入同一个 Go 可执行文件，开箱即用。
+```text
+                    ┌──────────────────────────────────────────┐
+                    │     L1 · AgentPlatform Go 核心服务        │
+                    │  唯一事实源：Project / Task / 口径版本     │
+                    │ 研发流程(L1) × 阶段SOP(L2) / 资产 / 验收  │
+                    └────────────────────┬─────────────────────┘
+                                         │ （单向依赖，核心不感知上层壳）
+          ┌──────────────────────────────┼──────────────────────────────┐
+          │                              │                              │
+┌─────────▼──────────┐        ┌──────────▼──────────┐        ┌──────────▼──────────┐
+│ L2 · 浏览器 Portal │        │ L3 · 可插拔执行宿主 │        │ L4 · 可选外部壳与   │
+│ (web/, 必选主入口) │        │ (受控 Push 主干)    │        │ 开发工具(零侵入接入)│
+│ 零安装澄清/观测/   │        │ LocalCLIBackend     │        │ Worktree + Git 快照 │
+│ 纠偏/接手交还/验收 │        │ 轻量 runner/API/池  │        │ 人工接手辅助 MCP    │
+│ 不重造重型 IDE     │        │ 按需外部宿主(可选)  │        │ 任务链接            │
+└────────────────────┘        └─────────────────────┘        └─────────────────────┘
+```
 
-## 2. 代码与机制复用策略（不从零造轮子，也不堆桥接层）
+- **L1 · Go 核心服务（必选，唯一事实源）**：HTTP/SSE 服务 + CLI + 内置 Gate / Knowledge / Copilot MCP。需求、状态、研发流程（L1）、阶段 SOP（L2）、资产（知识库 / Agent 角色 / Skill）、交付回执、业务验收与用量统计全部收口在此，外部入口绝不持有第二份核心数据，**Go 核心领域严禁出现任何特定外部壳专有逻辑**。
+- **数据存储**：核心数据存入 PostgreSQL，由 `internal/repo/postgres` 实现仓储接口。Multica 插件的独立 ledger 使用 SQLite。
+- **L2 · 浏览器 Portal（`web/`，必选，全员统一零安装主入口）**：React + TypeScript + Vite，构建产物通过 `go:embed` 嵌入同一个 Go 二进制，开箱即用。覆盖需求方对话澄清、任务看板、实时过程观测、`implement` 中途纠偏、一等「我来接手 / 交还并重新送审」、平台配置/资产/统计管理与业务验收，不要求访问者本机安装 daemon。**明确不在 Web Portal 重造重型 IDE**（不造内嵌 PTY 终端、内嵌浏览器或手机模拟器）。
+- **L3 · 可插拔执行宿主（受控 Push 主干，`AgentBackend`）**：所有执行阶段内部 AI 步骤（`agent` / `review`）统一经由 `internal/runtime/backend.go` 的极薄接口受控调度（平台统一组装 SOP、Skill/Rule、Gate 门禁与可观测轨迹）：
+  - **单机起步（已落地）**：由自研轻量化 `LocalCLIBackend`（分层原生协议族：Stream-JSON / Codex App-Server / ACP v1）原生驱动本地多 CLI，零外部 runtime 模块依赖；
+  - **团队内网零公共 API Key 预算过渡期**：中心 Go 服务 + 成员本机极轻单文件 `agentplatform runner`（出站长连中心，复用成员本机已登录 CLI，零 Node / Docker / Electron 依赖）；
+  - **云端/公共预算期与扩展**：批下云端或公共 API Key 预算后，平级补充 `HTTP LLM API Backend`（承接无代码澄清/蒸馏/审查）或内网共享公共 `runner` / Docker 执行池；外部桌面壳宿主（如 Paseo Host）移出默认路线，仅在真实试点数据证明“离开开发机后跨机/手机实时接管同一运行中会话”为强卡点时再按需平级接入。
+- **L4 · 可选外部壳与开发工具（零侵入，仅经 3 个开放契约接入）**：
+  - **契约 1 · Worktree + Git 快照**：任何个人习惯的外部工具（IDE / Cursor / T3 Code / Paseo / 终端）均可直接在平台管理的同一 worktree 目录中修改代码，交还后由 Go 统一扫描含未提交改动并触发 `stale` 防漂移；
+  - **契约 2 · 开放任务上下文 MCP（严格定位为人工接手辅助）**：供研发在外部工具深改时查阅冻结 AC、方案与自主检索知识，**绝不以纯 Pull MCP 替代平台主 Workflow 编排与门禁**；
+  - **契约 3 · 任务链接与本地工具快捷打开**：在任务步骤旁提供 worktree 路径、任务回跳链接与一键打开本地工具入口。
+
+## 2. 代码与机制复用策略（不从零造轮子，也不做过重抽象）
 
 | 能力模块 | 策略 | 具体做法与依据 |
 |---|---|---|
-| **多宿主本地 CLI 执行层** | **直接复用 Go 代码** | 直接 `import github.com/multica-ai/multica/server/pkg/agent`（实测零数据库/HTTP 脏依赖，仅多 1 个 `go-shellwords` 间接依赖），开箱获得 27+ 本地 CLI（`codebuddy`、`codex`、`claude`、`qoder`、`cursor` 等）、零宿主机配置污染、临时 MCP 注入、流式事件、进程组清理与 `ResumeSessionID`。内部仅留不到百行的薄接口隔离（注：遵循 Multica License，限组织内部自用）。 |
-| **Git Worktree 与工作目录** | **复用成熟模式/代码** | 直接操作开发者本机目录或 `git worktree`；复用/借鉴 `multica`（`local_worktree.go` 冲突留现场、未提交改动保护）与 `LoopForge`（`internal/gitwork`）的成熟逻辑，不从零踩 Git 边缘坑。 |
-| **确定性编译/测试/Lint** | **直接复用各仓既有检查** | Checker 直接执行目标仓库已有的命令（如后端 Maven、前端 `node --test` / `oxlint` / `tsc -b`），只额外补齐各仓缺失的「增量 `git diff` 静态红线扫描」，不重复造构建与测试框架。 |
-| **内置 Gate MCP** | **吸收实测最稳原语** | 吸收 LoopForge 实测验证可靠的「内置 stdio MCP + 漏调同 Session 续跑追讨」机制，作为同二进制子命令随 `ExecOptions.McpConfig` 注入，替代不稳定的纯 Prompt JSON 协议。 |
-| **任务 / 流程 / 知识核心域** | **轻量化自主拥有** | 仅自研极薄的核心领域与编排内核（`domain / repo / workflow / knowledge`），解决单节点独立重试、口径版本防漂移（`stale`）、人工拍板与验收收口、知识前置强注入——不把核心状态绑死在外部工具私有表结构上。 |
-| **外部系统对接（Multica / 飞书 / Git）** | **可插拔标准接口，不长期套 CLI 桥接** | 核心系统可完全独立运行。外部工单与文档通过 `internal/adapter/` 隔离：过渡期按需提供极薄可选同步，长期直接对接标准 HTTP API / Webhook（GitLab/GitHub MR、飞书文档），**严禁把外部 CLI 协议渗入核心领域**。 |
+| **可插拔执行宿主层** | **薄接口 + 分层原生协议族** | 以极薄 `AgentBackend` 隔离执行宿主：当前由自研 `LocalCLIBackend` 采用三层分层原生协议族（Codex / Claude Code 保留官方原生 `app-server` / 双向 `stream-json`；CodeBuddy / Antigravity / Devin / OpenCode / Qoder 等提供官方原生 ACP 的 CLI 收口到共享 `ACP v1` 驱动；无官方 ACP 的 CLI 保留薄 `stream-json` 适配）直接驱动本地 CLI（零宿主机配置污染、临时 MCP 注入、流式事件与 `ResumeSessionID`，零外部 Go 模块依赖）；团队期优先复用同二进制 `agentplatform runner`、`HTTP LLM API Backend` 与 Docker 池，外部宿主仅按真实卡点按需扩展。 |
+| **Git Worktree 与工作目录** | **复用成熟保护模式** | 直接操作开发者本机目录或 `git worktree`，复用成熟保护逻辑（冲突留现场、含未提交改动快照与漂移检测），支持人工随时切到任意本地工具接手修改再交还重查，不从零踩 Git 边缘坑。 |
+| **项目检查与多子 SOP 编排（收口进阶段 SOP）** | **按 `(projectId, stageKey, sopKey)` 分层管理与声明式 DAG** | **取消独立的 `CheckerProfile` / `.agentplatform/checker.yaml` 与硬编码正则，也不将检查步伪装成宏观阶段**。`implement` 阶段支持维护多个「开发模板（子 SOP）」与可选终检门禁 `_final_gate`；`plan` 阶段基于只读源码研判与模板目录输出声明式 JSON `ExecutionPlan`（经过静态准入校验并在批准时冻结全部模板快照），由纯 Go `DAGStageExecutor` 协调调度每个工作包的 `DefaultSOPExecutor` 执行；不同工作包的同名步骤通过 `(activationId, planNodeId, stepKey)` 彻底隔离。 |
+| **内置 Gate MCP** | **吸收实测最稳原语 + 方案实时准入** | 沿用「内置 stdio MCP + 漏调同 Session 续跑追讨」机制，替代不稳定的纯 Prompt JSON 协议。`submit_plan_result` 支持加载 `--plan-catalog` 清单对 `execution_plan` 做实时静态准入校验（未知 `sopKey`、非法仓库、环依赖或越界循环直接退回让模型同会话自修）。单机阶段走本机临时文件回传；跨机接入内网 `agentplatform runner` 时演进为一次性 Token HTTP 回调，并同步承载 Agent 自主知识检索工具。 |
+| **任务 / 流程 / 知识核心域** | **轻量化自主拥有** | 自研极薄的核心领域与编排内核（`domain / repo / workflow / knowledge`），解决单节点独立重试、口径版本防漂移（`stale`）、人工拍板与验收收口、Agent 自主渐进知识检索与消费留痕——不把核心状态绑死在外部工具私有表结构上。 |
+| **外部系统对接（飞书 / Git 等）** | **可插拔标准接口** | 核心系统可完全独立运行。外部工单与文档通过 `internal/adapter/` 隔离，长期直接对接标准 HTTP API / Webhook，严禁把外部 CLI 协议渗入核心领域。 |
 
 ## 3. 代码目录结构（与当前骨架一致）
 
 ```text
 AgentPlatform/
-├── cmd/agentplatform/        # 单二进制入口：serve（本地服务+Web）、run（CLI）、gate-mcp（内置门禁）
+├── cmd/agentplatform/        # 单二进制入口：serve（核心服务+Web）、run（CLI）、gate-mcp、copilot-mcp、check（团队期扩展 runner 子命令）
 ├── internal/
-│   ├── domain/               # 核心模型：Project, Task, WorkflowTemplate, Run, NodeActivation, NodeAttempt, KnowledgeItem, DeliveryReceipt
-│   ├── repo/                 # 仓储接口 + sqlite 实现（预留 postgres 目录）
-│   ├── workflow/             # 编排引擎：顺序/条件推进、单节点重试、口径 stale 校验、HumanGate、SSE 事件
-│   ├── runtime/              # 模型别名解析、直接复用 multica/pkg/agent、Built-in Gate MCP、worktree 管理
-│   ├── checker/              # 分仓命令检查 + 增量 git diff 静态红线 + 交付回执汇总
-│   ├── knowledge/            # 前置强注入检索、ContextReceipt、交付后轻量蒸馏、TTL 与过期反馈
-│   ├── adapter/              # 可选外部系统适配器（不渗入核心模型）
+│   ├── domain/               # 核心模型：Project, Task, DeliveryFlow, StageSOP, WorkflowTemplate(兼容), Run, StageActivation, StepAttempt, DeliveryReceipt
+│   ├── repo/                 # 仓储接口与 PostgreSQL 实现（postgres/）
+│   ├── workflow/             # 两层编排引擎：L1 阶段推进/HumanGate/回执 + StageExecutor 契约 + L2 StageSOP 步骤循环/单步重试
+│   ├── runtime/              # 模型别名解析、可插拔 AgentBackend（LocalCLIBackend / 未来同二进制 runner·HTTP LLM API·按需外部宿主）、内置 MCP、worktree 管理
+│   ├── checker/              # 阶段 SOP 内 `check` 步骤的命令执行器与增量 git diff 快照采集
+│   ├── knowledge/            # Agent 自主渐进检索服务、知识消费回执（ContextReceipt）、交付后轻量蒸馏、TTL 与过期反馈
+│   ├── chat/                 # 平台 Copilot 对话服务与流式事件总线
+│   ├── adapter/              # 可选外部系统适配器与人工接手辅助契约（不渗入核心模型）
 │   └── httpapi/              # REST API + SSE 实时流 + go:embed 前端服务
-├── web/                      # React + TypeScript + Vite 极简工作台（3 个核心视图）
+├── web/                      # React + TypeScript + Vite 浏览器工作台（全员统一零安装主入口）
 └── docs/
     ├── architecture/         # 仅 3 份核心设计基线（北极星 / 架构复用 / 实现计划）
     ├── research/             # 试点盘点、上游实测、78 份历史调研避坑精华
@@ -43,22 +70,42 @@ AgentPlatform/
 
 ## 4. 核心设计边界（保持极简、不钻过度细节）
 
-### 4.1 三层执行模型（支撑单步重试 + 证据防漂移 + 后续并行）
+### 4.1 两层架构与动态工作包 DAG 编排模型（L1 强制四阶段 × L2 多子 SOP 分工计划）
 
-- **`Run`**：绑定一条 `Task`、冻结的流程模板快照与目标工作目录。新建 Task 默认继承 `Project` 配置的仓库、模板与模型别名，非研发角色仅填「项目 + 业务现象」即可发起。
-- **`NodeActivation`**：流程进入某节点的一次逻辑轮次（返工或后续并行分支各自产生独立记录，预留 `branchKey` 与独立目录路径）。
-- **`NodeAttempt`**：单次实际执行，记录本次绑定的 `(agreementVersion, headCommit)`、实际模型、临时覆盖提示、CLI `session_id`、流式日志、Gate 裁决与状态。
+从架构层严格拆分 **L1（强制四阶段研发流程）** 与 **L2（阶段内部 SOP × `ExecutionPlan` 工作包编排）**：
 
-由此自然具备四项核心能力：
-1. **单节点灵活重试**：支持「只重跑本节点」或「从本节点级联重跑」，重试时可临时换模型或补充提示，完整保留历史。
-2. **防旧证据撑新口径**：口径修改递增 `agreementVersion`，代码改动更新 `headCommit`；早于当前版本的旧检查与 `DeliveryReceipt` 保留可读但自动标为 `stale`，补齐最新证据后才放行验收。
-3. **显式业务验收收口**：审查后产出附带**可验版本与体验入口**的交付回执，验收人在同一 Task 点「通过」（进入非阻塞知识蒸馏）或「带理由退回返工」。
-4. **演进预留**：模型天然预留条件边（`skipped` 汇合）与多 worktree 并行扇出，等真实需求遇到瓶颈再打开，首期不做重型画布。
+```text
+Task（唯一业务主线）
+ └── Run（L1：冻结四阶段 DeliveryFlow + 拥有 Per-Repo 工作目录/worktree 清单）
+      └── StageActivation（L1：进入/返工某宏观阶段的一轮激活，冻结 StageSOP / ExecutionPlan / SubSOPSnapshots）
+           ├── StagePlanNode（L2 编排层：工作包 / 检查点 / forEach 展开项 / 终检门禁）
+           │    └── StepAttempt（L2 执行层：按 (activationId, planNodeId, stepKey) 隔离的具体步骤尝试）
+           └── (非 implement 阶段直接挂载 StepAttempt)
+```
+
+1. **L1 · 强制四阶段研发流程（`DeliveryFlow`）**：
+   - **强制主干与准入守卫**：所有新 Run 一律走 `clarify → plan → implement → accept` 四阶段全必经链（`CanSkip` 恒为 `false`，禁用跳过）；L1 对所有推进/直接执行/重试/返工/HumanGate 入口执行统一前置准入核验（未冻结口径不得进 `plan`，未跑通 `plan` 审查且未获人工批准不得进 `implement`）。历史遗留旧模板 Run 保持可读并按其冻结快照优雅收尾。
+   - **L1/L2 后端逻辑保留与前端收敛**：后端保留 `/api/flows` 与四阶段校验逻辑；前端配置页隐藏 L1 流程编辑器，直接以 4 个固定阶段 Tab 呈现核心 SOP 与蒸馏配置。
+2. **L2 · 多子 SOP 目录与 `ExecutionPlan` 声明式高级编排**：
+   - **`implement` 多模板目录**：`stage_sops` 按 `(project_id, stage_key, sop_key)` 存储（`sop_key='default'` 为默认模板，`_final_gate` 为可选项目级只读/检查终检门禁），支持配置 `whenToUse` 与默认 `targetRepo`。
+   - **不可绕过的 `plan` 产出冻结分工计划**：`plan` 阶段必须真实执行 `plan` SOP，不得由开发者直接提交或跳过；Agent 在感知开发模板目录与多仓列表后通过 `submit_plan_result` 提交 `execution_plan`（经过静态准入校验），人工批准时允许轻调并原子冻结 `ExecutionPlan + SubSOPSnapshots` 至 `implement` 激活记录。
+   - **高级编排原语（纯 Go 声明式 DAG + 无副作用表达式求值器）**：
+     - `needs`：显式节点依赖与上游产物摘要注入；
+     - `checkpoint`：工作包间人工检查点暂停（`waiting_human`）与信号恢复；
+     - `when` & `continueOnFailure`：条件路由与非阻塞节点失败控制；
+     - `forEach`：基于静态列表（含可选 item 级 `id`/`after[]` 子 DAG）或上游表达式动态展开子工作包并汇总 `.results`；
+     - 有界 `loop`：配 `backTo`、`while` 表达式与强制上限 `maxIterations`（1..10），禁止交叉嵌套重叠，每轮归档 `passes` 并在超限时明确报错 `loop_exhausted`。
+   - **单二进制并发与 Worktree 演化边界**：
+     - **同仓串行 vs 跨仓并发**：多工作包可按依赖批序运行；同仓多个写入工作包始终互斥串行在同一工作区，跨仓库（多 `Project.Repos`）工作包拥有各自的独立 per-repo `git worktree` 并按项目 `implementMaxParallel` 并发调度（支持 `StopRun` 统一根 Context 取消与子 worker 排空）。**同仓并行写入与自动合并冲突解决明确延后，不在当前范围。**
+     - **多仓聚合回执与联合防漂移**：`implement` 全部节点及可选 `_final_gate` 完成后统一聚合生成单份 `DeliveryReceipt` 并记录 `RepoSnapshots`（每个触达仓库的实时 git 快照）；`accept` 验收与工作区巡检逐仓校验快照一致性，封堵副仓静默修改漏洞。
+3. **两层之间的唯一薄契约（`StageExecutor`）与局部重试**：
+   - **工作包与单步精准重试**：失败工作包或其内部某步（如某个子包的 `check`）支持原地重跑或从此节点重跑；系统按 DAG 计算传递下游并精准标 `stale`，上游已完成与无关兄弟工作包直接复用已有成功结果。
+   - **防过度设计**：不引入外部脚本工作流运行时，不在 Web Portal 堆砌拖拽式节点连线画布，单工作包/单仓库任务界面完全隐藏多包与多仓控件。
 
 ### 4.2 模型别名、运行时与知识飞轮原则
 
 - **模型别名 4 级解析**：`单次重试覆盖 > 节点配置 > 项目别名 > 全局默认`，支持按节点一键切换强/快/异构审查模型。
-- **会话与用量诚实边界**：口径或注入知识更新时，在当轮指令中显式带入变更或新开会话（不依赖旧会话热重载磁盘文件）；蒸馏在独立会话运行，不污染编码会话；缺失的 Token/Credits 如实显示「未知」，不伪造为 `$0`。
-- **知识飞轮轻量化（触发式渐进披露，严禁开头全量盲灌）**：
-  - 分两阶段按需触发：澄清/方案阶段按需求关键词与标签轻查，编码/审查阶段按实际改动文件路径与模块补查；默认只注入命中条目（≤ 3 条、预算约 500 tokens）的 1 行行动提示与来源并留存 `ContextReceipt`，未命中时静音留空，正文由 Agent 通过内置 MCP（`search_knowledge` / `read_knowledge`）按需展开；
-  - 原始 PRD/文档直接引用，不强迫先转为知识条目；知识只维护清晰状态（有效 / 待复核 / 过期）与 `ttl_days`，执行中发现过时通过反馈自动退出默认提醒。
+- **零公共 API Key 预算起步与团队化演进**：`clarify` 节点通过 `NoCodeAccess` 在空沙箱隔离运行，不绑定代码仓也能完成多轮需求细化与冻结。单机阶段直接复用本机 CLI；团队内网部署且前期没有公共 API Key 预算时，由内网中心 Go 服务承载唯一事实源与 Web Portal，PM/业务验收人纯浏览器零安装使用（初期无代码澄清可借用在线试点 `runner` 算力），参与执行的研发通过 1 条命令接入单文件 `agentplatform runner` 复用个人已登录 CLI，由平台受控推送执行；待试点证明价值、批下云端或公共 API Key 预算后，在第 3 层平级增补 `HTTP LLM API Backend`（直连澄清/蒸馏/审查）或内网共享公共 `runner` / Docker 执行池，核心领域与编排层零重写。
+- **会话与用量诚实边界**：口径或关键约束更新时，在当轮指令中显式带入变更或新开会话（不依赖旧会话热重载磁盘文件）；人工中途纠偏或跨工具接手不依赖脆弱的跨工具 CLI Session 续跑，统一以「同一 worktree + 结构化任务上下文」为交接单元；蒸馏在独立会话运行，不污染编码会话；缺失的 Token/Credits 如实显示「未知」，不伪造为 `$0`。
+- **知识检索与回执**。知识零前置注入。Agent 完全通过内置 MCP 按需检索（`search_knowledge`）、展开全文（`read_knowledge`）和标记问题（`flag_knowledge`）。步骤尝试的 `ContextReceipt` 记录检索词与命中数、展开版本和标记原因。`knowledge_access_logs` 汇集工作流和对话助手的调用，供知识中心展示最近活动与零命中检索词。
+- **知识与规范**。团队和项目的生效知识供 Agent 自主参考。交付蒸馏或对话产生的候选经采纳后生效。需要强制执行时，由人显式提升为 Harness Rule 草稿，再到「规范与技能」审查、绑定与发布。原知识默认保持生效。

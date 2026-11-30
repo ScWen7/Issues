@@ -1,5 +1,6 @@
 .tmp/
 .agentplatform/
+.hvigor/
 *.db
 *.db-shm
 *.db-wal

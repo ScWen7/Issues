@@ -2,152 +2,141 @@ package knowledge_test
 
 import (
 	"context"
-	"fmt"
-	"strings"
+	"errors"
 	"testing"
 	"time"
 
-	"github.com/ScWen7/AgentPlatform/internal/bootstrap"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
-	"github.com/ScWen7/AgentPlatform/internal/repo/sqlite"
+	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 )
 
-func TestTriggeredProgressiveKnowledgeRecall(t *testing.T) {
+func TestKnowledgeLifecycleIsolationSearchAndExpiry(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
+	store := pgtest.Open(t)
 	svc := knowledge.NewService(store)
-	if err := bootstrap.EnsureDefaults(ctx, store, svc); err != nil {
-		t.Fatalf("seed defaults: %v", err)
-	}
-
-	// Positive 1: Paging / upstream symptom should hit upstream-sample ONLY, not CORS/WASM/Vite.
-	b1, err := svc.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
-		ProjectID: bootstrap.DefaultReportHubProjectID,
-		QueryText: "上游风火轮分页接口偶发返回 data 为空数组导致翻页报错",
-		NodeKey:   "clarify",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b1.Items) != 1 || b1.Items[0].ID != "rh-know-upstream-sample" {
-		t.Fatalf("expected only rh-know-upstream-sample to trigger, got %+v", b1.Items)
-	}
-	if strings.Contains(b1.PromptSection, "CORS") || strings.Contains(b1.PromptSection, "Vite") {
-		t.Fatalf("unrelated pitfalls leaked into prompt: %s", b1.PromptSection)
-	}
-
-	// Positive 2: Changed path in reporthub-table/package.json should trigger Vite 7.x compatibility.
-	b2, err := svc.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
-		ProjectID:    bootstrap.DefaultReportHubProjectID,
-		QueryText:    "升级前端构建依赖",
-		ChangedPaths: []string{"reportHub-manage/reporthub-table/package.json"},
-		NodeKey:      "implement",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundVite := false
-	for _, it := range b2.Items {
-		if it.ID == "rh-know-vite7" {
-			foundVite = true
-		}
-	}
-	if !foundVite {
-		t.Fatalf("expected rh-know-vite7 on reporthub-table/package.json change, got %+v", b2.Items)
-	}
-
-	// Negative: Unrelated typo task must inject ZERO items and produce empty prompt section!
-	bNeg, err := svc.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
-		ProjectID: bootstrap.DefaultReportHubProjectID,
-		QueryText: "修正登录按钮文案中的错别字",
-		NodeKey:   "clarify",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(bNeg.Items) != 0 || bNeg.PromptSection != "" {
-		t.Fatalf("expected 0 injected items for unrelated task, got %d: %s", len(bNeg.Items), bNeg.PromptSection)
-	}
-}
-
-func TestTriggeredInjectionRespectsItemAndRuneBudgetsAndTTL(t *testing.T) {
-	ctx := context.Background()
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-
 	now := time.Now().UTC()
-	if err := store.CreateProject(ctx, domain.Project{
-		ID:                "p1",
-		Name:              "Demo",
-		RepoPath:          "/tmp/demo",
-		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
-		DefaultModelAlias: "fast",
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := knowledge.NewService(store)
-	for i := 0; i < 8; i++ {
-		_, err := svc.CreateItem(ctx, domain.KnowledgeItem{
-			ProjectID:      "p1",
-			Kind:           domain.KnowledgeKindPitfall,
-			Tags:           []string{"paging"},
-			Title:          fmt.Sprintf("分页约束 #%d", i+1),
-			Content:        strings.Repeat("这是一段较长的经验说明内容用于验证上下文预算上限控制。", 12),
-			EvidenceAnchor: fmt.Sprintf("commit:%06d", i+1),
-		})
-		if err != nil {
+	for _, id := range []string{"p1", "p2"} {
+		if err := store.CreateProject(ctx, domain.Project{ID: id, Name: id, RepoPath: "/tmp/" + id, DefaultWorkflowID: domain.TemplateIDStandardDelivery, DefaultModelAlias: "fast", CreatedAt: now, UpdatedAt: now}); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	// Add one expired item and verify lazy expiration excludes it.
-	expiredAt := now.Add(-24 * time.Hour)
-	if err := store.CreateKnowledgeItem(ctx, domain.KnowledgeItem{
-		ID:        "expired-1",
-		ProjectID: "p1",
-		Kind:      domain.KnowledgeKindPitfall,
-		Tags:      []string{"paging"},
-		Title:     "已过期分页条目",
-		Content:   "过期内容",
-		Status:    domain.KnowledgeStatusActive,
-		TTLDays:   1,
-		ExpiresAt: &expiredAt,
-		Version:   1,
-		CreatedAt: now,
-		UpdatedAt: now,
-	}); err != nil {
+	makeItem := func(projectID, source string) domain.KnowledgeItem {
+		t.Helper()
+		item, err := svc.CreateItem(ctx, domain.KnowledgeItem{ProjectID: projectID, Kind: "architecture", Title: "分页接口", Content: "支持导出与跨域", SourceType: source})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	team := makeItem("", "human")
+	project := makeItem("p1", "human")
+	other := makeItem("p2", "human")
+	candidate := makeItem("p1", "distill")
+	if team.Kind != domain.KnowledgeKindTechnical || candidate.Status != domain.KnowledgeStatusCandidate {
+		t.Fatal("normalization or candidate policy failed")
+	}
+	for _, query := range []string{"分页", "导出", "跨域"} {
+		items, err := svc.SearchEffective(ctx, "p1", query, "", 20)
+		if err != nil || len(items) != 2 || items[0].ID != project.ID {
+			t.Fatalf("query %s: %+v %v", query, items, err)
+		}
+	}
+	if _, err := svc.ReadEffective(ctx, "p1", other.ID); !errors.Is(err, knowledge.ErrNotAccessible) {
+		t.Fatalf("cross project read: %v", err)
+	}
+	if _, err := svc.DeprecateItem(ctx, candidate.ID); !errors.Is(err, knowledge.ErrInvalidState) {
+		t.Fatalf("candidate deprecate: %v", err)
+	}
+	title := "分页接口修订"
+	adopted, err := svc.AdoptCandidate(ctx, candidate.ID, knowledge.Patch{Title: &title})
+	if err != nil || adopted.Version != 2 || adopted.ReviewedAt == nil {
+		t.Fatalf("adopt: %+v %v", adopted, err)
+	}
+	if _, err := svc.AdoptCandidate(ctx, candidate.ID); !errors.Is(err, knowledge.ErrInvalidState) {
+		t.Fatalf("repeated adopt: %v", err)
+	}
+	flagged, err := svc.ApplyFeedback(ctx, domain.KnowledgeFeedback{KnowledgeItemID: candidate.ID, Reason: "outdated", Detail: "接口已升级"})
+	if err != nil || flagged.Status != domain.KnowledgeStatusNeedsReview || flagged.FlagReason == "" {
+		t.Fatalf("feedback: %+v %v", flagged, err)
+	}
+	confirmed, err := svc.ConfirmReview(ctx, candidate.ID, knowledge.Patch{})
+	if err != nil || confirmed.NegativeFeedbackCount != 0 || confirmed.FlagReason != "" {
+		t.Fatalf("confirm: %+v %v", confirmed, err)
+	}
+	if _, err := svc.DeprecateItem(ctx, candidate.ID); err != nil {
 		t.Fatal(err)
 	}
-
-	bundle, err := svc.PrepareTriggeredInjection(ctx, knowledge.InjectionQuery{
-		ProjectID: "p1",
-		QueryText: "paging issue",
-		MaxItems:  3,
-		MaxRunes:  500,
-	})
-	if err != nil {
+	if _, err := svc.ReactivateItem(ctx, candidate.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(bundle.Items) > 3 {
-		t.Fatalf("expected <=3 items, got %d", len(bundle.Items))
+	rejected := makeItem("p1", "copilot")
+	if _, err := svc.RejectCandidate(ctx, rejected.ID, "重复"); err != nil {
+		t.Fatal(err)
 	}
-	if len([]rune(bundle.PromptSection)) > 500 {
-		t.Fatalf("expected prompt section <=500 runes, got %d", len([]rune(bundle.PromptSection)))
+	if _, err := svc.ReactivateItem(ctx, rejected.ID); err != nil {
+		t.Fatal(err)
 	}
-	expiredItem, _ := store.GetKnowledgeItem(ctx, "expired-1")
-	if expiredItem.Status != domain.KnowledgeStatusNeedsReview {
-		t.Fatalf("expected expired item lazily marked needs_review, got %s", expiredItem.Status)
+	expired := now.Add(-time.Hour)
+	team.ExpiresAt = &expired
+	if err := store.UpdateKnowledgeItem(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReadEffective(ctx, "p1", team.ID); !errors.Is(err, knowledge.ErrNotAccessible) {
+		t.Fatalf("expired read: %v", err)
+	}
+	stored, err := store.GetKnowledgeItem(ctx, team.ID)
+	if err != nil || stored.Status != domain.KnowledgeStatusNeedsReview || stored.FlagReason != "超过有效期，待人工复核" {
+		t.Fatalf("lazy expiry: %+v %v", stored, err)
+	}
+	project.ExpiresAt = &expired
+	if err := store.UpdateKnowledgeItem(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EffectiveItems(ctx, "p1"); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ = store.GetKnowledgeItem(ctx, project.ID)
+	if stored.Status != domain.KnowledgeStatusNeedsReview {
+		t.Fatal("effective list did not expire item")
+	}
+	concurrent := makeItem("p1", "human")
+	const feedbackCount = 8
+	start := make(chan struct{})
+	results := make(chan error, feedbackCount)
+	for i := 0; i < feedbackCount; i++ {
+		go func() {
+			<-start
+			_, err := svc.ApplyFeedback(ctx, domain.KnowledgeFeedback{KnowledgeItemID: concurrent.ID, Reason: "irrelevant"})
+			results <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < feedbackCount; i++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err = store.GetKnowledgeItem(ctx, concurrent.ID)
+	if err != nil || stored.NegativeFeedbackCount != feedbackCount || stored.Status != domain.KnowledgeStatusNeedsReview {
+		t.Fatalf("concurrent feedback lost updates: %+v %v", stored, err)
+	}
+
+}
+
+func TestChineseQuestionSearch(t *testing.T) {
+	const title = "CORS 职责由 nginx 统一处理"
+	items := []domain.KnowledgeItem{
+		{ID: "cors", Title: title, Status: domain.KnowledgeStatusActive, Tags: []string{"跨域"}},
+		{ID: "other", Title: "版本管理", Content: "处理跨域问题", Status: domain.KnowledgeStatusActive},
+	}
+	for _, query := range []string{"跨域", "如何处理跨域问题", "如何配置 NGINX"} {
+		got := knowledge.SearchCatalog(items, "", query, "", 10)
+		if len(got) == 0 || got[0].Title != title || (query != "跨域" && len(got) != 1) {
+			t.Errorf("query %q: %+v", query, got)
+		}
+	}
+	if got := knowledge.SearchCatalog(items, "", "如何处理请假问题", "", 10); len(got) != 0 {
+		t.Errorf("unrelated question: %+v", got)
 	}
 }

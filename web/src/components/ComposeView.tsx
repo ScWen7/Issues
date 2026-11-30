@@ -1,15 +1,15 @@
 import { FormEvent, KeyboardEvent, useEffect, useState } from 'react'
 import type { Project, WorkflowTemplate } from '../types'
-import { IconSend, IconSparkles } from './Icons'
-
-type StartMode = 'product' | 'tech'
+import { IconSend, IconShield, IconSparkles, IconTerminal, IconWorkflow } from './Icons'
 
 interface ComposeViewProps {
   project?: Project
   workflows: WorkflowTemplate[]
+  preselectedWorkflowId?: string
   activeKnowledgeCount: number
   submitting: boolean
   onOpenKnowledge: () => void
+  onOpenWorkflows: () => void
   onSubmit: (input: {
     businessSymptom: string
     clarifyModelAlias: string
@@ -19,65 +19,50 @@ interface ComposeViewProps {
   }) => Promise<void>
 }
 
-const PRODUCT_EXAMPLES = [
-  '运营人员查看月度报表列表时，经常遇到翻页报错或空白页；希望列表在无数据或异常时有清晰提示，不影响筛选和导出',
-  '大报表导出耗时较长，业务同学点击后不知道是否在导出中，希望能看到进度提示且不阻塞继续看其他报表',
+const EXAMPLES = [
+  '运营人员查看月度报表列表时，遇到上游返回空数组翻页报错；希望安全兼容空数组并给出明确空态提示，不影响筛选和导出',
+  'reportHub-api 分页查询遇到上游 data 返回空数组时反序列化异常，需在独立 worktree 中最小修复并补齐边界单测',
 ]
-
-const TECH_EXAMPLES = [
-  'reportHub-api 分页查询遇到上游 data 返回空数组时反序列化异常，需核对现有封装层并补充边界单测',
-  'reporthub-table 新增空态组件并补齐 node --test 单测覆盖',
-]
-
-const START_MODE_STORAGE_KEY = 'agentplatform.compose.startMode'
 
 export function ComposeView({
   project,
   workflows,
+  preselectedWorkflowId,
   activeKnowledgeCount,
   submitting,
   onOpenKnowledge,
+  onOpenWorkflows,
   onSubmit,
 }: ComposeViewProps) {
-  const [startMode, setStartMode] = useState<StartMode>(() => {
-    try {
-      return window.localStorage.getItem(START_MODE_STORAGE_KEY) === 'tech' ? 'tech' : 'product'
-    } catch {
-      return 'product'
-    }
-  })
-
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState<string>('')
   const [symptom, setSymptom] = useState('')
-  const [modelAlias, setModelAlias] = useState('strong')
-  const [techWorkflowId, setTechWorkflowId] = useState<'tech-plan' | 'quick-fix'>('tech-plan')
+  const [modelAlias, setModelAlias] = useState('fast')
   const [workspaceOverride, setWorkspaceOverride] = useState('')
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(START_MODE_STORAGE_KEY, startMode)
-    } catch {
-      // Ignore storage failures.
+    if (preselectedWorkflowId && workflows.some((w) => w.id === preselectedWorkflowId)) {
+      setSelectedWorkflowId(preselectedWorkflowId)
+      return
     }
-  }, [startMode])
+    if (!selectedWorkflowId && workflows.length > 0) {
+      const defId = project?.defaultWorkflowId
+      const found = workflows.find((w) => w.id === defId) ?? workflows[0]
+      setSelectedWorkflowId(found.id)
+    }
+  }, [preselectedWorkflowId, project?.defaultWorkflowId, workflows])
 
-  const techTemplates = workflows.filter((w) => w.id === 'tech-plan' || w.id === 'quick-fix')
+  const activeWorkflow = workflows.find((w) => w.id === selectedWorkflowId) ?? workflows[0]
+  const entryNode = activeWorkflow?.nodes[0]
+  const isTechEntry = entryNode && entryNode.kind !== 'clarify'
 
   async function submitNow() {
     if (!project || !symptom.trim() || submitting) return
-    if (startMode === 'product') {
-      await onSubmit({
-        businessSymptom: symptom.trim(),
-        clarifyModelAlias: 'fast',
-        workflowTemplateId: 'standard-delivery',
-      })
-    } else {
-      await onSubmit({
-        businessSymptom: symptom.trim(),
-        clarifyModelAlias: modelAlias,
-        workflowTemplateId: techWorkflowId,
-        workspacePath: workspaceOverride.trim() || undefined,
-      })
-    }
+    await onSubmit({
+      businessSymptom: symptom.trim(),
+      clarifyModelAlias: isTechEntry ? modelAlias : 'fast',
+      workflowTemplateId: activeWorkflow?.id,
+      workspacePath: workspaceOverride.trim() || undefined,
+    })
     setSymptom('')
   }
 
@@ -93,60 +78,67 @@ export function ComposeView({
     }
   }
 
-  const examples = startMode === 'product' ? PRODUCT_EXAMPLES : TECH_EXAMPLES
-  const primaryBtnLabel = submitting
-    ? '正在启动…'
-    : startMode === 'product'
-      ? '开始梳理需求'
-      : techWorkflowId === 'quick-fix'
-        ? '开始快速修复'
-        : '读代码出方案'
-
   return (
     <div className="compose-shell">
       <div className="compose-box">
-        {/* Two-segment entry switch (remembers last choice) */}
-        <div className="mode-switch" role="tablist" aria-label="发起起点">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={startMode === 'product'}
-            className={`mode-switch-btn ${startMode === 'product' ? 'active' : ''}`}
-            onClick={() => setStartMode('product')}
-          >
-            从需求聊起
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={startMode === 'tech'}
-            className={`mode-switch-btn ${startMode === 'tech' ? 'active' : ''}`}
-            onClick={() => setStartMode('tech')}
-          >
-            直接技术任务
+        <div className="compose-sop-bar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <IconWorkflow size={15} style={{ color: 'var(--accent)' }} />
+            <span style={{ fontSize: 12.5, fontWeight: 600 }}>执行 SOP：</span>
+            <select
+              className="select-pill"
+              aria-label="选择执行的 SOP 流程"
+              value={activeWorkflow?.id ?? ''}
+              onChange={(e) => setSelectedWorkflowId(e.target.value)}
+            >
+              {workflows.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.name}
+                  {project?.defaultWorkflowId === w.id ? '（默认）' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button type="button" className="link-btn" style={{ fontSize: 12 }} onClick={onOpenWorkflows}>
+            编排 / 管理 SOP ↗
           </button>
         </div>
 
+        {/* Live SOP Flow Preview */}
+        {activeWorkflow && (
+          <div className="sop-mini-chain" style={{ marginBottom: 14 }}>
+            {activeWorkflow.nodes.map((n, idx) => {
+              const cat = n.kind === 'check' ? 'check' : n.kind === 'accept' ? 'human' : 'ai'
+              return (
+                <span key={n.key} className="sop-mini-chain-item">
+                  {idx > 0 && <span className="sop-mini-arrow">→</span>}
+                  <span className={`sop-mini-node kind-${cat}`}>
+                    {n.kind === 'check' && <IconTerminal size={11} />}
+                    {n.kind === 'accept' && <IconShield size={11} />}
+                    <span>{n.name}</span>
+                  </span>
+                </span>
+              )
+            })}
+          </div>
+        )}
+
         <h1 className="compose-heading">
-          {startMode === 'product'
-            ? '先聊清用户故事和功能边界，再进入技术实现'
-            : '直接读源码分析技术边界，产出可执行方案'}
+          {isTechEntry
+            ? `直接进入「${entryNode?.name ?? '技术阶段'}」，按 SOP 确定性推进`
+            : '发起一条受控 SOP 需求，每一步状态清晰可回溯'}
         </h1>
 
         <div className="compose-context">
           {project ? (
             <>
               <span className="pill">{project.name}</span>
-              {startMode === 'product' ? (
-                <span>纯业务多轮对齐（不涉及源码，随时可确认定稿）</span>
-              ) : (
-                <span>
-                  代码目录：{workspaceOverride.trim() || project.repoPath || '尚未绑定，请在下方填写'}
-                </span>
-              )}
+              <span>代码目录：{workspaceOverride.trim() || project.repoPath || '暂未绑定'}</span>
+              <span>·</span>
+              <span>默认独立 Git Worktree 隔离</span>
               <span>·</span>
               <button type="button" className="link-btn" onClick={onOpenKnowledge}>
-                项目经验（{activeKnowledgeCount} 条）
+                知识飞轮 ({activeKnowledgeCount})
               </button>
             </>
           ) : (
@@ -161,38 +153,19 @@ export function ComposeView({
             onChange={(e) => setSymptom(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={
-              startMode === 'product'
-                ? '说说你遇到的业务问题、目标用户想达成什么效果…（支持多轮对话慢慢聊清，Cmd/Ctrl + Enter 发送）'
-                : '描述明确的技术需求或 Bug 现场，AI 将直接读取仓库源码分析技术边界…（Cmd/Ctrl + Enter 发送）'
+              isTechEntry
+                ? '描述明确的技术需求、Bug 现象或改造范围，系统将按所选 SOP 依次执行并在独立 Worktree 中跑确定性检查…（Cmd/Ctrl + Enter 发送）'
+                : '描述你遇到的业务问题、目标用户与预期效果…（先多轮对齐草案，一键冻结后自动进入技术方案与编码检查，Cmd/Ctrl + Enter 发送）'
             }
             required
           />
 
-          {startMode === 'tech' && (
+          {isTechEntry && (
             <div className="composer-advanced">
               <div>
-                <label className="field-label" style={{ marginTop: 0 }}>任务起点</label>
-                <select
-                  className="field-select"
-                  value={techWorkflowId}
-                  onChange={(e) => setTechWorkflowId(e.target.value as 'tech-plan' | 'quick-fix')}
-                >
-                  {techTemplates.length > 0 ? (
-                    techTemplates.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.name}
-                      </option>
-                    ))
-                  ) : (
-                    <>
-                      <option value="tech-plan">读源码出技术方案 → 编码自检 → 审查验收</option>
-                      <option value="quick-fix">轻量快速修复（直接编码自检 → 审查验收）</option>
-                    </>
-                  )}
-                </select>
-              </div>
-              <div>
-                <label className="field-label" style={{ marginTop: 0 }}>代码仓库目录</label>
+                <label className="field-label" style={{ marginTop: 0 }}>
+                  代码仓库目录（可选覆盖）
+                </label>
                 <input
                   className="field-input"
                   value={workspaceOverride}
@@ -200,15 +173,12 @@ export function ComposeView({
                   placeholder={project?.repoPath || '输入本机代码仓绝对路径'}
                 />
               </div>
-            </div>
-          )}
-
-          <div className="composer-footer">
-            <div className="composer-controls">
-              {startMode === 'tech' ? (
+              <div>
+                <label className="field-label" style={{ marginTop: 0 }}>
+                  首节点模型
+                </label>
                 <select
-                  className="select-pill"
-                  aria-label="选择技术模型"
+                  className="field-select"
                   value={modelAlias}
                   onChange={(e) => setModelAlias(e.target.value)}
                 >
@@ -216,25 +186,24 @@ export function ComposeView({
                   <option value="fast">CodeBuddy · glm-5.3-flash (快)</option>
                   <option value="codex-clarify">Codex · 只读分析</option>
                 </select>
-              ) : (
-                <span className="muted" style={{ fontSize: 12 }}>
-                  像聊天一样来回聊清需求，右侧实时同步文档草案
-                </span>
-              )}
+              </div>
+            </div>
+          )}
+
+          <div className="composer-footer">
+            <div className="composer-controls">
+              <span className="muted" style={{ fontSize: 12 }}>
+                起点节点：<strong>{entryNode?.name ?? '产品需求梳理'}</strong> · 编码阶段自动派生独立 Worktree
+              </span>
             </div>
 
             <button
               type="submit"
               className="btn primary"
-              disabled={
-                !project ||
-                !symptom.trim() ||
-                submitting ||
-                (startMode === 'tech' && !(workspaceOverride.trim() || project.repoPath))
-              }
+              disabled={!project || !symptom.trim() || submitting}
             >
               <IconSend size={14} />
-              <span>{primaryBtnLabel}</span>
+              <span>{submitting ? '正在启动 SOP…' : `启动「${entryNode?.name ?? '需求梳理'}」`}</span>
             </button>
           </div>
         </form>
@@ -242,13 +211,9 @@ export function ComposeView({
         <div className="example-chips">
           <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <IconSparkles size={13} />
-            <span>
-              {startMode === 'product'
-                ? '点击填入业务场景示例：'
-                : '点击填入技术任务示例：'}
-            </span>
+            <span>快速填入示例：</span>
           </div>
-          {examples.map((ex, idx) => (
+          {EXAMPLES.map((ex, idx) => (
             <button
               key={idx}
               type="button"

@@ -1,22 +1,19 @@
-package sqlite_test
+package postgres_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
-	"github.com/ScWen7/AgentPlatform/internal/repo/sqlite"
+	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 )
 
 func TestStoreFullLifecycle(t *testing.T) {
 	ctx := context.Background()
-	store, err := sqlite.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	defer store.Close()
+	store := pgtest.Open(t)
 
 	// Built-in templates seeded automatically.
 	tpls, err := store.ListWorkflowTemplates(ctx)
@@ -136,7 +133,6 @@ func TestStoreFullLifecycle(t *testing.T) {
 	kItem := domain.KnowledgeItem{
 		ID:             "know-1",
 		ProjectID:      proj.ID,
-		Repo:           "reportHub-api",
 		Tags:           []string{"cors", "nginx"},
 		Kind:           domain.KnowledgeKindPitfall,
 		Title:          "CORS 由 nginx 统一处理",
@@ -191,5 +187,42 @@ func TestStoreFullLifecycle(t *testing.T) {
 	bps, err := store.ListBreakpointEvents(ctx, task.ID)
 	if err != nil || len(bps) != 1 {
 		t.Fatalf("list breakpoints mismatch: %+v err=%v", bps, err)
+	}
+}
+
+func TestDistillSourceBackfill(t *testing.T) {
+	ctx := context.Background()
+	store := pgtest.Open(t)
+	now := time.Now().UTC()
+	if err := store.CreateProject(ctx, domain.Project{ID: "project", Name: "project", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTask(ctx, domain.Task{ID: "task", ProjectID: "project", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRun(ctx, domain.Run{ID: "run", ProjectID: "project", TaskID: "task", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateNodeActivation(ctx, domain.NodeActivation{ID: "activation", RunID: "run", NodeKey: "distill", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, artifacts := range []string{`not JSON "candidateIds"`, `[]`, `{"candidateIds":{}}`, `{"candidateIds":["candidate",{},null]}`} {
+		err := store.CreateNodeAttempt(ctx, domain.NodeAttempt{ID: fmt.Sprint(i), ActivationID: "activation", TaskID: "task", RunID: "run", NodeKey: "distill", Status: domain.NodeStatusSucceeded, ArtifactsJSON: artifacts, StartedAt: time.Now().UTC()})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.CreateKnowledgeItem(ctx, domain.KnowledgeItem{ID: "candidate", Kind: domain.KnowledgeKindPitfall, Status: domain.KnowledgeStatusCandidate, Title: "candidate", Content: "content", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		item, err := store.GetKnowledgeItem(ctx, "candidate")
+		if err != nil || item.SourceTaskID != "task" || item.SourceRunID != "run" || item.SourceType != "distill" {
+			t.Fatalf("backfill %+v: %v", item, err)
+		}
 	}
 }

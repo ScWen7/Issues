@@ -1,0 +1,229 @@
+{
+  "manifest_version": 1,
+  "key": "com.agentplatform.governance",
+  "name": "AgentPlatform 研发治理",
+  "version": "0.3.0",
+  "description": "Multica 原生研发治理插件：显式阶段 SOP 与检查点自证、零输入一键冻结推进、独立确定性检查门禁、一单一隔离 Worktree 与团队知识飞轮。",
+  "author": { "name": "AgentPlatform Team" },
+  "scopes": [
+    "issues:read",
+    "issues:write",
+    "comments:read",
+    "comments:write",
+    "storage:workspace",
+    "net:127.0.0.1"
+  ],
+  "contributes": {
+    "surfaces": [
+      {
+        "key": "governance_panel",
+        "type": "issue_panel",
+        "name": "研发治理",
+        "entry": "ui/panel.js"
+      },
+      {
+        "key": "governance_modal",
+        "type": "modal",
+        "name": "研发治理 · SOP / 版本 / 检查与知识",
+        "entry": "ui/modal.js"
+      }
+    ],
+    "hooks": [
+      {
+        "key": "get_governance_status",
+        "name": "查询研发治理状态与专属 Worktree",
+        "description": "读取本工单的当前阶段 SOP、待冻结草案、已冻结 PRD/方案版本、专属隔离 repo_path、确定性检查报告与知识飞轮状态。",
+        "triggers": ["ui", "agent", "manual"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/get_governance_status" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string", "description": "Multica issue UUID" }
+          }
+        }
+      },
+      {
+        "key": "get_stage_sop",
+        "name": "拉取当前阶段 SOP 与防踩坑知识",
+        "description": "按阶段读取生效 SOP 规则与逐条检查点、专属隔离 Worktree 路径、已冻结 PRD/技术方案正文及按需命中的历史避坑知识。",
+        "triggers": ["ui", "agent"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/get_stage_sop" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "stage": { "type": "string", "description": "clarify | tech_plan | coding | auto_check" }
+          }
+        }
+      },
+      {
+        "key": "set_stage_sop",
+        "name": "切换阶段 SOP",
+        "description": "为指定自动化阶段切换本工单要执行的 SOP 模板。",
+        "triggers": ["ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/set_stage_sop" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "stage": { "type": "string" },
+            "sop_id": { "type": "string" }
+          },
+          "required": ["stage", "sop_id"]
+        }
+      },
+      {
+        "key": "submit_draft",
+        "name": "提交 PRD / 技术方案草案与 SOP 检查点证据",
+        "description": "Agent 完成需求澄清或技术方案后，调用此工具提交完整 Markdown 草案正文与逐条 SOP 检查点自证证据，供人工在右侧面板一键零输入冻结。",
+        "triggers": ["agent", "ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/submit_draft" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "artifact_type": { "type": "string", "description": "prd | tech_plan" },
+            "summary": { "type": "string", "description": "一句话摘要" },
+            "content": { "type": "string", "description": "完整 Markdown 草案正文" },
+            "stage": { "type": "string", "description": "clarify | tech_plan | coding" },
+            "checklist_evidence": {
+              "type": "array",
+              "description": "逐条 SOP 检查点的具体执行证据",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "item": { "type": "string" },
+                  "evidenced": { "type": "boolean" },
+                  "evidence": { "type": "string" }
+                }
+              }
+            }
+          },
+          "required": ["artifact_type", "content"]
+        }
+      },
+      {
+        "key": "freeze_artifact",
+        "name": "冻结 PRD 或技术方案版本并推进下阶段",
+        "description": "无需手工填写正文，自动锁定当前最新草案冻结为不可变版本并自动推进工作流到下一阶段；若为修订新版，自动使旧回执失效。",
+        "triggers": ["ui", "agent"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/freeze_artifact" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "artifact_type": { "type": "string", "description": "prd | tech_plan" },
+            "summary": { "type": "string" },
+            "content": { "type": "string" },
+            "note": { "type": "string" },
+            "expected_draft_hash": { "type": "string" },
+            "advance": { "type": "boolean", "description": "是否冻结后自动流转下一阶段，默认 true" }
+          },
+          "required": ["artifact_type"]
+        }
+      },
+      {
+        "key": "trigger_verification",
+        "name": "重新运行确定性检查",
+        "description": "针对当前工单专属隔离 Worktree 立即执行确定性检查（增量红线扫描与仓库定向单测）。",
+        "triggers": ["ui", "manual"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/trigger_verification" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" }
+          }
+        }
+      },
+      {
+        "key": "return_to_coding",
+        "name": "退回编码修复或需求澄清",
+        "description": "人工查看确定性检查失败原因或方案问题后，显式退回至编码交付或需求澄清阶段并唤醒对应 Agent。",
+        "triggers": ["ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/return_to_coding" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "target_stage": { "type": "string", "description": "coding | clarify" },
+            "reason": { "type": "string" }
+          }
+        }
+      },
+      {
+        "key": "decide_acceptance",
+        "name": "人工业务验收拍板",
+        "description": "在人工验收阶段确认通过并自动关单（解锁 done 硬门禁），或附理由退回编码返工并沉淀知识候选。",
+        "triggers": ["ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/decide_acceptance" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "issue_id": { "type": "string" },
+            "outcome": { "type": "string", "description": "accepted | rejected" },
+            "reason": { "type": "string" },
+            "advance": { "type": "boolean" }
+          },
+          "required": ["outcome"]
+        }
+      },
+      {
+        "key": "search_knowledge",
+        "name": "检索团队知识库",
+        "description": "按关键词检索团队架构事实、接口约束与历史踩坑经验。",
+        "triggers": ["agent", "ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/search_knowledge" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "query": { "type": "string" }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "key": "manage_knowledge",
+        "name": "审核与管理团队知识飞轮",
+        "description": "在 Multica 弹窗内直接采纳、忽略待审核知识候选或新增经验条目。",
+        "triggers": ["ui"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/manage_knowledge" },
+        "timeout_ms": 15000,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "action": { "type": "string", "description": "list | adopt | dismiss | create" },
+            "item_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "title": { "type": "string" },
+            "content": { "type": "string" }
+          }
+        }
+      },
+      {
+        "key": "on_issue_status_changed",
+        "name": "确定性检查阶段进入监听",
+        "description": "仅当工单进入显式「确定性检查」(auto_check) 列时幂等触发确定性检查；通过自动推进至「人工验收」，失败停留当前列等待人工查看并决定退回。",
+        "triggers": ["event"],
+        "events": ["issue.status_changed"],
+        "transport": { "type": "http", "url": "https://127.0.0.1:18788/hooks/on_issue_status_changed" },
+        "timeout_ms": 15000
+      }
+    ],
+    "resources": [
+      {
+        "key": "agentplatform-governance",
+        "type": "skill",
+        "entry": "skills/agentplatform-governance/SKILL.md"
+      }
+    ]
+  }
+}

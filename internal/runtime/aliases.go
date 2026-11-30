@@ -15,6 +15,22 @@ type AliasConfig struct {
 	Aliases      map[string]domain.ModelSpec `yaml:"aliases" json:"aliases"`
 }
 
+// Clone returns a deep copy of AliasConfig safe for concurrent readers/writers.
+func (c AliasConfig) Clone() AliasConfig {
+	out := AliasConfig{
+		DefaultAlias: c.DefaultAlias,
+		Aliases:      make(map[string]domain.ModelSpec, len(c.Aliases)),
+	}
+	for k, v := range c.Aliases {
+		cp := v
+		if len(v.ExtraArgs) > 0 {
+			cp.ExtraArgs = append([]string(nil), v.ExtraArgs...)
+		}
+		out.Aliases[k] = cp
+	}
+	return out
+}
+
 // DefaultAliasConfig returns sensible local-first defaults (heterogeneous implementer vs reviewer).
 func DefaultAliasConfig() AliasConfig {
 	return AliasConfig{

@@ -25,6 +25,7 @@ const (
 	NodeStatusPending      NodeStatus = "pending"
 	NodeStatusRunning      NodeStatus = "running"
 	NodeStatusWaitingHuman NodeStatus = "waiting_human"
+	NodeStatusBlocked      NodeStatus = "blocked"
 	NodeStatusSucceeded    NodeStatus = "succeeded"
 	NodeStatusFailed       NodeStatus = "failed"
 	NodeStatusSkipped      NodeStatus = "skipped"
@@ -35,37 +36,72 @@ func (s NodeStatus) IsConverged() bool {
 	return s == NodeStatusSucceeded || s == NodeStatusSkipped
 }
 
-// Run is a managed execution of a Task using a frozen WorkflowTemplate snapshot.
-type Run struct {
-	ID                 string               `json:"id"`
-	TaskID             string               `json:"taskId"`
-	ProjectID          string               `json:"projectId"`
-	WorkflowTemplateID string               `json:"workflowTemplateId"`
-	TemplateSnapshot   WorkflowTemplate     `json:"templateSnapshot"`
-	WorkspacePath      string               `json:"workspacePath"`
-	WorktreeBranch     string               `json:"worktreeBranch,omitempty"`
-	BaseCommit         string               `json:"baseCommit,omitempty"`
-	CurrentHeadCommit  string               `json:"currentHeadCommit,omitempty"`
-	ModelOverrides     map[string]ModelSpec `json:"modelOverrides,omitempty"`
-	Status             RunStatus            `json:"status"`
-	CreatedAt          time.Time            `json:"createdAt"`
-	UpdatedAt          time.Time            `json:"updatedAt"`
-	CompletedAt        *time.Time           `json:"completedAt,omitempty"`
+// RepoWorkspace records the isolated execution workspace & commit baseline for one repository in a Run.
+type RepoWorkspace struct {
+	RepoKey       string `json:"repoKey"`
+	RepoPath      string `json:"repoPath"`
+	WorkspacePath string `json:"workspacePath"`
+	Branch        string `json:"branch,omitempty"`
+	BaseCommit    string `json:"baseCommit,omitempty"`
+	HeadCommit    string `json:"headCommit,omitempty"`
 }
 
-// NodeActivation is one logical activation of a node in a Run.
-// BranchKey and WorkspacePath natively support M2 multi-worktree dynamic fan-out.
+// Run is a managed execution of a Task using a frozen L1 DeliveryFlow snapshot (and legacy TemplateSnapshot fallback).
+type Run struct {
+	ID                 string                   `json:"id"`
+	TaskID             string                   `json:"taskId"`
+	ProjectID          string                   `json:"projectId"`
+	WorkflowTemplateID string                   `json:"workflowTemplateId"`
+	TemplateSnapshot   WorkflowTemplate         `json:"templateSnapshot"`
+	FlowSnapshot       *DeliveryFlow            `json:"flowSnapshot,omitempty"`
+	WorkspacePath      string                   `json:"workspacePath"`
+	RepoWorkspaces     map[string]RepoWorkspace `json:"repoWorkspaces,omitempty"`
+	WorktreeBranch     string                   `json:"worktreeBranch,omitempty"`
+	BaseCommit         string                   `json:"baseCommit,omitempty"`
+	CurrentHeadCommit  string                   `json:"currentHeadCommit,omitempty"`
+	ModelOverrides     map[string]ModelSpec     `json:"modelOverrides,omitempty"`
+	Status             RunStatus                `json:"status"`
+	CreatedAt          time.Time                `json:"createdAt"`
+	UpdatedAt          time.Time                `json:"updatedAt"`
+	CompletedAt        *time.Time               `json:"completedAt,omitempty"`
+}
+
+// EffectiveFlow returns the frozen L1 DeliveryFlow for this Run, falling back to
+// projecting TemplateSnapshot for historical Runs created before FlowSnapshot existed.
+func (r Run) EffectiveFlow() DeliveryFlow {
+	if r.FlowSnapshot != nil && len(r.FlowSnapshot.Stages) > 0 {
+		return *r.FlowSnapshot
+	}
+	return DeliveryFlowFromTemplate(r.TemplateSnapshot)
+}
+
+// NodeActivation is one logical activation of a Layer-1 macro stage in a Run.
+// It freezes the resolved StageSOP snapshot (and any implement ExecutionPlan / sub-SOP snapshots)
+// when the stage is entered or reworked.
 type NodeActivation struct {
-	ID            string     `json:"id"`
-	RunID         string     `json:"runId"`
-	NodeKey       string     `json:"nodeKey"`
-	BranchKey     string     `json:"branchKey"`
-	WorkspacePath string     `json:"workspacePath,omitempty"`
-	Round         int        `json:"round"`
-	Status        NodeStatus `json:"status"`
-	TriggeredBy   string     `json:"triggeredBy"` // initial | edge | rework | retry_single | replay_from | acceptance_reject
-	CreatedAt     time.Time  `json:"createdAt"`
-	UpdatedAt     time.Time  `json:"updatedAt"`
+	ID              string              `json:"id"`
+	RunID           string              `json:"runId"`
+	NodeKey         string              `json:"nodeKey"`
+	StageKey        StageKey            `json:"stageKey,omitempty"`
+	SOPSnapshot     *StageSOP           `json:"sopSnapshot,omitempty"`
+	ExecutionPlan   *ExecutionPlan      `json:"executionPlan,omitempty"`
+	SubSOPSnapshots map[string]StageSOP `json:"subSopSnapshots,omitempty"`
+	HarnessSnapshot *HarnessSnapshot    `json:"harnessSnapshot,omitempty"`
+	BranchKey       string              `json:"branchKey"`
+	WorkspacePath   string              `json:"workspacePath,omitempty"`
+	Round           int                 `json:"round"`
+	Status          NodeStatus          `json:"status"`
+	TriggeredBy     string              `json:"triggeredBy"` // initial | edge | rework | retry_single | replay_from | acceptance_reject
+	CreatedAt       time.Time           `json:"createdAt"`
+	UpdatedAt       time.Time           `json:"updatedAt"`
+}
+
+// EffectiveStageKey returns the canonical L1 StageKey for this activation.
+func (a NodeActivation) EffectiveStageKey() StageKey {
+	if a.StageKey != "" {
+		return a.StageKey
+	}
+	return inferStageKeyFromNodeKey(a.NodeKey)
 }
 
 // TokenUsage records provider-reported token and cost metrics for one model.
@@ -78,7 +114,7 @@ type TokenUsage struct {
 	CostUSDTicks     int64 `json:"costUsdTicks,omitempty"`
 }
 
-// NodeAttempt records a concrete execution attempt under a NodeActivation.
+// NodeAttempt records a concrete execution attempt of one Layer-2 SOP step under a StageActivation.
 // It binds explicit (AgreementVersion, HeadCommit) for stale evidence detection.
 type NodeAttempt struct {
 	ID                string                `json:"id"`
@@ -86,6 +122,10 @@ type NodeAttempt struct {
 	RunID             string                `json:"runId"`
 	TaskID            string                `json:"taskId"`
 	NodeKey           string                `json:"nodeKey"`
+	StageKey          StageKey              `json:"stageKey,omitempty"`
+	PlanNodeID        string                `json:"planNodeId,omitempty"`
+	StepKey           string                `json:"stepKey,omitempty"`
+	StepKind          StepKind              `json:"stepKind,omitempty"`
 	AttemptNumber     int                   `json:"attemptNumber"`
 	AgreementVersion  int                   `json:"agreementVersion"`
 	HeadCommit        string                `json:"headCommit,omitempty"`
@@ -108,6 +148,37 @@ type NodeAttempt struct {
 	StaleReason       string                `json:"staleReason,omitempty"`
 	StartedAt         time.Time             `json:"startedAt"`
 	FinishedAt        *time.Time            `json:"finishedAt,omitempty"`
+}
+
+// EffectiveStageKey returns the canonical L1 StageKey this step attempt belongs to.
+func (a NodeAttempt) EffectiveStageKey() StageKey {
+	if a.StageKey != "" {
+		return a.StageKey
+	}
+	return inferStageKeyFromNodeKey(a.NodeKey)
+}
+
+// EffectiveStepKey returns the L2 step key within its StageSOP, falling back to NodeKey.
+func (a NodeAttempt) EffectiveStepKey() string {
+	if a.StepKey != "" {
+		return a.StepKey
+	}
+	return a.NodeKey
+}
+
+func inferStageKeyFromNodeKey(nodeKey string) StageKey {
+	switch nodeKey {
+	case "clarify":
+		return StageClarify
+	case "plan":
+		return StagePlan
+	case "implement", "check", "review":
+		return StageImplement
+	case "accept":
+		return StageAccept
+	default:
+		return ""
+	}
 }
 
 // EvaluateStale checks whether this attempt's evidence is outdated relative to

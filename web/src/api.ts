@@ -1,11 +1,47 @@
 import type {
   AcceptanceCriterion,
+  Agent,
+  AliasConfig,
+  BundleImportDecision,
+  BundleImportPreviewItem,
+  ChatMessage,
+  ChatSession,
+  ChatSessionDetail,
+  DeliveryFlow,
+  ExecutionPlan,
+  HarnessAsset,
+  HarnessAssetDetailResponse,
+  HarnessBinding,
+  HarnessBindingMode,
+  HarnessBundle,
+  HarnessKind,
+  HarnessPublishResponse,
+  HarnessStepSnapshot,
   KnowledgeItem,
+  KnowledgeKind,
+  KnowledgeStatus,
+  KnowledgeSearchResult,
+  KnowledgeAccessLog,
+  KnowledgeHealthSummary,
+  MarkdownImportDecision,
+  MarkdownImportItem,
+  MarkdownImportPreviewItem,
+  NodeAttempt,
   Project,
+  ProjectGitInfo,
+  ProjectStageSOPItem,
   Run,
   RunDetailResponse,
+  RunDiffResponse,
+  RuntimeProvidersResponse,
+  StageKey,
+  StagePlanNode,
+  StageSOP,
+  StepSpec,
   Task,
+  WorkflowNodeSpec,
   WorkflowTemplate,
+  AnalyticsResponse,
 } from './types'
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -20,28 +56,204 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T
 }
 
+export type KnowledgePatch = Partial<Pick<KnowledgeItem, 'projectId' | 'kind' | 'title' | 'content' | 'tags' | 'evidenceAnchor' | 'ttlDays'>>
+
+function knowledgeQuery(params: Record<string, string | number | string[] | undefined> = {}): string {
+  const query = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (Array.isArray(value)) value.forEach((item) => query.append(key, item))
+    else if (value !== undefined && value !== '') query.set(key, String(value))
+  })
+  const suffix = query.toString()
+  return suffix ? `?${suffix}` : ''
+}
+
 export const api = {
+  // Projects & Runtime Health
   listProjects: () => req<{ projects: Project[] }>('/api/projects'),
   createProject: (body: Partial<Project>) =>
     req<Project>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
-  updateProject: (id: string, body: { name?: string; description?: string; repoPath?: string; previewUrlTemplate?: string }) =>
-    req<Project>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  listWorkflows: () => req<{ workflows: WorkflowTemplate[] }>('/api/workflows'),
+  updateProject: (
+    id: string,
+    body: {
+      name?: string
+      description?: string
+      repoPath?: string
+      repos?: import('./types').ProjectRepo[]
+      defaultWorkflowId?: string
+      defaultModelAlias?: string
+      previewUrlTemplate?: string
+      implementMaxParallel?: number
+      modelAliases?: Record<string, import('./types').ModelSpec>
+    },
+  ) => req<Project>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  getAliases: () => req<AliasConfig>('/api/aliases'),
+  updateAliases: (body: AliasConfig) =>
+    req<AliasConfig>('/api/aliases', { method: 'PUT', body: JSON.stringify(body) }),
+  listProjectFiles: (projectId: string, q: string, limit = 25) =>
+    req<{ files: string[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/files?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+  getProjectGit: (projectId: string) =>
+    req<ProjectGitInfo>(`/api/projects/${encodeURIComponent(projectId)}/git`),
+  getRuntimeProviders: (projectId?: string, refresh = false) => {
+    const qs = new URLSearchParams()
+    if (projectId) qs.set('projectId', projectId)
+    if (refresh) qs.set('refresh', 'true')
+    const q = qs.toString()
+    return req<RuntimeProvidersResponse>(q ? `/api/runtime/providers?${q}` : '/api/runtime/providers')
+  },
+
+  // Two-Layer DeliveryFlows (L1) & StageSOPs (L2)
+  listFlows: (projectId?: string) =>
+    req<{ flows: DeliveryFlow[] }>(
+      projectId ? `/api/flows?projectId=${encodeURIComponent(projectId)}` : '/api/flows',
+    ),
+  createFlow: (body: Omit<DeliveryFlow, 'id' | 'builtIn'> & { id?: string; builtIn?: boolean }) =>
+    req<DeliveryFlow>('/api/flows', { method: 'POST', body: JSON.stringify(body) }),
+  updateFlow: (id: string, body: DeliveryFlow) =>
+    req<DeliveryFlow>(`/api/flows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteFlow: (id: string) =>
+    req<{ deleted: boolean; id: string }>(`/api/flows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listProjectStageSOPs: (projectId: string) =>
+    req<{ projectId: string; stageSops: ProjectStageSOPItem[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops`,
+    ),
+  getProjectStageSOP: (projectId: string, stageKey: StageKey) =>
+    req<{ stageKey: StageKey; stageName: string; sop: StageSOP; isOverride: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}`,
+    ),
+  updateProjectStageSOP: (
+    projectId: string,
+    stageKey: StageKey,
+    body: {
+      name: string
+      description?: string
+      whenToUse?: string
+      targetRepo?: string
+      sopKey?: string
+      steps: StepSpec[]
+    },
+  ) =>
+    req<{ stageKey: StageKey; stageName: string; sop: StageSOP; isOverride: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  deleteProjectStageSOP: (projectId: string, stageKey: StageKey) =>
+    req<{ deleted: boolean; stageKey: StageKey; sop: StageSOP; isOverride: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}`,
+      { method: 'DELETE' },
+    ),
+  getProjectSubSOP: (projectId: string, stageKey: StageKey, sopKey: string) =>
+    req<{ stageKey: StageKey; stageName: string; sopKey: string; sop: StageSOP; isOverride: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}/${encodeURIComponent(sopKey)}`,
+    ),
+  updateProjectSubSOP: (
+    projectId: string,
+    stageKey: StageKey,
+    sopKey: string,
+    body: {
+      name: string
+      description?: string
+      whenToUse?: string
+      targetRepo?: string
+      steps: StepSpec[]
+    },
+  ) =>
+    req<{ stageKey: StageKey; stageName: string; sopKey: string; sop: StageSOP; isOverride: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}/${encodeURIComponent(sopKey)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+  deleteProjectSubSOP: (projectId: string, stageKey: StageKey, sopKey: string) =>
+    req<{ deleted: boolean; stageKey: StageKey; sopKey: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}/${encodeURIComponent(sopKey)}`,
+      { method: 'DELETE' },
+    ),
+  updatePlatformStageSOP: (
+    stageKey: StageKey,
+    body: { name: string; description?: string; steps: StepSpec[] },
+  ) =>
+    req<{ stageKey: StageKey; sop: StageSOP }>(
+      `/api/stage-sops/${encodeURIComponent(stageKey)}`,
+      { method: 'PUT', body: JSON.stringify(body) },
+    ),
+
+  // SOP Workflows CRUD (legacy compatibility)
+  listWorkflows: (projectId?: string) =>
+    req<{ workflows: WorkflowTemplate[] }>(
+      projectId ? `/api/workflows?projectId=${encodeURIComponent(projectId)}` : '/api/workflows',
+    ),
+  createWorkflow: (body: { name: string; description?: string; nodes: WorkflowNodeSpec[] }) =>
+    req<WorkflowTemplate>('/api/workflows', { method: 'POST', body: JSON.stringify(body) }),
+  updateWorkflow: (id: string, body: { name: string; description?: string; nodes: WorkflowNodeSpec[] }) =>
+    req<WorkflowTemplate>(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  deleteWorkflow: (id: string) =>
+    req<{ deleted: boolean }>(`/api/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Tasks & Runs
   listTasks: (projectId?: string) =>
     req<{ tasks: Task[] }>(projectId ? `/api/tasks?projectId=${encodeURIComponent(projectId)}` : '/api/tasks'),
   createTask: (body: {
     projectId: string
     title?: string
     businessSymptom: string
+    specMarkdown?: string
+    seedAsDraft?: boolean
+    externalRef?: { adapter: string; externalId?: string; externalKey?: string; url?: string }
     clarifyModelAlias?: string
     workflowTemplateId?: string
     workspacePath?: string
     worktreeBranch?: string
     autoStart?: boolean
   }) => req<{ task: Task; run: Run }>('/api/tasks', { method: 'POST', body: JSON.stringify(body) }),
-  getTask: (id: string) =>
-    req<{ task: Task; runs: Run[] }>(`/api/tasks/${encodeURIComponent(id)}`),
+  getTask: (id: string) => req<{ task: Task; runs: Run[] }>(`/api/tasks/${encodeURIComponent(id)}`),
+  deleteTask: (id: string) =>
+    req<{ deleted: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getRun: (id: string) => req<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`),
+  getRunDiff: (id: string) => req<RunDiffResponse>(`/api/runs/${encodeURIComponent(id)}/diff`),
+  stopRun: (runId: string) =>
+    req<{ stopped: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
+  switchRunWorkflow: (runId: string, workflowTemplateId: string) =>
+    req<Run>(`/api/runs/${encodeURIComponent(runId)}/workflow`, {
+      method: 'PATCH',
+      body: JSON.stringify({ workflowTemplateId }),
+    }),
+  skipStage: (
+    runId: string,
+    stageKey: StageKey,
+    body?: { reason?: string; autoAdvance?: boolean; async?: boolean },
+  ) =>
+    req<{
+      skipped: boolean
+      stageKey: StageKey
+      nextStageKey?: StageKey
+      nextStarted: boolean
+      reason?: string
+    }>(`/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/skip`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+  triggerDistill: (runId: string, body?: { async?: boolean }) =>
+    req<{
+      accepted?: boolean
+      status: 'running' | 'succeeded' | 'failed'
+      attemptId?: string
+      candidateCount?: number
+      errorMessage?: string
+      alreadyRunning?: boolean
+      alreadySucceeded?: boolean
+    }>(`/api/runs/${encodeURIComponent(runId)}/distill`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
   advanceRun: (
     runId: string,
     body: {
@@ -49,11 +261,24 @@ export const api = {
       modelAlias?: string
       promptOverride?: string
       useWorktree?: boolean
+      disableWorktree?: boolean
       async?: boolean
     },
   ) =>
     req<{ accepted?: boolean; targetNodeKey?: string; runDeliveryPipeline?: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/advance`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  returnCheckToImplement: (
+    runId: string,
+    checkNodeKey: string,
+    body: { promptOverride?: string; modelAlias?: string; async?: boolean },
+  ) =>
+    req<{ accepted?: boolean; targetNodeKey?: string }>(
+      `/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(checkNodeKey)}/return-to-implement`,
       {
         method: 'POST',
         body: JSON.stringify(body),
@@ -81,7 +306,10 @@ export const api = {
       expectedAttemptId?: string
       confirmedAcIds?: string[]
       addAcs?: Partial<AcceptanceCriterion>[]
+      addDecisions?: { questionId?: string; prompt: string; answer: string }[]
+      executionPlan?: ExecutionPlan
       useWorktree?: boolean
+      disableWorktree?: boolean
       promptOverride?: string
       modelAlias?: string
       autoAdvance?: boolean
@@ -103,6 +331,97 @@ export const api = {
     },
   ) =>
     req(`/api/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeKey)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  retryStageStep: (
+    runId: string,
+    stageKey: StageKey,
+    stepKey: string,
+    body: {
+      planNodeKey?: string
+      cascade?: boolean
+      modelAlias?: string
+      promptOverride?: string
+      async?: boolean
+    },
+  ) =>
+    req(
+      `/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/steps/${encodeURIComponent(stepKey)}/retry`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  waiveStageStep: (
+    runId: string,
+    stageKey: StageKey,
+    stepKey: string,
+    body: {
+      planNodeKey?: string
+      expectedAttemptId: string
+      decisionMode?: 'accept_non_blocking' | 'waive'
+      reason: string
+      waivedBy?: string
+      async?: boolean
+    },
+  ) =>
+    req<{
+      accepted?: boolean
+      alreadyWaived?: boolean
+      continued?: boolean
+      attempt?: NodeAttempt
+    }>(
+      `/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/steps/${encodeURIComponent(stepKey)}/waive`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  reworkStage: (
+    runId: string,
+    stageKey: StageKey,
+    body: {
+      reason?: string
+      modelAlias?: string
+      promptOverride?: string
+      async?: boolean
+    },
+  ) =>
+    req(`/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/rework`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  signalPlanNode: (
+    runId: string,
+    nodeKey: string,
+    body: {
+      decision: 'approve' | 'reject'
+      comment?: string
+      selectedOption?: string
+      autoAdvance?: boolean
+      async?: boolean
+    },
+  ) =>
+    req<StagePlanNode>(
+      `/api/runs/${encodeURIComponent(runId)}/plan-nodes/${encodeURIComponent(nodeKey)}/signal`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+  retryPlanNode: (
+    runId: string,
+    stageKey: StageKey,
+    nodeKey: string,
+    body: {
+      cascade?: boolean
+      modelAlias?: string
+      promptOverride?: string
+      async?: boolean
+    },
+  ) =>
+    req(`/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/plan-nodes/${encodeURIComponent(nodeKey)}/retry`, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -134,6 +453,9 @@ export const api = {
       outcome: 'accepted' | 'rejected'
       reason?: string
       targetReworkNode?: string
+      reworkNodeKeys?: string[]
+      confirmedAcIds?: string[]
+      confirmAllAcs?: boolean
       autoStartRework?: boolean
     },
   ) =>
@@ -141,17 +463,271 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  listKnowledge: (projectId?: string) =>
-    req<{ items: KnowledgeItem[] }>(
-      projectId ? `/api/knowledge?projectId=${encodeURIComponent(projectId)}` : '/api/knowledge',
+
+  // Statistics & Observability
+  getAnalytics: (projectId?: string, grain: 'all' | 'day' | 'week' | 'month' = 'all') => {
+    const qs = new URLSearchParams()
+    if (projectId) qs.set('projectId', projectId)
+    if (grain) qs.set('grain', grain)
+    const q = qs.toString()
+    return req<AnalyticsResponse>(q ? `/api/analytics?${q}` : '/api/analytics')
+  },
+
+  // Agents
+  listAgents: (projectId?: string) =>
+    req<{ agents: Agent[] }>(
+      projectId ? `/api/agents?projectId=${encodeURIComponent(projectId)}` : '/api/agents',
     ),
-  adoptKnowledge: (id: string) =>
-    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/adopt`, { method: 'POST' }),
+  createAgent: (body: Partial<Agent>) =>
+    req<Agent>('/api/agents', { method: 'POST', body: JSON.stringify(body) }),
+  updateAgent: (id: string, body: Partial<Agent>) =>
+    req<Agent>(`/api/agents/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteAgent: (id: string) =>
+    req<{ deleted: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Platform Copilot Chat
+  listChatSessions: (projectId?: string) =>
+    req<{ sessions: ChatSession[] }>(
+      projectId ? `/api/chat/sessions?projectId=${encodeURIComponent(projectId)}` : '/api/chat/sessions',
+    ),
+  createChatSession: (body: { projectId: string; title?: string; modelAlias?: string; agentId?: string }) =>
+    req<ChatSession>('/api/chat/sessions', { method: 'POST', body: JSON.stringify(body) }),
+  getChatSession: (id: string) => req<ChatSessionDetail>(`/api/chat/sessions/${encodeURIComponent(id)}`),
+  updateChatSession: (id: string, body: { title?: string; pinned?: boolean; modelAlias?: string; agentId?: string }) =>
+    req<ChatSession>(`/api/chat/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteChatSession: (id: string) =>
+    req<{ deleted: boolean }>(`/api/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  sendChatMessage: (
+    sessionId: string,
+    body: {
+      content: string
+      provider?: string
+      model?: string
+      thinkingLevel?: string
+      workspacePath?: string
+      allowPlatformTools?: boolean
+      modelAlias?: string
+      agentId?: string
+      async?: boolean
+    },
+  ) =>
+    req<{ session: ChatSession; userMessage: ChatMessage; assistantMessage: ChatMessage }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
+  deleteChatMessage: (sessionId: string, msgId: string) =>
+    req<{ deleted: boolean }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(msgId)}`,
+      { method: 'DELETE' },
+    ),
+  regenerateChatMessage: (
+    sessionId: string,
+    body: {
+      messageId?: string
+      provider?: string
+      model?: string
+      thinkingLevel?: string
+      allowPlatformTools?: boolean
+      modelAlias?: string
+      agentId?: string
+      async?: boolean
+    },
+  ) =>
+    req<ChatMessage>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/regenerate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  stopChatSession: (sessionId: string) =>
+    req<{ stopped: boolean }>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
+  promoteChatSession: (
+    sessionId: string,
+    body?: { title?: string; workflowTemplateId?: string; autoStart?: boolean },
+  ) =>
+    req<{ task: Task; run: Run; session: ChatSession }>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/promote`,
+      { method: 'POST', body: JSON.stringify(body ?? { autoStart: true }) },
+    ),
+
+  // Knowledge Center
+  listKnowledge: (params?: {
+    scope?: 'all' | 'effective' | 'project' | 'team'
+    projectId?: string
+    status?: KnowledgeStatus | KnowledgeStatus[]
+    kind?: KnowledgeKind | KnowledgeKind[]
+    tag?: string | string[]
+    q?: string
+  }) => req<{ items: KnowledgeItem[] }>(`/api/knowledge${knowledgeQuery(params)}`),
+  getKnowledge: (id: string) => req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}`),
+  searchKnowledge: (params: { projectId?: string; q: string; kind?: KnowledgeKind; limit?: number }) =>
+    req<{ items: KnowledgeSearchResult[] }>(`/api/knowledge/search${knowledgeQuery(params)}`),
+  listKnowledgeAccessLogs: (params?: {
+    projectId?: string; runId?: string; taskId?: string; itemId?: string; action?: string; limit?: number
+  }) => req<{ logs: KnowledgeAccessLog[] }>(`/api/knowledge/access-logs${knowledgeQuery(params)}`),
+  getKnowledgeHealth: (params?: { projectId?: string; days?: number }) =>
+    req<KnowledgeHealthSummary>(`/api/knowledge/health${knowledgeQuery(params)}`),
+  createKnowledge: (body: KnowledgePatch) =>
+    req<KnowledgeItem>('/api/knowledge', { method: 'POST', body: JSON.stringify(body) }),
+  updateKnowledge: (id: string, body: KnowledgePatch) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(body) }),
+  adoptKnowledge: (id: string, patch?: KnowledgePatch) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/adopt`, { method: 'POST', body: JSON.stringify(patch ?? {}) }),
+  rejectKnowledge: (id: string, reason?: string) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/reject`, { method: 'POST', body: JSON.stringify({ reason }) }),
+  confirmKnowledge: (id: string, patch?: KnowledgePatch) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/confirm`, { method: 'POST', body: JSON.stringify(patch ?? {}) }),
+  deprecateKnowledge: (id: string) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/deprecate`, { method: 'POST' }),
+  reactivateKnowledge: (id: string) =>
+    req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/reactivate`, { method: 'POST' }),
   dismissKnowledge: (id: string) =>
     req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/dismiss`, { method: 'POST' }),
-  flagKnowledgeFeedback: (id: string, reason: 'outdated' | 'conflict' | 'irrelevant', detail: string) =>
+  flagKnowledgeFeedback: (id: string, reason: 'outdated' | 'conflict' | 'irrelevant', detail = '') =>
     req<KnowledgeItem>(`/api/knowledge/${encodeURIComponent(id)}/feedback`, {
-      method: 'POST',
-      body: JSON.stringify({ reason, detail }),
+      method: 'POST', body: JSON.stringify({ reason, detail }),
     }),
+  promoteKnowledgeToRule: (id: string, body: {
+    projectId?: string; name?: string; slug?: string; description?: string; content?: string; deprecateSource?: boolean
+  }) => req<{ item: KnowledgeItem; ruleAsset: HarnessAsset }>(`/api/knowledge/${encodeURIComponent(id)}/promote-rule`, {
+    method: 'POST', body: JSON.stringify(body),
+  }),
+
+  // Harness Assets & Bindings (Rules & Skills)
+  listHarnessAssets: (params?: {
+    scope?: 'all' | 'team' | 'project'
+    projectId?: string
+    kind?: HarnessKind | ''
+    includeArchived?: boolean
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.scope) q.set('scope', params.scope)
+    if (params?.projectId) q.set('projectId', params.projectId)
+    if (params?.kind) q.set('kind', params.kind)
+    if (params?.includeArchived) q.set('includeArchived', '1')
+    const qs = q.toString()
+    return req<{ assets: HarnessAsset[] }>(qs ? `/api/harness/assets?${qs}` : '/api/harness/assets')
+  },
+  createHarnessAsset: (input: {
+    projectId: string
+    kind: HarnessKind
+    slug?: string
+    name: string
+    description?: string
+    bundle?: HarnessBundle
+    content?: string
+  }) =>
+    req<HarnessAsset>('/api/harness/assets', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  getHarnessAsset: (id: string) =>
+    req<HarnessAssetDetailResponse>(`/api/harness/assets/${encodeURIComponent(id)}`),
+  updateHarnessDraft: (
+    id: string,
+    input: {
+      name?: string
+      description?: string
+      slug?: string
+      bundle?: HarnessBundle
+      content?: string
+    },
+  ) =>
+    req<HarnessAsset>(`/api/harness/assets/${encodeURIComponent(id)}/draft`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  publishHarnessAsset: (id: string, releaseNote?: string) =>
+    req<HarnessPublishResponse>(`/api/harness/assets/${encodeURIComponent(id)}/publish`, {
+      method: 'POST',
+      body: JSON.stringify({ releaseNote: releaseNote ?? '' }),
+    }),
+  archiveHarnessAsset: (id: string) =>
+    req<{ asset: HarnessAsset }>(`/api/harness/assets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  previewHarnessImport: (projectId: string, items: MarkdownImportItem[]) =>
+    req<{ items: MarkdownImportPreviewItem[] }>('/api/harness/import/preview', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, items }),
+    }),
+  applyHarnessImport: (projectId: string, items: MarkdownImportDecision[]) =>
+    req<{ assets: HarnessAsset[] }>('/api/harness/import/apply', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, items }),
+    }),
+  previewHarnessZipImport: async (projectId: string, file: File) => {
+    const form = new FormData()
+    form.set('projectId', projectId)
+    form.set('file', file)
+    const res = await fetch('/api/harness/import/zip/preview', {
+      method: 'POST',
+      body: form,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`)
+    }
+    return data as { items: BundleImportPreviewItem[] }
+  },
+  previewHarnessDirImport: (projectId: string, dirPath: string) =>
+    req<{ items: BundleImportPreviewItem[] }>('/api/harness/import/dir/preview', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, dirPath }),
+    }),
+  applyHarnessBundleImport: (projectId: string, items: BundleImportDecision[]) =>
+    req<{ assets: HarnessAsset[] }>('/api/harness/import/bundle/apply', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, items }),
+    }),
+  listHarnessBindings: (params?: {
+    projectId?: string
+    includeTeamDefaults?: boolean
+    assetId?: string
+  }) => {
+    const q = new URLSearchParams()
+    if (params?.projectId) q.set('projectId', params.projectId)
+    if (params?.includeTeamDefaults !== undefined) {
+      q.set('includeTeamDefaults', params.includeTeamDefaults ? '1' : '0')
+    }
+    if (params?.assetId) q.set('assetId', params.assetId)
+    const qs = q.toString()
+    return req<{ bindings: HarnessBinding[] }>(qs ? `/api/harness/bindings?${qs}` : '/api/harness/bindings')
+  },
+  createHarnessBinding: (input: {
+    projectId: string
+    assetId: string
+    repoKey?: string
+    stageKey?: StageKey | ''
+    sopKey?: string
+    stepKey?: string
+    mode?: HarnessBindingMode
+    replacesAssetId?: string
+  }) =>
+    req<HarnessBinding>('/api/harness/bindings', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  deleteHarnessBinding: (id: string) =>
+    req<{ deleted: boolean; id: string }>(`/api/harness/bindings/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  resolveHarness: (params: {
+    projectId: string
+    repoKey?: string
+    stageKey?: StageKey | ''
+    sopKey?: string
+    stepKey?: string
+    noCodeAccess?: boolean
+  }) => {
+    const q = new URLSearchParams()
+    if (params.projectId) q.set('projectId', params.projectId)
+    if (params.repoKey) q.set('repoKey', params.repoKey)
+    if (params.stageKey) q.set('stageKey', params.stageKey)
+    if (params.sopKey) q.set('sopKey', params.sopKey)
+    if (params.stepKey) q.set('stepKey', params.stepKey)
+    if (params.noCodeAccess) q.set('noCodeAccess', '1')
+    return req<HarnessStepSnapshot>(`/api/harness/resolve?${q.toString()}`)
+  },
 }

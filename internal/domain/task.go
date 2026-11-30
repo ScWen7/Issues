@@ -10,6 +10,7 @@ const (
 	TaskStatusClarifying   TaskStatus = "clarifying"
 	TaskStatusPlanning     TaskStatus = "planning"
 	TaskStatusImplementing TaskStatus = "implementing"
+	TaskStatusChecking     TaskStatus = "checking"
 	TaskStatusReviewing    TaskStatus = "reviewing"
 	TaskStatusWaitingHuman TaskStatus = "waiting_human"
 	TaskStatusAccept       TaskStatus = "accept"
@@ -42,6 +43,7 @@ type DecisionRecord struct {
 type WorkAgreement struct {
 	Version         int                   `json:"version"`
 	Summary         string                `json:"summary"`
+	SpecMarkdown    string                `json:"specMarkdown,omitempty"`
 	UserStories     []string              `json:"userStories,omitempty"`
 	Scope           []string              `json:"scope,omitempty"`
 	OutOfScope      []string              `json:"outOfScope,omitempty"`
@@ -87,6 +89,7 @@ const (
 	BreakpointStaleEvidence    BreakpointKind = "stale_evidence"
 	BreakpointGateRetry        BreakpointKind = "gate_retry"
 	BreakpointCheckerFail      BreakpointKind = "checker_fail"
+	BreakpointReviewWaived     BreakpointKind = "review_waived"
 	BreakpointAcceptanceReject BreakpointKind = "acceptance_reject"
 )
 
