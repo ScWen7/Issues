@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -349,12 +350,15 @@ func computeAffectedPlanNodeKeys(all []domain.StagePlanNode, seeds []string, inc
 }
 
 type dagWorkerOutcome struct {
-	node      domain.StagePlanNode
-	repoLock  string
-	isForEach bool
-	stageRes  StageResult
-	attempt   domain.NodeAttempt
-	err       error
+	node           domain.StagePlanNode
+	repoLock       string
+	baseCommit     string
+	branch         string
+	queueCancelled bool
+	isForEach      bool
+	stageRes       StageResult
+	attempt        domain.NodeAttempt
+	err            error
 }
 
 func effectivePlanNodeRepoKey(proj domain.Project, act domain.NodeActivation, spec domain.PlanNodeSpec) string {
@@ -406,6 +410,7 @@ func (e *Engine) executeImplementDAGLocked(
 	run domain.Run,
 	act domain.NodeActivation,
 	in RunStageInput,
+	attempts []domain.NodeAttempt,
 ) (domain.NodeAttempt, error) {
 	if act.ExecutionPlan == nil || len(act.ExecutionPlan.Nodes) == 0 {
 		return domain.NodeAttempt{}, fmt.Errorf("implement activation missing execution plan")
@@ -416,6 +421,24 @@ func (e *Engine) executeImplementDAGLocked(
 		return domain.NodeAttempt{}, err
 	}
 
+	// Preserve the run's first baseline across successive nodes/retries in the same repo.
+	usedRepos := make(map[string]bool)
+	if in.DisableWorktree && len(attempts) > 0 {
+		allNodes, err := e.store.ListStagePlanNodesByRun(ctx, run.ID)
+		if err != nil {
+			return domain.NodeAttempt{}, err
+		}
+		attemptRepos := make(map[string]string, len(allNodes))
+		for _, pn := range allNodes {
+			attemptRepos[pn.ID] = effectivePlanNodeRepoKey(proj, act, pn.Spec)
+		}
+		for _, a := range attempts {
+			if a.EffectiveStageKey() == domain.StageImplement {
+				usedRepos[attemptRepos[a.PlanNodeID]] = true
+			}
+		}
+	}
+	in.PlanNodeTargetSteps = maps.Clone(in.PlanNodeTargetSteps)
 	approvedPlan := e.latestApprovedPlanMarkdown(ctx, run.ID, task.AgreementVersion)
 	defaultSOP := e.effectiveActivationSOP(ctx, run, domain.StageImplement, &act)
 
@@ -472,6 +495,7 @@ func (e *Engine) executeImplementDAGLocked(
 
 	var lastAttempt domain.NodeAttempt
 	var blockingErr error
+	var queueCancelled bool
 
 	refreshNodes := func() ([]domain.StagePlanNode, error) {
 		return e.store.ListStagePlanNodes(ctx, act.ID)
@@ -711,62 +735,46 @@ func (e *Engine) executeImplementDAGLocked(
 					inFlight[nodeCopy.NodeKey] = nodeCopy
 					activeRepos[targetRepoLock] = nodeCopy.NodeKey
 
-					if nodeCopy.Spec.ForEach != nil {
-						nodeEnv := env
-						if nodeCopy.PassCount > 0 {
-							nodeEnv = buildPlanEnv(planNodes, nodeCopy.PassCount+1)
-						}
-						origChildren := childrenByParent[nodeCopy.NodeKey]
-						childrenCopy := make([]*domain.StagePlanNode, len(origChildren))
-						for i, ch := range origChildren {
-							cp := *ch
-							childrenCopy[i] = &cp
-						}
-						wg.Add(1)
-						go func(pnCopy domain.StagePlanNode, rLock string, rSnap domain.Run, wDir, bCommit string, up map[string]map[string]any, nEnv map[string]any, chs []*domain.StagePlanNode) {
-							defer wg.Done()
-							defer func() {
-								if r := recover(); r != nil {
-									resultsCh <- dagWorkerOutcome{
-										node:      pnCopy,
-										repoLock:  rLock,
-										isForEach: true,
-										err:       fmt.Errorf("panic in forEach worker %s: %v", pnCopy.NodeKey, r),
-									}
-								}
-							}()
-							att, childErr := e.executeForEachPlanNodeLocked(ctx, proj, task, rSnap, act, &pnCopy, chs, nEnv, defaultSOP, approvedPlan, up, wDir, bCommit)
-							resultsCh <- dagWorkerOutcome{
-								node:      pnCopy,
-								repoLock:  rLock,
-								isForEach: true,
-								attempt:   att,
-								err:       childErr,
-							}
-						}(nodeCopy, targetRepoLock, runSnap, workDir, baseCommit, upstreamOuts, nodeEnv, childrenCopy)
-					} else {
-						wg.Add(1)
-						go func(pnCopy domain.StagePlanNode, rLock string, rSnap domain.Run, wDir, bCommit string, up map[string]map[string]any, actKind StageActionKind, sk, pOvr, mAlias string, mSpec *domain.ModelSpec) {
-							defer wg.Done()
-							defer func() {
-								if r := recover(); r != nil {
-									resultsCh <- dagWorkerOutcome{
-										node:     pnCopy,
-										repoLock: rLock,
-										err:      fmt.Errorf("panic in DAG worker %s: %v", pnCopy.NodeKey, r),
-									}
-								}
-							}()
-							stageRes, execErr := e.executeSubSOPPlanNode(ctx, proj, task, rSnap, act, pnCopy, defaultSOP, approvedPlan, up, wDir, bCommit, actKind, sk, pOvr, mAlias, mSpec)
-							resultsCh <- dagWorkerOutcome{
-								node:     pnCopy,
-								repoLock: rLock,
-								stageRes: stageRes,
-								attempt:  stageRes.FinalAttempt,
-								err:      execErr,
-							}
-						}(nodeCopy, targetRepoLock, runSnap, workDir, baseCommit, upstreamOuts, actionToRun, stepKeyToRun, promptOvr, modelOvrAlias, modelOvrSpec)
+					firstInRepo := !usedRepos[targetEffRepo]
+					nodeEnv := env
+					if nodeCopy.Spec.ForEach != nil && nodeCopy.PassCount > 0 {
+						nodeEnv = buildPlanEnv(planNodes, nodeCopy.PassCount+1)
 					}
+					var children []*domain.StagePlanNode
+					for _, child := range childrenByParent[nodeCopy.NodeKey] {
+						cp := *child
+						children = append(children, &cp)
+					}
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						out := dagWorkerOutcome{node: nodeCopy, repoLock: targetRepoLock, isForEach: nodeCopy.Spec.ForEach != nil}
+						defer func() {
+							if r := recover(); r != nil {
+								out.err = fmt.Errorf("panic in DAG worker %s: %v", nodeCopy.NodeKey, r)
+							}
+							resultsCh <- out
+						}()
+						if in.DisableWorktree {
+							release, waited, err := e.acquireSharedWorkspace(ctx, runSnap, task, workDir, targetEffRepo, nodeCopy.NodeKey)
+							if err != nil {
+								out.err, out.queueCancelled = err, waited
+								return
+							}
+							defer release()
+							out.baseCommit, out.branch, out.err = e.reanchorSharedWorkspaceLocked(ctx, runSnap, workDir, targetEffRepo, nodeCopy.NodeKey, baseCommit, waited || firstInRepo)
+							if out.err != nil {
+								return
+							}
+							baseCommit = out.baseCommit
+						}
+						if out.isForEach {
+							out.attempt, out.err = e.executeForEachPlanNodeLocked(ctx, proj, task, runSnap, act, &out.node, children, nodeEnv, defaultSOP, approvedPlan, upstreamOuts, workDir, baseCommit)
+						} else {
+							out.stageRes, out.err = e.executeSubSOPPlanNode(ctx, proj, task, runSnap, act, nodeCopy, defaultSOP, approvedPlan, upstreamOuts, workDir, baseCommit, actionToRun, stepKeyToRun, promptOvr, modelOvrAlias, modelOvrSpec)
+							out.attempt = out.stageRes.FinalAttempt
+						}
+					}()
 				}
 			}
 		}
@@ -786,8 +794,33 @@ func (e *Engine) executeImplementDAGLocked(
 		}
 
 		wCtx, wCancel := boundedWriteCtx(ctx)
+		queueCancelled = queueCancelled || out.queueCancelled
+		if errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+			out.node.Status = domain.PlanNodeStatusPending
+			out.node.StartedAt, out.node.FinishedAt = nil, nil
+			out.node.ErrorMessage = ""
+			_ = e.store.UpdateStagePlanNode(wCtx, out.node)
+			wCancel()
+			stopDispatch = true
+			continue
+		}
+		if out.baseCommit != "" {
+			key := effectivePlanNodeRepoKey(proj, act, out.node.Spec)
+			dir := run.WorkspacePath
+			if rw, ok := run.RepoWorkspaces[key]; ok {
+				dir = rw.WorkspacePath
+			}
+			usedRepos[key] = true
+			if err := e.saveWorkspaceAnchor(wCtx, &run, dir, key, out.baseCommit, out.branch); err != nil {
+				blockingErr, stopDispatch = err, true
+			}
+		}
 		if out.isForEach {
 			if out.err != nil {
+				out.node.Status = domain.PlanNodeStatusFailed
+				out.node.ErrorMessage = out.err.Error()
+				out.node.UpdatedAt = time.Now().UTC()
+				_ = e.store.UpdateStagePlanNode(wCtx, out.node)
 				if blockingErr == nil {
 					blockingErr = out.err
 				}
@@ -962,6 +995,9 @@ func (e *Engine) executeImplementDAGLocked(
 
 	wg.Wait()
 
+	if errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+		return lastAttempt, ctx.Err()
+	}
 	finalCtx, finalCancel := boundedWriteCtx(ctx)
 	defer finalCancel()
 
@@ -1045,10 +1081,13 @@ func (e *Engine) executeImplementDAGLocked(
 
 	if hasBlockingFailure {
 		act.Status = domain.NodeStatusBlocked
-		isCanceled := errors.Is(blockingErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		isCanceled := queueCancelled || errors.Is(blockingErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
 		if isCanceled {
 			run.Status = domain.RunStatusCancelled
 			failureSummary = cancelReasonMessage(ctx, blockingErr, "")
+			if queueCancelled {
+				failureSummary = "已取消目录排队等待"
+			}
 		} else {
 			run.Status = domain.RunStatusFailed
 		}
@@ -1105,11 +1144,14 @@ func (e *Engine) executeImplementDAGLocked(
 			fgAlias = in.ModelAlias
 			fgModelOvr = in.ModelOverride
 		}
-		fgAtt, fgErr := e.executeFinalGateNodeLocked(ctx, proj, task, &run, act, fgSOP, approvedPlan, planNodes, in.DisableWorktree, fgAction, fgStepKey, fgPrompt, fgAlias, fgModelOvr)
+		fgAtt, fgErr := e.executeFinalGateNodeLocked(ctx, proj, task, &run, act, fgSOP, approvedPlan, planNodes, in.DisableWorktree, usedRepos, fgAction, fgStepKey, fgPrompt, fgAlias, fgModelOvr)
 		if fgAtt.ID != "" {
 			lastAttempt = fgAtt
 		}
 		if fgErr != nil {
+			if errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+				return lastAttempt, ctx.Err()
+			}
 			errCtx, errCancel := boundedWriteCtx(ctx)
 			defer errCancel()
 			act.Status = domain.NodeStatusBlocked
@@ -1418,30 +1460,34 @@ func (e *Engine) resolvePlanNodeWorkspaceLocked(ctx context.Context, proj domain
 	if !found || strings.TrimSpace(repoEntry.Path) == "" {
 		return "", "", fmt.Errorf("仓库 %q 未配置有效本地路径", repoKey)
 	}
-	baseSnap, snapErr := runtime.SnapshotWorkspace(ctx, repoEntry.Path)
-	baseCommit := baseSnap.HeadCommit
+	var baseCommit, branch string
 	workDir := repoEntry.Path
-	branch := baseSnap.Branch
-
-	if !disableWorktree && snapErr == nil && baseSnap.IsGitRepo {
-		wtPath, wtBranch, wtErr := runtime.EnsureRunRepoWorktree(ctx, repoEntry.Path, run.ID, repoKey, e.WorktreeRoot, baseCommit)
-		if wtErr != nil {
-			return "", "", fmt.Errorf("create isolated worktree for repo %q: %w", repoKey, wtErr)
+	if !disableWorktree {
+		baseSnap, snapErr := runtime.SnapshotWorkspace(ctx, repoEntry.Path)
+		if run.WorkspaceMode == domain.WorkspaceModeNewWorktree && (snapErr != nil || !baseSnap.IsGitRepo) {
+			return "", "", fmt.Errorf("仓库 %q 无法创建独立 Git Worktree", repoKey)
 		}
-		workDir = wtPath
-		branch = wtBranch
-		if baseCommit == "" {
-			if wtSnap, wtSnapErr := runtime.SnapshotWorkspace(ctx, wtPath); wtSnapErr == nil && wtSnap.IsGitRepo {
-				baseCommit = wtSnap.HeadCommit
+		baseCommit, branch = baseSnap.HeadCommit, baseSnap.Branch
+		if snapErr == nil && baseSnap.IsGitRepo {
+			wtPath, wtBranch, wtErr := runtime.EnsureRunRepoWorktree(ctx, repoEntry.Path, run.ID, repoKey, e.WorktreeRoot, baseCommit)
+			if wtErr != nil {
+				return "", "", fmt.Errorf("create isolated worktree for repo %q: %w", repoKey, wtErr)
 			}
+			workDir = wtPath
+			branch = wtBranch
+			if baseCommit == "" {
+				if wtSnap, wtSnapErr := runtime.SnapshotWorkspace(ctx, wtPath); wtSnapErr == nil && wtSnap.IsGitRepo {
+					baseCommit = wtSnap.HeadCommit
+				}
+			}
+			e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
+				"event":         "worktree_created",
+				"repoKey":       repoKey,
+				"workspacePath": wtPath,
+				"branch":        wtBranch,
+				"message":       fmt.Sprintf("已为仓库「%s」创建独立 Git Worktree：%s（分支 %s）", repoKey, wtPath, wtBranch),
+			})
 		}
-		e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
-			"event":         "worktree_created",
-			"repoKey":       repoKey,
-			"workspacePath": wtPath,
-			"branch":        wtBranch,
-			"message":       fmt.Sprintf("已为仓库「%s」创建独立 Git Worktree：%s（分支 %s）", repoKey, wtPath, wtBranch),
-		})
 	}
 
 	if run.RepoWorkspaces == nil {
@@ -1775,6 +1821,7 @@ func (e *Engine) executeFinalGateNodeLocked(
 	approvedPlan string,
 	planNodes []domain.StagePlanNode,
 	disableWorktree bool,
+	usedRepos map[string]bool,
 	action StageActionKind,
 	targetStepKey string,
 	promptOverride string,
@@ -1832,6 +1879,21 @@ func (e *Engine) executeFinalGateNodeLocked(
 		fgPN.UpdatedAt = now
 		_ = e.store.UpdateStagePlanNode(ctx, fgPN)
 		return domain.NodeAttempt{}, wsErr
+	}
+	if disableWorktree {
+		release, waited, err := e.acquireSharedWorkspace(ctx, *run, task, workDir, effRepo, fgPN.NodeKey)
+		if err != nil {
+			return domain.NodeAttempt{}, err
+		}
+		defer release()
+		base, branch, err := e.reanchorSharedWorkspaceLocked(ctx, *run, workDir, effRepo, fgPN.NodeKey, baseCommit, waited || !usedRepos[effRepo])
+		if err != nil {
+			return domain.NodeAttempt{}, err
+		}
+		if err := e.saveWorkspaceAnchor(ctx, run, workDir, effRepo, base, branch); err != nil {
+			return domain.NodeAttempt{}, err
+		}
+		baseCommit = base
 	}
 
 	fgPN.Status = domain.PlanNodeStatusRunning

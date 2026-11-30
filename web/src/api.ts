@@ -230,6 +230,11 @@ export const api = {
   getRunDiff: (id: string) => req<RunDiffResponse>(`/api/runs/${encodeURIComponent(id)}/diff`),
   stopRun: (runId: string) =>
     req<{ stopped: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
+  switchQueuedRunToWorktree: (runId: string) =>
+    req<{ accepted: boolean; run: Run }>(
+      `/api/runs/${encodeURIComponent(runId)}/switch-worktree`,
+      { method: 'POST' },
+    ),
   takeoverRun: (runId: string, body?: { reason?: string }) =>
     req<{ run: Run; takeover: HumanTakeoverState; wasRunning: boolean }>(
       `/api/runs/${encodeURIComponent(runId)}/takeover`,

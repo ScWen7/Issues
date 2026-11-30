@@ -8,10 +8,12 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Clock,
   Copy,
   ExternalLink,
   FileDiff,
   FolderGit2,
+  GitBranch,
   Hand,
   History,
   Link2,
@@ -104,6 +106,8 @@ interface TaskWorkspaceProps {
     promptOverride?: string
   }) => Promise<void>
   onStopRun: () => Promise<void>
+  onOpenTask?: (taskId: string) => void
+  onSwitchQueuedToWorktree?: () => Promise<void>
   onTakeoverRun?: (reason?: string) => Promise<void>
   onHandbackRun?: (input: {
     mode: 'resubmit' | 'continue_agent'
@@ -326,6 +330,8 @@ export function TaskWorkspace({
   onConfirmStage,
   onAdvanceRun,
   onStopRun,
+  onOpenTask,
+  onSwitchQueuedToWorktree,
   onTakeoverRun,
   onHandbackRun,
   onSteerRun,
@@ -355,6 +361,7 @@ export function TaskWorkspace({
     acceptanceDecisions = [],
     contextReceipts,
     workspaceState,
+    workspaceWait,
   } = detail
 
   const progress = useMemo<RunProgress>(
@@ -363,12 +370,14 @@ export function TaskWorkspace({
   )
 
   const isRunning = run.status === 'running'
+  const isWorkspaceQueued = Boolean(workspaceWait?.waiting)
   const isTakeover = Boolean(run.humanTakeover?.active)
   const isLocalClient =
     typeof window !== 'undefined' &&
     ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)
   const canStopRun =
     isRunning ||
+    isWorkspaceQueued ||
     progress.stages.some((s) => s.status === 'running') ||
     attempts.some((a) => a.status === 'running') ||
     progress.distill?.status === 'running'
@@ -413,6 +422,7 @@ export function TaskWorkspace({
   const [reworking, setReworking] = useState(false)
 
   const [takingOver, setTakingOver] = useState(false)
+  const [switchingToWorktree, setSwitchingToWorktree] = useState(false)
   const [handingBack, setHandingBack] = useState(false)
   const [handbackExpanded, setHandbackExpanded] = useState(false)
   const [handbackNote, setHandbackNote] = useState('')
@@ -2046,6 +2056,74 @@ export function TaskWorkspace({
           isExecBody ? 'is-exec' : ''
         }`}
       >
+        {isWorkspaceQueued && workspaceWait && (
+          <div className="workspace-queue-banner" role="status" aria-live="polite" aria-label="本地目录排队等待">
+            <div className="workspace-queue-row">
+              <span className="workspace-queue-badge">
+                <Clock size={12} />
+                <span className="tabular-nums">目录排队中 · 第 {workspaceWait.position} 位</span>
+              </span>
+              <span className="workspace-queue-desc">
+                目录 <code className="workspace-queue-path" title={workspaceWait.workspacePath}>{workspaceWait.workspacePath.split('/').slice(-2).join('/') || workspaceWait.workspacePath}</code> 正被
+                {workspaceWait.holderTaskId && onOpenTask ? (
+                  <button
+                    type="button"
+                    className="workspace-queue-holder-link"
+                    onClick={() => onOpenTask(workspaceWait.holderTaskId!)}
+                    title={`点击查看占用中的任务：${workspaceWait.holderTaskTitle || workspaceWait.holderTaskId}`}
+                  >
+                    「{workspaceWait.holderTaskTitle || workspaceWait.holderTaskId}」
+                  </button>
+                ) : (
+                  <strong>「{workspaceWait.holderTaskTitle || workspaceWait.holderRunId.slice(0, 8)}」</strong>
+                )}
+                占用，释放后将自动开始执行
+              </span>
+
+              <div className="workspace-queue-spacer" />
+
+              <div className="workspace-queue-actions">
+                <button
+                  type="button"
+                  className="btn ghost xs"
+                  disabled={stopping || switchingToWorktree}
+                  onClick={async () => {
+                    if (stopping) return
+                    setStopping(true)
+                    try {
+                      await onStopRun()
+                    } finally {
+                      setStopping(false)
+                    }
+                  }}
+                >
+                  <Square size={11} />
+                  <span>{stopping ? '取消中…' : '取消等待'}</span>
+                </button>
+                {onSwitchQueuedToWorktree && (
+                  <button
+                    type="button"
+                    className="btn primary xs"
+                    disabled={switchingToWorktree || stopping}
+                    onClick={async () => {
+                      if (switchingToWorktree) return
+                      setSwitchingToWorktree(true)
+                      try {
+                        await onSwitchQueuedToWorktree()
+                      } finally {
+                        setSwitchingToWorktree(false)
+                      }
+                    }}
+                    title="退出当前目录排队，立即新建独立 Git worktree 并行执行"
+                  >
+                    <GitBranch size={12} />
+                    <span>{switchingToWorktree ? '切换中…' : '改用新建 worktree 立即并行'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
         {isTakeover && (
           <div className="takeover-banner" role="region" aria-label="人工接手控制条">
             <div className="takeover-banner-row">

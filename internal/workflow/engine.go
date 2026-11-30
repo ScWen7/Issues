@@ -28,6 +28,7 @@ var ErrStaleReceipt = errors.New("delivery receipt is stale or has unverified ac
 var (
 	ErrEngineShuttingDown = errors.New("服务正在重启或关闭，请稍后重试")
 	errManualStop         = errors.New("manual stop requested")
+	errSwitchToWorktree   = errors.New("switch queued run to worktree")
 	errServerShutdown     = errors.New("server shutdown")
 )
 
@@ -44,6 +45,9 @@ func newRunContext(timeout time.Duration) (context.Context, context.CancelCauseF
 }
 
 func cancelReasonMessage(ctx context.Context, err error, kind string) string {
+	if errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+		return "已退出本地目录执行，切换为独立 Git Worktree"
+	}
 	if errors.Is(context.Cause(ctx), errServerShutdown) || errors.Is(err, errServerShutdown) {
 		switch kind {
 		case "check":
@@ -67,22 +71,23 @@ func cancelReasonMessage(ctx context.Context, err error, kind string) string {
 // Engine orchestrates native Tasks, Runs, NodeActivations, NodeAttempts,
 // HumanGates, DeliveryReceipts, AcceptanceDecisions, and evidence staleness.
 type Engine struct {
-	store            repo.Store
-	executor         runtime.AgentExecutor
-	stageExecutor    StageExecutor
-	knowledge        *knowledge.Service
-	harness          *harness.Service
-	aliases          runtime.AliasConfig
-	hub              *EventHub
-	eventSeq         atomic.Int64
-	mu               sync.Mutex
-	shuttingDown     bool
-	activeRuns       map[string]struct{}
-	activeWorkspaces map[string]string
-	activeCancels    map[string]context.CancelCauseFunc
-	activeRunDone    map[string]chan struct{}
-	WorktreeRoot     string // optional override for isolated git worktree root
-	OnEntityChanged  func(entityType, id, projectID, action string)
+	store             repo.Store
+	executor          runtime.AgentExecutor
+	stageExecutor     StageExecutor
+	knowledge         *knowledge.Service
+	harness           *harness.Service
+	aliases           runtime.AliasConfig
+	hub               *EventHub
+	eventSeq          atomic.Int64
+	mu                sync.Mutex
+	shuttingDown      bool
+	activeRuns        map[string]struct{}
+	workspaceLocker   *WorkspaceLocker
+	activeStageInputs map[string]RunStageInput
+	activeCancels     map[string]context.CancelCauseFunc
+	activeRunDone     map[string]chan struct{}
+	WorktreeRoot      string // optional override for isolated git worktree root
+	OnEntityChanged   func(entityType, id, projectID, action string)
 }
 
 // NewEngine wires the core workflow orchestration engine.
@@ -100,16 +105,17 @@ func NewEngine(
 		executor = &runtime.MockExecutor{}
 	}
 	e := &Engine{
-		store:            store,
-		executor:         executor,
-		knowledge:        knowledgeSvc,
-		harness:          harness.NewService(store),
-		aliases:          aliases,
-		hub:              hub,
-		activeRuns:       make(map[string]struct{}),
-		activeWorkspaces: make(map[string]string),
-		activeCancels:    make(map[string]context.CancelCauseFunc),
-		activeRunDone:    make(map[string]chan struct{}),
+		store:             store,
+		executor:          executor,
+		knowledge:         knowledgeSvc,
+		harness:           harness.NewService(store),
+		aliases:           aliases,
+		hub:               hub,
+		activeRuns:        make(map[string]struct{}),
+		workspaceLocker:   &WorkspaceLocker{},
+		activeStageInputs: make(map[string]RunStageInput),
+		activeCancels:     make(map[string]context.CancelCauseFunc),
+		activeRunDone:     make(map[string]chan struct{}),
 	}
 	e.stageExecutor = &DefaultSOPExecutor{engine: e}
 	return e

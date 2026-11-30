@@ -252,16 +252,7 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	}
 
 	disableWT := resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
-	lockDir := ""
-	if in.NodeKey == "plan" && disableWT {
-		lockDir = run.WorkspacePath
-		if p := strings.TrimSpace(in.WorkspacePath); p != "" {
-			lockDir = p
-		} else if in.WorkspaceMode == domain.WorkspaceModeLocal {
-			lockDir = defaultProjectWorkspacePath(proj)
-		}
-	}
-	if err := e.acquireRunLock(run.ID, lockDir); err != nil {
+	if err := e.acquireRunLock(run.ID, ""); err != nil {
 		return ConfirmStageResult{}, err
 	}
 	releaseLockOnReturn := true

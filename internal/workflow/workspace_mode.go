@@ -2,7 +2,9 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,4 +183,62 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 	}
 	run.UpdatedAt = time.Now().UTC()
 	return e.store.UpdateRun(ctx, *run)
+}
+
+// SwitchQueuedRunToWorktree leaves the directory queue and restarts the frozen stage in isolation.
+func (e *Engine) SwitchQueuedRunToWorktree(ctx context.Context, runID string) (domain.Run, error) {
+	stageIn, err := e.cancelQueuedStageForSwitch(ctx, runID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	if err := e.acquireRunLock(runID, ""); err != nil {
+		return domain.Run{}, err
+	}
+	async := false
+	defer func() {
+		if !async {
+			e.releaseRunLock(runID)
+		}
+	}()
+	run, err := e.store.GetRun(ctx, runID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	if run.IsHumanTakeoverActive() {
+		return domain.Run{}, ErrHumanTakeoverActive
+	}
+	if run.WorkspaceMode == domain.WorkspaceModeNewWorktree || run.Status == domain.RunStatusCancelled {
+		return domain.Run{}, ErrInvalidAdvance
+	}
+	proj, err := e.store.GetProject(ctx, run.ProjectID)
+	if err != nil {
+		return domain.Run{}, err
+	}
+	if err := e.applyRunWorkspaceOverrideLocked(ctx, &run, proj, domain.WorkspaceModeNewWorktree, ""); err != nil {
+		return domain.Run{}, err
+	}
+	if err := e.resetSwitchedWorkspaceEvidence(ctx, run, &stageIn); err != nil {
+		return domain.Run{}, err
+	}
+	stageIn.DisableWorktree = false
+	e.emitRunSystemEvent(ctx, runID, "", map[string]any{
+		"event": "workspace_switched_to_worktree", "message": "已退出本地目录排队，切换为独立 Git Worktree 立即并行执行",
+	})
+	e.notifyEntityChanged("run", runID, proj.ID, "updated")
+	bgCtx, cancel := newRunContext(20 * time.Minute)
+	e.registerRunCancel(runID, cancel)
+	async = true
+	go func() {
+		defer e.releaseRunLock(runID)
+		defer cancel(nil)
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("panic switching queued run", "runId", runID, "panic", r)
+			}
+		}()
+		if _, err := e.runStageLocked(bgCtx, stageIn); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("switched stage finished with error", "runId", runID, "err", err)
+		}
+	}()
+	return run, nil
 }

@@ -721,6 +721,17 @@ export function App() {
                   notify(err instanceof Error ? err.message : '停止执行失败', true)
                 }
               }}
+              onOpenTask={(taskId) => openTask(taskId)}
+              onSwitchQueuedToWorktree={async () => {
+                try {
+                  await api.switchQueuedRunToWorktree(runDetail.run.id)
+                  await loadTaskRunDetail(runDetail.task.id)
+                  if (selectedProjectId) void loadProjectData(selectedProjectId)
+                  notify('已退出目录排队，切换为独立 worktree 立即并行执行')
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '切换独立 worktree 失败', true)
+                }
+              }}
               onTakeoverRun={async (reason) => {
                 try {
                   const res = await api.takeoverRun(runDetail.run.id, { reason })

@@ -27,7 +27,7 @@ const (
 var (
 	// ErrRunBusy indicates another execution is already running for this Run.
 	ErrRunBusy = errors.New("该任务当前已有节点正在执行，请等待本轮结束")
-	// ErrWorkspaceBusy indicates another active Run is mutating the same non-worktree directory.
+	// ErrWorkspaceBusy is kept for compatibility; shared directories now queue instead of failing.
 	ErrWorkspaceBusy = errors.New("目标工作目录正被另一条运行中的任务占用")
 	// ErrInvalidAdvance indicates the Run cannot advance from its current state.
 	ErrInvalidAdvance = errors.New("当前状态无法直接推进到下一阶段")
@@ -1238,8 +1238,8 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 			return domain.NodeAttempt{}, bindErr
 		}
 	}
-	in.DisableWorktree = resolveDisableWorktree(run, "", in.DisableWorktree, false)
-	if in.StageKey == domain.StageImplement {
+	in.DisableWorktree = run.WorkspaceMode != domain.WorkspaceModeNewWorktree && resolveDisableWorktree(run, "", in.DisableWorktree, false)
+	if in.StageKey == domain.StageImplement && !in.DisableWorktree {
 		if wtErr := e.ensureImplementWorktreeLocked(ctx, &run, proj, in.DisableWorktree); wtErr != nil {
 			return domain.NodeAttempt{}, wtErr
 		}
@@ -1336,37 +1336,83 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 	run.UpdatedAt = now
 	task.Status = stageTaskStatus(in.StageKey)
 	task.UpdatedAt = now
-	_ = e.store.UpdateRun(ctx, run)
+	if err := e.store.UpdateRun(ctx, run); err != nil {
+		return domain.NodeAttempt{}, err
+	}
 	_ = e.store.UpdateTask(ctx, task)
 
-	if in.StageKey == domain.StageImplement && act.ExecutionPlan != nil && len(act.ExecutionPlan.Nodes) > 0 {
-		return e.executeImplementDAGLocked(ctx, proj, task, run, act, in)
-	}
+	// A restart resumes this activation, including when a rework created a new round.
+	in.ActivationID, in.ForceNewActivation = act.ID, false
+	ctx, untrack := e.trackStageInput(ctx, in)
+	defer untrack()
+	defer func() {
+		if !errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+			return
+		}
+		// Leave a retryable state even if the switch request disconnects or times out.
+		wCtx, cancel := boundedWriteCtx(ctx)
+		defer cancel()
+		if fresh, err := e.store.GetRun(wCtx, run.ID); err == nil {
+			fresh.Status, fresh.UpdatedAt = domain.RunStatusPending, time.Now().UTC()
+			_ = e.store.UpdateRun(wCtx, fresh)
+		}
+		act.Status, act.UpdatedAt = domain.NodeStatusPending, time.Now().UTC()
+		_ = e.store.UpdateNodeActivation(wCtx, act)
+	}()
 
+	if in.StageKey == domain.StageImplement && act.ExecutionPlan != nil && len(act.ExecutionPlan.Nodes) > 0 {
+		if in.DisableWorktree {
+			// Bind the selected existing worktree to its repo, without reserving the primary repo.
+			if err := e.ensureImplementWorktreeLocked(ctx, &run, proj, true); err != nil {
+				return domain.NodeAttempt{}, err
+			}
+		}
+		return e.executeImplementDAGLocked(ctx, proj, task, run, act, in, allAttempts)
+	}
+	var execRes StageResult
+	var execErr error
+	queueCancelled := false
 	var approvedPlan string
 	if in.StageKey == domain.StageImplement {
+		if in.DisableWorktree {
+			hasPrior := slices.ContainsFunc(allAttempts, func(a domain.NodeAttempt) bool {
+				return a.EffectiveStageKey() == domain.StageImplement
+			})
+			release, waited, err := e.acquireSharedWorkspace(ctx, run, task, run.WorkspacePath, "", "")
+			if err == nil {
+				defer release()
+				err = e.prepareSharedWorkspaceLocked(ctx, proj, &run, waited || !hasPrior)
+			}
+			if errors.Is(context.Cause(ctx), errSwitchToWorktree) {
+				return domain.NodeAttempt{}, ctx.Err()
+			}
+			execErr = err
+			queueCancelled = release == nil && ctx.Err() != nil
+		}
 		approvedPlan = e.latestApprovedPlanMarkdown(ctx, run.ID, task.AgreementVersion)
 	}
 
-	execRes, execErr := e.stageExecutor.ExecuteStage(ctx, StageInvocation{
-		Project:             proj,
-		Task:                task,
-		Run:                 run,
-		Activation:          act,
-		StageKey:            in.StageKey,
-		SOP:                 *act.SOPSnapshot,
-		WorkspaceMode:       WorkspaceModeForStage(in.StageKey),
-		WorkspacePath:       act.WorkspacePath,
-		Action:              action,
-		TargetStepKey:       in.TargetStepKey,
-		PromptOverride:      in.PromptOverride,
-		ConversationContext: in.ConversationContext,
-		ResumeSessionID:     in.ResumeSessionID,
-		ApprovedPlanMD:      approvedPlan,
-		ModelAlias:          in.ModelAlias,
-		ModelOverride:       in.ModelOverride,
-		TriggeredBy:         triggeredBy,
-	})
+	if execErr == nil {
+		execRes, execErr = e.stageExecutor.ExecuteStage(ctx, StageInvocation{
+			Project:             proj,
+			Task:                task,
+			Run:                 run,
+			Activation:          act,
+			StageKey:            in.StageKey,
+			SOP:                 *act.SOPSnapshot,
+			WorkspaceMode:       WorkspaceModeForStage(in.StageKey),
+			WorkspacePath:       act.WorkspacePath,
+			Action:              action,
+			TargetStepKey:       in.TargetStepKey,
+			PromptOverride:      in.PromptOverride,
+			ConversationContext: in.ConversationContext,
+			ResumeSessionID:     in.ResumeSessionID,
+			ApprovedPlanMD:      approvedPlan,
+			ModelAlias:          in.ModelAlias,
+			ModelOverride:       in.ModelOverride,
+			TriggeredBy:         triggeredBy,
+		})
+	}
 
 	finished := time.Now().UTC()
 	wCtx, wCancel := boundedWriteCtx(ctx)
@@ -1383,7 +1429,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 	}
 
 	if execErr != nil || ctx.Err() != nil {
-		isCanceled := errors.Is(execErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		isCanceled := queueCancelled || errors.Is(execErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
 		errMsg := ""
 		if execErr != nil {
 			errMsg = execErr.Error()
@@ -1394,6 +1440,9 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 			act.Status = domain.NodeStatusBlocked
 			run.Status = domain.RunStatusCancelled
 			errMsg = cancelReasonMessage(ctx, execErr, string(in.StageKey))
+			if queueCancelled {
+				errMsg = "已取消目录排队等待"
+			}
 		} else {
 			act.Status = domain.NodeStatusFailed
 			run.Status = domain.RunStatusFailed
@@ -1525,14 +1574,20 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 
 func (e *Engine) ensureImplementWorktreeLocked(ctx context.Context, run *domain.Run, proj domain.Project, disableWorktree bool) error {
 	origPath := run.WorkspacePath
-	baseSnap, snapErr := runtime.SnapshotWorkspace(ctx, origPath)
-	if snapErr != nil || !baseSnap.IsGitRepo {
-		return nil
-	}
-	if run.BaseCommit == "" && baseSnap.HeadCommit != "" {
-		run.BaseCommit = baseSnap.HeadCommit
-		run.UpdatedAt = time.Now().UTC()
-		_ = e.store.UpdateRun(ctx, *run)
+	if !disableWorktree {
+		baseSnap, snapErr := runtime.SnapshotWorkspace(ctx, origPath)
+		if snapErr != nil || !baseSnap.IsGitRepo {
+			// A multi-repo project's root may just be a container; its nodes bind independently.
+			if run.WorkspaceMode == domain.WorkspaceModeNewWorktree && (snapErr != nil || len(proj.Repos) == 0) {
+				return fmt.Errorf("无法在目标目录创建独立 Git Worktree：%s", origPath)
+			}
+			return nil
+		}
+		if run.BaseCommit == "" && baseSnap.HeadCommit != "" {
+			run.BaseCommit = baseSnap.HeadCommit
+			run.UpdatedAt = time.Now().UTC()
+			_ = e.store.UpdateRun(ctx, *run)
+		}
 	}
 	if !disableWorktree && run.WorktreeBranch == "" {
 		wtPath, branch, wtErr := runtime.EnsureWorktree(ctx, origPath, run.ID, e.WorktreeRoot, run.BaseCommit)
@@ -1554,10 +1609,6 @@ func (e *Engine) ensureImplementWorktreeLocked(ctx context.Context, run *domain.
 			"branch":        branch,
 			"message":       fmt.Sprintf("已创建任务独立 Git Worktree：%s（分支 %s）", wtPath, branch),
 		})
-	} else if run.WorktreeBranch == "" && baseSnap.Branch != "" {
-		run.WorktreeBranch = baseSnap.Branch
-		run.UpdatedAt = time.Now().UTC()
-		_ = e.store.UpdateRun(ctx, *run)
 	}
 	if len(proj.Repos) > 0 && origPath != "" {
 		cleanOrig := filepath.Clean(origPath)
@@ -2044,7 +2095,7 @@ func clipText(s string, maxBytes int) string {
 	return s[:maxBytes] + "\n... [已按预算截断，请按需在工作区查看完整文件] ..."
 }
 
-func (e *Engine) acquireRunLock(runID, workspacePath string) error {
+func (e *Engine) acquireRunLock(runID, _ string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.shuttingDown {
@@ -2053,21 +2104,11 @@ func (e *Engine) acquireRunLock(runID, workspacePath string) error {
 	if e.activeRuns == nil {
 		e.activeRuns = make(map[string]struct{})
 	}
-	if e.activeWorkspaces == nil {
-		e.activeWorkspaces = make(map[string]string)
-	}
 	if e.activeRunDone == nil {
 		e.activeRunDone = make(map[string]chan struct{})
 	}
 	if _, exists := e.activeRuns[runID]; exists {
 		return ErrRunBusy
-	}
-	if workspacePath != "" {
-		clean := filepath.Clean(workspacePath)
-		if owner, busy := e.activeWorkspaces[clean]; busy && owner != runID {
-			return ErrWorkspaceBusy
-		}
-		e.activeWorkspaces[clean] = runID
 	}
 	e.activeRuns[runID] = struct{}{}
 	e.activeRunDone[runID] = make(chan struct{})
@@ -2080,11 +2121,6 @@ func (e *Engine) releaseRunLock(runID string) {
 	delete(e.activeCancels, runID)
 	doneCh := e.activeRunDone[runID]
 	delete(e.activeRunDone, runID)
-	for path, owner := range e.activeWorkspaces {
-		if owner == runID {
-			delete(e.activeWorkspaces, path)
-		}
-	}
 	e.mu.Unlock()
 	if doneCh != nil {
 		close(doneCh)

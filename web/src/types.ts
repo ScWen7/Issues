@@ -956,6 +956,17 @@ export interface KnowledgeHealthSummary {
   }
 }
 
+export interface WorkspaceWaitState {
+  waiting: boolean
+  workspacePath: string
+  canonicalPath?: string
+  position: number
+  holderRunId: string
+  holderTaskId?: string
+  holderTaskTitle?: string
+  queuedAt: string
+}
+
 export interface RunDetailResponse {
   run: Run
   task: Task
@@ -969,6 +980,7 @@ export interface RunDetailResponse {
   contextReceipts: ContextReceipt[]
   events: AttemptEvent[]
   workspaceState?: WorkspaceState
+  workspaceWait?: WorkspaceWaitState | null
 }
 
 export interface PlatformAction {

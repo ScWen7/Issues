@@ -132,6 +132,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
 	s.mux.HandleFunc("POST /api/runs/{id}/stop", s.handleStopRun)
+	s.mux.HandleFunc("POST /api/runs/{id}/switch-worktree", s.handleSwitchQueuedRunToWorktree)
 	s.mux.HandleFunc("POST /api/runs/{id}/takeover", s.handleTakeoverRun)
 	s.mux.HandleFunc("POST /api/runs/{id}/handback", s.handleHandbackRun)
 	s.mux.HandleFunc("POST /api/runs/{id}/steer", s.handleSteerRun)
@@ -816,6 +817,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		"contextReceipts":     nonNil(ctxReceipts),
 		"events":              nonNil(events),
 		"workspaceState":      workspaceState,
+		"workspaceWait":       s.engine.WorkspaceWaitState(runID),
 	})
 }
 
@@ -862,6 +864,20 @@ func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, attempt)
+}
+
+func (s *Server) handleSwitchQueuedRunToWorktree(w http.ResponseWriter, r *http.Request) {
+	run, err := s.engine.SwitchQueuedRunToWorktree(r.Context(), r.PathValue("id"))
+	switch {
+	case errors.Is(err, repo.ErrNotFound):
+		writeErr(w, http.StatusNotFound, err)
+	case errors.Is(err, workflow.ErrInvalidAdvance), errors.Is(err, workflow.ErrRunBusy), errors.Is(err, workflow.ErrHumanTakeoverActive):
+		writeErr(w, http.StatusConflict, err)
+	case err != nil:
+		writeErr(w, http.StatusBadRequest, err)
+	default:
+		writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "run": run})
+	}
 }
 
 func (s *Server) handleStopRun(w http.ResponseWriter, r *http.Request) {
