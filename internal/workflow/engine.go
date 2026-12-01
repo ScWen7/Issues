@@ -2144,7 +2144,13 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		// Real-time git workspace snapshot check at the exact moment of clicking "Accept":
 		// detects manual edits in IDE or untracked files added after review!
 		effectiveHead := run.CurrentHeadCommit
-		if snap, snapErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); snapErr == nil && snap.IsGitRepo && snap.Token != "" {
+		snap, snapErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath)
+		if receipt.HeadCommit != "" && run.WorkspacePath != "" && (snapErr != nil || !snap.IsGitRepo || snap.Token == "") {
+			receipt.Stale = true
+			receipt.StaleReason = "当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收"
+			_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+		}
+		if snapErr == nil && snap.IsGitRepo && snap.Token != "" {
 			effectiveHead = snap.Token
 			if receipt.HeadCommit != "" && snap.Token != receipt.HeadCommit && !receipt.Stale {
 				reason := fmt.Sprintf("检测到你在审查后修改了工作区代码（回执快照 %s，当前 %s），请重跑审查补齐证据后再验收",
@@ -2158,22 +2164,24 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			}
 		}
 		if len(receipt.RepoSnapshots) > 0 || len(run.RepoWorkspaces) > 0 {
-			if proj, pErr := e.store.GetProject(ctx, run.ProjectID); pErr == nil {
-				liveSnaps := e.captureRunRepoSnapshots(ctx, proj, run)
-				if stale, reason := receipt.EvaluateRepoSnapshotsStale(liveSnaps); stale && !receipt.Stale {
-					receipt.Stale = true
-					receipt.StaleReason = reason
-					_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
-					for k, tok := range liveSnaps {
-						if rw, ok := run.RepoWorkspaces[k]; ok {
-							rw.HeadCommit = tok
-							run.RepoWorkspaces[k] = rw
-						}
+			proj, pErr := e.store.GetProject(ctx, run.ProjectID)
+			if pErr != nil {
+				return domain.AcceptanceDecision{}, pErr
+			}
+			liveSnaps := e.captureRunRepoSnapshots(ctx, proj, run)
+			if stale, reason := receipt.EvaluateRepoSnapshotsStale(liveSnaps); stale && !receipt.Stale {
+				receipt.Stale = true
+				receipt.StaleReason = reason
+				_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+				for k, tok := range liveSnaps {
+					if rw, ok := run.RepoWorkspaces[k]; ok {
+						rw.HeadCommit = tok
+						run.RepoWorkspaces[k] = rw
 					}
-					run.CurrentHeadCommit = effectiveHead
-					run.UpdatedAt = now
-					_ = e.store.UpdateRun(ctx, run)
 				}
+				run.CurrentHeadCommit = effectiveHead
+				run.UpdatedAt = now
+				_ = e.store.UpdateRun(ctx, run)
 			}
 		}
 
@@ -2471,6 +2479,7 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 	attempt domain.NodeAttempt,
 	raw json.RawMessage,
 	report *domain.CheckerReport,
+	verifiedSnapshots *receiptVerifiedSnapshots,
 ) error {
 	var parsed struct {
 		ReviewSummary      string                        `json:"review_summary"`
@@ -2601,17 +2610,21 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 	if headCommit == "" {
 		headCommit = run.CurrentHeadCommit
 	}
-	if len(run.RepoWorkspaces) > 0 && run.WorkspacePath != "" {
-		if pSnap, pErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); pErr == nil && pSnap.IsGitRepo && pSnap.Token != "" {
-			headCommit = pSnap.Token
-		} else if run.CurrentHeadCommit != "" {
-			headCommit = run.CurrentHeadCommit
-		} else {
-			headCommit = ""
+	var repoSnaps map[string]string
+	if verifiedSnapshots != nil {
+		repoSnaps = verifiedSnapshots.RepoSnapshots
+		headCommit = verifiedSnapshots.HeadCommit
+	} else {
+		if len(run.RepoWorkspaces) > 0 && run.WorkspacePath != "" {
+			if pSnap, pErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); pErr == nil && pSnap.IsGitRepo && pSnap.Token != "" {
+				headCommit = pSnap.Token
+			} else {
+				headCommit = run.CurrentHeadCommit
+			}
 		}
+		repoSnaps = e.captureRunRepoSnapshots(ctx, proj, run)
 	}
-	repoSnaps := e.captureRunRepoSnapshots(ctx, proj, run)
-	if headCommit == "" && len(repoSnaps) > 0 {
+	if verifiedSnapshots == nil && headCommit == "" && len(repoSnaps) > 0 {
 		if pk := strings.TrimSpace(proj.PrimaryRepoName()); pk != "" && repoSnaps[pk] != "" {
 			headCommit = repoSnaps[pk]
 		} else {

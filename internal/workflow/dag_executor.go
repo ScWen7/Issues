@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -350,15 +352,16 @@ func computeAffectedPlanNodeKeys(all []domain.StagePlanNode, seeds []string, inc
 }
 
 type dagWorkerOutcome struct {
-	node           domain.StagePlanNode
-	repoLock       string
-	baseCommit     string
-	branch         string
-	queueCancelled bool
-	isForEach      bool
-	stageRes       StageResult
-	attempt        domain.NodeAttempt
-	err            error
+	releaseWorkspace func()
+	node             domain.StagePlanNode
+	repoLock         string
+	baseCommit       string
+	branch           string
+	queueCancelled   bool
+	isForEach        bool
+	stageRes         StageResult
+	attempt          domain.NodeAttempt
+	err              error
 }
 
 func effectivePlanNodeRepoKey(proj domain.Project, act domain.NodeActivation, spec domain.PlanNodeSpec) string {
@@ -506,6 +509,17 @@ func (e *Engine) executeImplementDAGLocked(
 	resultsCh := make(chan dagWorkerOutcome, maxParallel+4)
 	var wg sync.WaitGroup
 	stopDispatch := finalGateStepRetry
+
+	// The last writer keeps its directory until the receipt is issued. Release
+	// before waiting for another worker so queues across runs keep progressing.
+	var lastWorkspaceRelease func()
+	holdWorkspaceUntilReceipt := func(release func()) {
+		if lastWorkspaceRelease != nil {
+			lastWorkspaceRelease()
+		}
+		lastWorkspaceRelease = release
+	}
+	defer holdWorkspaceUntilReceipt(nil)
 
 	for {
 		if ctx.Err() != nil && !stopDispatch {
@@ -761,7 +775,7 @@ func (e *Engine) executeImplementDAGLocked(
 								out.err, out.queueCancelled = err, waited
 								return
 							}
-							defer release()
+							out.releaseWorkspace = release
 							out.baseCommit, out.branch, out.err = e.reanchorSharedWorkspaceLocked(ctx, runSnap, workDir, targetEffRepo, nodeCopy.NodeKey, baseCommit, waited || firstInRepo)
 							if out.err != nil {
 								return
@@ -786,7 +800,9 @@ func (e *Engine) executeImplementDAGLocked(
 			break
 		}
 
+		holdWorkspaceUntilReceipt(nil)
 		out := <-resultsCh
+		lastWorkspaceRelease = out.releaseWorkspace
 		delete(inFlight, out.node.NodeKey)
 		delete(activeRepos, out.repoLock)
 		if out.attempt.ID != "" {
@@ -1144,7 +1160,7 @@ func (e *Engine) executeImplementDAGLocked(
 			fgAlias = in.ModelAlias
 			fgModelOvr = in.ModelOverride
 		}
-		fgAtt, fgErr := e.executeFinalGateNodeLocked(ctx, proj, task, &run, act, fgSOP, approvedPlan, planNodes, in.DisableWorktree, usedRepos, fgAction, fgStepKey, fgPrompt, fgAlias, fgModelOvr)
+		fgAtt, fgErr := e.executeFinalGateNodeLocked(ctx, proj, task, &run, act, fgSOP, approvedPlan, planNodes, in.DisableWorktree, usedRepos, fgAction, fgStepKey, fgPrompt, fgAlias, fgModelOvr, holdWorkspaceUntilReceipt)
 		if fgAtt.ID != "" {
 			lastAttempt = fgAtt
 		}
@@ -1827,6 +1843,7 @@ func (e *Engine) executeFinalGateNodeLocked(
 	promptOverride string,
 	modelAlias string,
 	modelOverride *domain.ModelSpec,
+	holdWorkspaceUntilReceipt func(func()),
 ) (domain.NodeAttempt, error) {
 	if action == "" {
 		action = StageActionStart
@@ -1881,11 +1898,12 @@ func (e *Engine) executeFinalGateNodeLocked(
 		return domain.NodeAttempt{}, wsErr
 	}
 	if disableWorktree {
+		holdWorkspaceUntilReceipt(nil)
 		release, waited, err := e.acquireSharedWorkspace(ctx, *run, task, workDir, effRepo, fgPN.NodeKey)
 		if err != nil {
 			return domain.NodeAttempt{}, err
 		}
-		defer release()
+		holdWorkspaceUntilReceipt(release)
 		base, branch, err := e.reanchorSharedWorkspaceLocked(ctx, *run, workDir, effRepo, fgPN.NodeKey, baseCommit, waited || !usedRepos[effRepo])
 		if err != nil {
 			return domain.NodeAttempt{}, err
@@ -1971,26 +1989,27 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 	if err != nil {
 		return lastAttempt, err
 	}
-	planNodes, _ := e.store.ListStagePlanNodes(ctx, act.ID)
+	planNodes, err := e.store.ListStagePlanNodes(ctx, act.ID)
+	if err != nil {
+		return lastAttempt, err
+	}
 	pnByID := make(map[string]domain.StagePlanNode, len(planNodes))
 	for _, pn := range planNodes {
 		pnByID[pn.ID] = pn
 	}
 	defaultSOP := e.effectiveActivationSOP(ctx, run, domain.StageImplement, &act)
 
-	var mergedReport *domain.CheckerReport
+	repoReports := make(map[string]*domain.CheckerReport)
 	var (
 		implSummaries    []string
 		reviewSummaries  []string
-		verifiable       string
-		expEntry         string
+		versions         []string
+		entries          []string
 		foundUntouched   []string
 		manualConfirm    []string
 		securityChecks   []domain.SecurityRedlineCheck
 		waivedReviews    []domain.WaivedReviewRecord
-		acBest           = make(map[string]domain.ACVerificationItem)
 		lastFreshAttempt = lastAttempt
-		latestHeadCommit = run.CurrentHeadCommit
 	)
 	seenUntouched := make(map[string]bool)
 	seenManual := make(map[string]bool)
@@ -2013,87 +2032,39 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 		}
 	}
 
-	// Guard against unverified workspace drift after a waived review before publishing the receipt.
 	resolveAttemptWorkDir := func(a domain.NodeAttempt) string {
-		workDir := run.WorkspacePath
 		if pn := pnByID[a.PlanNodeID]; pn.ID != "" {
-			effRepo := effectivePlanNodeRepoKey(proj, act, pn.Spec)
-			if wDir, _, wErr := e.resolvePlanNodeWorkspaceLocked(ctx, proj, &run, effRepo, false); wErr == nil && wDir != "" {
-				workDir = wDir
+			key := effectivePlanNodeRepoKey(proj, act, pn.Spec)
+			if rw, ok := run.RepoWorkspaces[key]; ok {
+				return rw.WorkspacePath
 			}
-		}
-		return workDir
-	}
-	latestHeadByWorkDir := make(map[string]domain.NodeAttempt)
-	for _, skKey := range latestFreshOrder {
-		a := latestFreshByStep[skKey]
-		if strings.TrimSpace(a.HeadCommit) == "" {
-			continue
-		}
-		wd := resolveAttemptWorkDir(a)
-		prev, exists := latestHeadByWorkDir[wd]
-		if !exists || a.StartedAt.After(prev.StartedAt) || (a.StartedAt.Equal(prev.StartedAt) && a.AttemptNumber >= prev.AttemptNumber) {
-			latestHeadByWorkDir[wd] = a
-		}
-	}
-	for _, skKey := range latestFreshOrder {
-		a := latestFreshByStep[skKey]
-		if a.GateVerdict != "waived" {
-			continue
-		}
-		pn := pnByID[a.PlanNodeID]
-		workDir := resolveAttemptWorkDir(a)
-		drifted := a.AgreementVersion != task.AgreementVersion
-		if !drifted {
-			expectedToken := strings.TrimSpace(a.HeadCommit)
-			if latestInDir, ok := latestHeadByWorkDir[workDir]; ok && strings.TrimSpace(latestInDir.HeadCommit) != "" && latestInDir.ID != a.ID && latestInDir.StartedAt.After(a.StartedAt) {
-				expectedToken = strings.TrimSpace(latestInDir.HeadCommit)
-			}
-			if snap, sErr := runtime.SnapshotWorkspace(ctx, workDir); sErr == nil && snap.IsGitRepo {
-				if snap.Token == "" || expectedToken == "" || snap.Token != expectedToken {
-					drifted = true
+			if key != "" {
+				if len(proj.Repos) > 1 {
+					entry, exists := proj.FindRepo(key)
+					if !exists || entry.Path != run.WorkspacePath {
+						return ""
+					}
+				} else if len(run.RepoWorkspaces) > 0 {
+					return ""
 				}
 			}
 		}
-		if drifted {
-			reason := "发布交付回执前检测到代码快照或口径已变更，人工放行证据已失效"
-			a.Stale = true
-			a.StaleReason = reason
-			_ = e.store.UpdateNodeAttempt(ctx, a)
-			if pn.ID != "" {
-				pn.Status = domain.PlanNodeStatusFailed
-				pn.ErrorMessage = reason
-				pn.UpdatedAt = time.Now().UTC()
-				_ = e.store.UpdateStagePlanNode(ctx, pn)
-			}
-			now := time.Now().UTC()
-			act.Status = domain.NodeStatusBlocked
-			act.UpdatedAt = now
-			run.Status = domain.RunStatusFailed
-			run.UpdatedAt = now
-			_ = e.store.UpdateNodeActivation(ctx, act)
-			_ = e.store.UpdateRun(ctx, run)
-			e.emitRunSystemEvent(ctx, run.ID, a.ID, map[string]any{
-				"event":    "workspace_drifted",
-				"stageKey": domain.StageImplement,
-				"message":  reason,
-			})
-			return lastFreshAttempt, fmt.Errorf("%s", reason)
-		}
+		return run.WorkspacePath
 	}
 
 	for _, skKey := range latestFreshOrder {
 		a := latestFreshByStep[skKey]
 		lastFreshAttempt = a
-		if a.HeadCommit != "" {
-			latestHeadCommit = a.HeadCommit
+		repoKey := effectivePlanNodeRepoKey(proj, act, pnByID[a.PlanNodeID].Spec)
+		if _, exists := repoReports[repoKey]; !exists {
+			repoReports[repoKey] = nil
 		}
 		if a.StepKind == domain.StepKindCheck && a.ArtifactsJSON != "" {
 			var parsed struct {
 				CheckerReport *domain.CheckerReport `json:"checkerReport"`
 			}
 			if json.Unmarshal([]byte(a.ArtifactsJSON), &parsed) == nil && parsed.CheckerReport != nil {
-				mergedReport = mergeCheckerReports(mergedReport, *parsed.CheckerReport)
+				repoReports[repoKey] = mergeCheckerReports(repoReports[repoKey], *parsed.CheckerReport)
 			}
 		}
 		if a.GatePayloadJSON != "" {
@@ -2102,7 +2073,6 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 				ReviewSummary      string                        `json:"review_summary"`
 				VerifiableVersion  string                        `json:"verifiable_version"`
 				ExperienceEntry    string                        `json:"experience_entry"`
-				ACCoverage         []domain.ACVerificationItem   `json:"ac_coverage"`
 				SecurityChecks     []domain.SecurityRedlineCheck `json:"security_checks"`
 				FoundButUntouched  []string                      `json:"found_but_untouched"`
 				ManualConfirmItems []string                      `json:"manual_confirm_items"`
@@ -2115,10 +2085,10 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 					reviewSummaries = append(reviewSummaries, rs)
 				}
 				if strings.TrimSpace(p.VerifiableVersion) != "" {
-					verifiable = strings.TrimSpace(p.VerifiableVersion)
+					versions = append(versions, strings.TrimSpace(p.VerifiableVersion))
 				}
 				if strings.TrimSpace(p.ExperienceEntry) != "" {
-					expEntry = strings.TrimSpace(p.ExperienceEntry)
+					entries = append(entries, strings.TrimSpace(p.ExperienceEntry))
 				}
 				for _, u := range p.FoundButUntouched {
 					if u = strings.TrimSpace(u); u != "" && !seenUntouched[u] {
@@ -2134,12 +2104,6 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 				}
 				if len(p.SecurityChecks) > 0 {
 					securityChecks = append(securityChecks, p.SecurityChecks...)
-				}
-				for _, ac := range p.ACCoverage {
-					prev, exists := acBest[ac.ACID]
-					if !exists || acStatusRank(ac.Status) >= acStatusRank(prev.Status) {
-						acBest[ac.ACID] = ac
-					}
 				}
 			}
 		}
@@ -2158,38 +2122,42 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 		}
 	}
 
-	// Verify live primary workspace hasn't drifted outside checks.
-	if latestHeadCommit != "" {
-		if verifySnap, vErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); vErr == nil && verifySnap.IsGitRepo && verifySnap.Token != "" && verifySnap.Token != latestHeadCommit {
-			// Refresh primary snapshot only if no workspace drift invalidated verified check attempts?
-			// Keep strict Step 4 check behavior when primary worktree was dirty outside steps.
+	verifiedAttempts := make([]domain.NodeAttempt, 0, len(latestFreshOrder))
+	for _, key := range latestFreshOrder {
+		verifiedAttempts = append(verifiedAttempts, latestFreshByStep[key])
+	}
+	if len(repoReports) == 0 {
+		repoReports[proj.PrimaryRepoName()] = nil
+	}
+	for key, report := range repoReports {
+		if report == nil {
+			workspace := run
+			if rw, ok := run.RepoWorkspaces[key]; ok {
+				workspace.WorkspacePath, workspace.BaseCommit = rw.WorkspacePath, rw.BaseCommit
+			}
+			workspace.RepoWorkspaces = nil
+			rep := e.collectWorkspaceSnapshotReport(ctx, workspace, proj)
+			repoReports[key] = &rep
 		}
 	}
-	if mergedReport == nil {
-		rep := e.collectWorkspaceSnapshotReport(ctx, run, proj)
-		mergedReport = &rep
-	}
+	mergedReport := mergeRepoCheckerReports(repoReports)
 
-	// Merge AC coverage slice deterministically.
-	var aggAC []domain.ACVerificationItem
-	for _, ac := range task.Agreement.ACs {
-		if item, ok := acBest[ac.ID]; ok {
-			aggAC = append(aggAC, item)
-		}
-	}
-	if len(aggAC) == 0 && len(acBest) > 0 {
-		for _, item := range acBest {
-			aggAC = append(aggAC, item)
-		}
-	}
+	aggAC := aggregateDAGACCoverage(verifiedAttempts, task, proj, act, pnByID, defaultSOP)
 
 	mergedSummary := strings.Join(implSummaries, "；")
+	expEntry, additionalEntries := receiptExperienceEntries(entries)
+	if len(additionalEntries) > 0 {
+		if len(reviewSummaries) == 0 && mergedSummary != "" {
+			reviewSummaries = append(reviewSummaries, mergedSummary)
+		}
+		reviewSummaries = append(reviewSummaries, "其他体验入口与说明："+strings.Join(additionalEntries, "；"))
+	}
 	mergedReview := strings.Join(reviewSummaries, "；")
 	aggPayload, _ := json.Marshal(map[string]any{
 		"verdict":              "pass",
 		"summary":              mergedSummary,
 		"review_summary":       mergedReview,
-		"verifiable_version":   verifiable,
+		"verifiable_version":   strings.Join(distinctValues(versions), "；"),
 		"experience_entry":     expEntry,
 		"ac_coverage":          aggAC,
 		"security_checks":      securityChecks,
@@ -2198,37 +2166,16 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 		"waived_reviews":       waivedReviews,
 	})
 
+	verifiedSnapshots, err := e.verifyReceiptSnapshots(ctx, proj, task, run, act, planNodes, verifiedAttempts, resolveAttemptWorkDir)
+	if err != nil {
+		return lastFreshAttempt, err
+	}
 	finished := time.Now().UTC()
-	pSnap, pErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath)
-	if pErr == nil && pSnap.IsGitRepo && pSnap.Token != "" {
-		run.CurrentHeadCommit = pSnap.Token
-	} else if len(run.RepoWorkspaces) == 0 && latestHeadCommit != "" && latestHeadCommit != run.CurrentHeadCommit {
-		run.CurrentHeadCommit = latestHeadCommit
-	}
-	for k, rw := range run.RepoWorkspaces {
-		if rw.WorkspacePath == "" {
-			continue
-		}
-		if rSnap, rErr := runtime.SnapshotWorkspace(ctx, rw.WorkspacePath); rErr == nil && rSnap.IsGitRepo && rSnap.Token != "" {
-			rw.HeadCommit = rSnap.Token
-			run.RepoWorkspaces[k] = rw
-		}
-	}
-	if (pErr != nil || !pSnap.IsGitRepo) && len(run.RepoWorkspaces) > 0 {
-		if pk := strings.TrimSpace(proj.PrimaryRepoName()); pk != "" && run.RepoWorkspaces[pk].HeadCommit != "" {
-			run.CurrentHeadCommit = run.RepoWorkspaces[pk].HeadCommit
-		} else {
-			rwKeys := make([]string, 0, len(run.RepoWorkspaces))
-			for k := range run.RepoWorkspaces {
-				rwKeys = append(rwKeys, k)
-			}
-			sort.Strings(rwKeys)
-			for _, k := range rwKeys {
-				if run.RepoWorkspaces[k].HeadCommit != "" {
-					run.CurrentHeadCommit = run.RepoWorkspaces[k].HeadCommit
-					break
-				}
-			}
+	run.CurrentHeadCommit = verifiedSnapshots.HeadCommit
+	for key, token := range verifiedSnapshots.RepoSnapshots {
+		if rw, ok := run.RepoWorkspaces[key]; ok {
+			rw.HeadCommit = token
+			run.RepoWorkspaces[key] = rw
 		}
 	}
 	if len(run.RepoWorkspaces) > 0 {
@@ -2246,7 +2193,7 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 	} else if anchor.HeadCommit == "" && mergedReport != nil && mergedReport.HeadCommit != "" {
 		anchor.HeadCommit = mergedReport.HeadCommit
 	}
-	if pubErr := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, mergedReport); pubErr != nil {
+	if pubErr := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, mergedReport, verifiedSnapshots); pubErr != nil {
 		e.failAttemptAndRun(ctx, lastFreshAttempt, "发布交付回执失败："+pubErr.Error())
 		return lastFreshAttempt, pubErr
 	}
@@ -2256,17 +2203,167 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 	return lastFreshAttempt, nil
 }
 
+// aggregateDAGACCoverage first follows step progression within each package, then
+// combines independent package conclusions with failed/stale/pending precedence.
+func aggregateDAGACCoverage(attempts []domain.NodeAttempt, task domain.Task, proj domain.Project, act domain.NodeActivation, planNodes map[string]domain.StagePlanNode, defaultSOP domain.StageSOP) []domain.ACVerificationItem {
+	stepOrder := func(a domain.NodeAttempt) int {
+		sop := resolvePlanNodeSOP(act, planNodes[a.PlanNodeID], defaultSOP)
+		for i, step := range sop.Steps {
+			if step.Key == a.EffectiveStepKey() {
+				return i
+			}
+		}
+		return -1
+	}
+	sort.SliceStable(attempts, func(i, j int) bool {
+		a, b := attempts[i], attempts[j]
+		if !a.StartedAt.Equal(b.StartedAt) {
+			return a.StartedAt.Before(b.StartedAt)
+		}
+		if stepOrder(a) != stepOrder(b) {
+			return stepOrder(a) < stepOrder(b)
+		}
+		return a.AttemptNumber < b.AttemptNumber
+	})
+	byPackage := make(map[string]map[string]domain.ACVerificationItem)
+	for _, a := range attempts {
+		if a.Stale {
+			continue
+		}
+		var payload struct {
+			ACCoverage []domain.ACVerificationItem `json:"ac_coverage"`
+		}
+		if json.Unmarshal([]byte(a.GatePayloadJSON), &payload) != nil {
+			continue
+		}
+		if byPackage[a.PlanNodeID] == nil {
+			byPackage[a.PlanNodeID] = make(map[string]domain.ACVerificationItem)
+		}
+		for _, item := range payload.ACCoverage {
+			if item.ACID != "" {
+				byPackage[a.PlanNodeID][item.ACID] = item
+			}
+		}
+	}
+	packageIDs := make([]string, 0, len(byPackage))
+	for id := range byPackage {
+		packageIDs = append(packageIDs, id)
+	}
+	sort.Strings(packageIDs)
+	merged := make(map[string]domain.ACVerificationItem)
+	for _, id := range packageIDs {
+		pn := planNodes[id]
+		for acID, item := range byPackage[id] {
+			result := domain.ACPackageVerification{PlanNodeKey: pn.NodeKey, PlanNodeTitle: pn.Spec.Title, RepoKey: effectivePlanNodeRepoKey(proj, act, pn.Spec), Status: item.Status, Evidence: item.Evidence}
+			combined, exists := merged[acID]
+			if !exists {
+				combined = item
+				combined.PackageResults = nil
+			}
+			combined.PackageResults = append(combined.PackageResults, result)
+			if acStatusRank(item.Status) > acStatusRank(combined.Status) {
+				combined.Status = item.Status
+			}
+			merged[acID] = combined
+		}
+	}
+	for id, item := range merged {
+		if len(item.PackageResults) > 1 {
+			var evidence []string
+			for _, result := range item.PackageResults {
+				label := result.PlanNodeTitle
+				if label == "" {
+					label = result.PlanNodeKey
+				}
+				if result.RepoKey != "" {
+					label += " / " + result.RepoKey
+				}
+				evidence = append(evidence, fmt.Sprintf("[%s] %s：%s", label, result.Status, result.Evidence))
+			}
+			item.Evidence = strings.Join(evidence, "\n")
+		}
+		if item.Status != domain.ACStatusVerified {
+			item.VerifiedInVersion = 0
+		}
+		merged[id] = item
+	}
+	var out []domain.ACVerificationItem
+	for _, ac := range task.Agreement.ACs {
+		if item, ok := merged[ac.ID]; ok {
+			out = append(out, item)
+			delete(merged, ac.ID)
+		}
+	}
+	remaining := make([]string, 0, len(merged))
+	for id := range merged {
+		remaining = append(remaining, id)
+	}
+	sort.Strings(remaining)
+	for _, id := range remaining {
+		out = append(out, merged[id])
+	}
+	return out
+}
+
 func acStatusRank(st domain.ACVerificationStatus) int {
 	switch st {
-	case domain.ACStatusVerified:
-		return 3
 	case domain.ACStatusFailed:
-		return 2
+		return 4
+	case domain.ACStatusStale:
+		return 3
 	case domain.ACStatusPendingVerification:
+		return 2
+	case domain.ACStatusVerified:
 		return 1
 	default:
-		return 0
+		return 2
 	}
+}
+
+// mergeRepoCheckerReports qualifies paths before combining results so identical
+// relative paths and findings in different repositories remain distinct.
+func mergeRepoCheckerReports(reports map[string]*domain.CheckerReport) *domain.CheckerReport {
+	var merged *domain.CheckerReport
+	files := make(map[string][]string)
+	for _, key := range slices.Sorted(maps.Keys(reports)) {
+		report := *reports[key]
+		if key != "" && len(report.ChangedFiles) > 0 {
+			files[key] = distinctValues(report.ChangedFiles)
+		}
+		if len(reports) > 1 {
+			report.ChangedFiles = slices.Clone(report.ChangedFiles)
+			for i, path := range report.ChangedFiles {
+				report.ChangedFiles[i] = key + ":" + path
+			}
+			report.DiffFindings = slices.Clone(report.DiffFindings)
+			for i := range report.DiffFindings {
+				if report.DiffFindings[i].File != "" {
+					report.DiffFindings[i].File = key + ":" + report.DiffFindings[i].File
+				}
+			}
+			// A commit range only describes one Git repository.
+			report.HeadCommit, report.BaseCommit = "", ""
+		}
+		merged = mergeCheckerReports(merged, report)
+	}
+	if merged != nil && len(files) > 0 {
+		merged.RepoChangedFiles = files
+	}
+	return merged
+}
+
+func receiptExperienceEntries(entries []string) (string, []string) {
+	entries = distinctValues(entries)
+	if len(entries) == 0 {
+		return "", nil
+	}
+	for i, entry := range entries {
+		u, err := url.ParseRequestURI(entry)
+		if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && !strings.ContainsAny(entry, " \t\r\n") {
+			return entry, slices.Delete(entries, i, i+1)
+		}
+	}
+	return entries[0], entries[1:]
 }
 
 func isPlanNodeReadyLocked(

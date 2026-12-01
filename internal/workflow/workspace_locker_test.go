@@ -361,6 +361,10 @@ func TestLocalDirectoryMultiRepoDAG(t *testing.T) {
 	p.queued(t, c, b)
 	bc.write <- "frontend-first.txt"
 	cc := receive(t, p.calls)
+	receipts, err := p.store.ListDeliveryReceiptsByTask(t.Context(), b.TaskID)
+	if err != nil || len(receipts) != 1 || receipts[0].RepoSnapshots["frontend"] == "" {
+		t.Fatalf("shared frontend workspace handed to next writer before receipt: receipts=%+v err=%v", receipts, err)
+	}
 	if cc.dir != bc.dir {
 		t.Fatalf("wrong repo after handoff: %s", cc.dir)
 	}

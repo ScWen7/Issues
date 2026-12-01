@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -475,27 +476,31 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	if err := e.validateStageVerificationStepsLocked(ctx, run, latestAct, attempts, *latest, "技术方案"); err != nil {
 		return ConfirmStageResult{}, err
 	}
-	if err := e.ensureRunWorkspaceBound(ctx, &run, proj); err != nil {
+	// Prepare every fallible read and workspace check before committing approval.
+	originalRun := run
+	if strings.TrimSpace(run.WorkspacePath) == "" {
+		if strings.TrimSpace(proj.RepoPath) == "" {
+			return ConfirmStageResult{}, ErrRepoRequired
+		}
+		run.WorkspacePath = strings.TrimSpace(proj.RepoPath)
+	}
+	if in.WorkspaceMode != "" || strings.TrimSpace(in.WorkspacePath) != "" {
+		if err := prepareRunWorkspaceOverride(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
+			return ConfirmStageResult{}, err
+		}
+		disableWT = resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
+	}
+	flow := run.EffectiveFlow()
+	actsAfter, err := e.store.ListNodeActivations(ctx, run.ID)
+	if err != nil {
 		return ConfirmStageResult{}, err
 	}
-
-	latest.Status = domain.NodeStatusSucceeded
-	_ = e.store.UpdateNodeAttempt(ctx, *latest)
-	if act, actErr := e.store.GetNodeActivation(ctx, latest.ActivationID); actErr == nil {
-		act.Status = domain.NodeStatusSucceeded
-		act.UpdatedAt = now
-		_ = e.store.UpdateNodeActivation(ctx, act)
-	}
-	e.resolvePendingGatesForNode(ctx, run.ID, "plan", now)
-
-	flow := run.EffectiveFlow()
-	actsAfter, _ := e.store.ListNodeActivations(ctx, run.ID)
 	nextKey := domain.StageImplement
 	if nextStage, hasNext := nextActiveStageInFlow(flow, domain.StagePlan, skippedStageSet(actsAfter)); hasNext && nextStage.Key != domain.StageAccept {
 		nextKey = nextStage.Key
 	}
-
-	var preCreatedActivationID string
+	var implAct domain.NodeActivation
+	var planNodes []domain.StagePlanNode
 	if nextKey == domain.StageImplement {
 		normPlan, defaultSOP, subSnapshots, prepErr := e.resolveAndFreezeImplementPlan(ctx, proj, task, run, *latest, in.ExecutionPlan)
 		if prepErr != nil {
@@ -507,19 +512,53 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 				round = a.Round + 1
 			}
 		}
-		implAct, actErr := e.createFrozenImplementActivationLocked(ctx, run, normPlan, defaultSOP, subSnapshots, round, "edge")
-		if actErr != nil {
-			return ConfirmStageResult{}, actErr
-		}
-		preCreatedActivationID = implAct.ID
-	}
-
-	if in.WorkspaceMode != "" || strings.TrimSpace(in.WorkspacePath) != "" {
-		if err := e.applyRunWorkspaceOverrideLocked(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
+		implAct, planNodes, err = e.prepareFrozenImplementActivation(ctx, run, normPlan, defaultSOP, subSnapshots, round, "edge")
+		if err != nil {
 			return ConfirmStageResult{}, err
 		}
-		disableWT = resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
 	}
+	approvedAttempt := *latest
+	approvedAttempt.Status = domain.NodeStatusSucceeded
+	approvedActivation, err := e.store.GetNodeActivation(ctx, latest.ActivationID)
+	if err != nil {
+		return ConfirmStageResult{}, err
+	}
+	approvedActivation.Status = domain.NodeStatusSucceeded
+	approvedActivation.UpdatedAt = now
+	runChanged := run.WorkspacePath != originalRun.WorkspacePath || run.WorkspaceMode != originalRun.WorkspaceMode ||
+		run.WorktreeBranch != originalRun.WorktreeBranch || run.BaseCommit != originalRun.BaseCommit ||
+		run.CurrentHeadCommit != originalRun.CurrentHeadCommit || (originalRun.RepoWorkspaces != nil && run.RepoWorkspaces == nil)
+	if runChanged {
+		run.UpdatedAt = now
+	}
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		if err := tx.UpdateNodeAttempt(ctx, approvedAttempt); err != nil {
+			return err
+		}
+		if err := tx.UpdateNodeActivation(ctx, approvedActivation); err != nil {
+			return err
+		}
+		if err := resolvePendingGatesForNode(ctx, tx, run.ID, "plan", now); err != nil {
+			return err
+		}
+		if implAct.ID != "" {
+			if err := tx.CreateNodeActivation(ctx, implAct); err != nil {
+				return err
+			}
+			for _, node := range planNodes {
+				if err := tx.CreateStagePlanNode(ctx, node); err != nil {
+					return err
+				}
+			}
+		}
+		if runChanged {
+			return tx.UpdateRun(ctx, run)
+		}
+		return nil
+	}); err != nil {
+		return ConfirmStageResult{}, err
+	}
+	preCreatedActivationID := implAct.ID
 
 	e.emitRunSystemEvent(ctx, run.ID, latest.ID, map[string]any{
 		"event":    "plan_approved",
@@ -584,17 +623,24 @@ func (e *Engine) ensureRunWorkspaceBound(ctx context.Context, run *domain.Run, p
 }
 
 func (e *Engine) resolvePendingGatesForNode(ctx context.Context, runID, nodeKey string, now time.Time) {
-	gates, err := e.store.ListHumanGatesByRun(ctx, runID)
+	_ = resolvePendingGatesForNode(ctx, e.store, runID, nodeKey, now)
+}
+
+func resolvePendingGatesForNode(ctx context.Context, store repo.Store, runID, nodeKey string, now time.Time) error {
+	gates, err := store.ListHumanGatesByRun(ctx, runID)
 	if err != nil {
-		return
+		return err
 	}
 	for _, g := range gates {
 		if g.NodeKey == nodeKey && g.Status == domain.HumanGatePending {
 			g.Status = domain.HumanGateResolved
 			g.ResolvedAt = &now
-			_ = e.store.UpdateHumanGate(ctx, g)
+			if err := store.UpdateHumanGate(ctx, g); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 // upsertStageHumanGate maintains at most one pending HumanGate per (run, stageKey),
@@ -865,7 +911,10 @@ func (e *Engine) resolveAndFreezeImplementPlan(
 		return domain.ExecutionPlan{}, domain.StageSOP{}, nil, fmt.Errorf("%w: %v", ErrInvalidAdvance, err)
 	}
 
-	allSOPs, _ := e.store.ListStageSOPsByStage(ctx, proj.ID, domain.StageImplement)
+	allSOPs, err := e.store.ListStageSOPsByStage(ctx, proj.ID, domain.StageImplement)
+	if err != nil {
+		return domain.ExecutionPlan{}, domain.StageSOP{}, nil, err
+	}
 	sopByKey := make(map[string]domain.StageSOP, len(allSOPs))
 	for _, s := range allSOPs {
 		sopByKey[s.EffectiveSOPKey()] = s
@@ -894,7 +943,7 @@ func (e *Engine) resolveAndFreezeImplementPlan(
 	return normPlan, defaultSOP, subSnapshots, nil
 }
 
-func (e *Engine) createFrozenImplementActivationLocked(
+func (e *Engine) prepareFrozenImplementActivation(
 	ctx context.Context,
 	run domain.Run,
 	plan domain.ExecutionPlan,
@@ -902,18 +951,18 @@ func (e *Engine) createFrozenImplementActivationLocked(
 	subSnapshots map[string]domain.StageSOP,
 	round int,
 	triggeredBy string,
-) (domain.NodeActivation, error) {
+) (domain.NodeActivation, []domain.StagePlanNode, error) {
 	batches, err := domain.ComputePlanBatches(plan.Nodes)
 	if err != nil {
-		return domain.NodeActivation{}, err
+		return domain.NodeActivation{}, nil, err
 	}
-	var harnessSnap *domain.HarnessSnapshot
-	if proj, pErr := e.store.GetProject(ctx, run.ProjectID); pErr == nil {
-		snap, hErr := e.freezeStageHarnessSnapshot(ctx, proj, domain.StageImplement, defaultSOP, &plan, subSnapshots)
-		if hErr != nil {
-			return domain.NodeActivation{}, hErr
-		}
-		harnessSnap = snap
+	proj, err := e.store.GetProject(ctx, run.ProjectID)
+	if err != nil {
+		return domain.NodeActivation{}, nil, err
+	}
+	harnessSnap, err := e.freezeStageHarnessSnapshot(ctx, proj, domain.StageImplement, defaultSOP, &plan, subSnapshots)
+	if err != nil {
+		return domain.NodeActivation{}, nil, err
 	}
 	now := time.Now().UTC()
 	act := domain.NodeActivation{
@@ -933,9 +982,7 @@ func (e *Engine) createFrozenImplementActivationLocked(
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
-	if err := e.store.CreateNodeActivation(ctx, act); err != nil {
-		return domain.NodeActivation{}, err
-	}
+	var nodes []domain.StagePlanNode
 	for _, n := range plan.Nodes {
 		pn := domain.StagePlanNode{
 			ID:           uuid.NewString(),
@@ -949,11 +996,9 @@ func (e *Engine) createFrozenImplementActivationLocked(
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}
-		if err := e.store.CreateStagePlanNode(ctx, pn); err != nil {
-			return domain.NodeActivation{}, err
-		}
+		nodes = append(nodes, pn)
 	}
-	return act, nil
+	return act, nodes, nil
 }
 
 var _ = runtime.FormatSnapshotShort

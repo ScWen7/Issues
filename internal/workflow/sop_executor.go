@@ -1383,40 +1383,37 @@ func (s *DefaultSOPExecutor) collectReviewWorkspaceDiff(ctx context.Context, inv
 	return rep, dText, tok, true
 }
 
+// distinctValues preserves the order in which evidence was reported.
+func distinctValues[T comparable](groups ...[]T) []T {
+	var values []T
+	seen := make(map[T]bool)
+	for _, group := range groups {
+		for _, value := range group {
+			if !seen[value] {
+				seen[value] = true
+				values = append(values, value)
+			}
+		}
+	}
+	return values
+}
+
 func mergeCheckerReports(prev *domain.CheckerReport, next domain.CheckerReport) *domain.CheckerReport {
 	if prev == nil {
-		cp := next
-		return &cp
+		next.ChangedFiles = distinctValues(next.ChangedFiles)
+		next.DiffFindings = distinctValues(next.DiffFindings)
+		return &next
 	}
 	merged := *prev
 	merged.Passed = prev.Passed && next.Passed
 	if next.HeadCommit != "" {
 		merged.HeadCommit = next.HeadCommit
 	}
-	if len(next.ChangedFiles) > 0 {
-		merged.ChangedFiles = next.ChangedFiles
-	}
-	if len(next.DiffFindings) > 0 {
-		merged.DiffFindings = next.DiffFindings
-	}
+	merged.ChangedFiles = distinctValues(prev.ChangedFiles, next.ChangedFiles)
+	merged.DiffFindings = distinctValues(prev.DiffFindings, next.DiffFindings)
 	merged.CommandResults = append(append([]domain.CheckerCommandResult(nil), prev.CommandResults...), next.CommandResults...)
 	merged.SkippedChecks = append(append([]string(nil), prev.SkippedChecks...), next.SkippedChecks...)
-
-	seen := make(map[string]bool, len(prev.ManualConfirmItems))
-	var manual []string
-	for _, m := range prev.ManualConfirmItems {
-		if !seen[m] {
-			seen[m] = true
-			manual = append(manual, m)
-		}
-	}
-	for _, m := range next.ManualConfirmItems {
-		if !seen[m] {
-			seen[m] = true
-			manual = append(manual, m)
-		}
-	}
-	merged.ManualConfirmItems = manual
+	merged.ManualConfirmItems = distinctValues(prev.ManualConfirmItems, next.ManualConfirmItems)
 	if next.DiffError != "" {
 		merged.DiffError = next.DiffError
 	}

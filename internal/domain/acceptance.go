@@ -51,13 +51,23 @@ const (
 	ACStatusStale               ACVerificationStatus = "stale"
 )
 
+// ACPackageVerification preserves the latest conclusion from one work package.
+type ACPackageVerification struct {
+	PlanNodeKey   string               `json:"planNodeKey,omitempty"`
+	PlanNodeTitle string               `json:"planNodeTitle,omitempty"`
+	RepoKey       string               `json:"repoKey,omitempty"`
+	Status        ACVerificationStatus `json:"status,omitempty"`
+	Evidence      string               `json:"evidence,omitempty"`
+}
+
 // ACVerificationItem links an acceptance criterion to its verification status and evidence.
 type ACVerificationItem struct {
-	ACID              string               `json:"acId"`
-	Text              string               `json:"text"`
-	Status            ACVerificationStatus `json:"status"`
-	Evidence          string               `json:"evidence,omitempty"`
-	VerifiedInVersion int                  `json:"verifiedInVersion,omitempty"`
+	ACID              string                  `json:"acId"`
+	Text              string                  `json:"text"`
+	Status            ACVerificationStatus    `json:"status"`
+	Evidence          string                  `json:"evidence,omitempty"`
+	VerifiedInVersion int                     `json:"verifiedInVersion,omitempty"`
+	PackageResults    []ACPackageVerification `json:"packageResults,omitempty"`
 }
 
 // SecurityRedlineCheck records one security redline verification item in Review.
@@ -136,7 +146,10 @@ func (r DeliveryReceipt) EvaluateRepoSnapshotsStale(current map[string]string) (
 			continue
 		}
 		live, ok := current[repoKey]
-		if !ok || live == "" || live == recorded {
+		if !ok || live == "" {
+			return true, fmt.Sprintf("仓库 %s 当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收", repoKey)
+		}
+		if live == recorded {
 			continue
 		}
 		return true, fmt.Sprintf("仓库 %s 检测到代码变更（回执快照 %s，当前 %s），请重跑验证或刷新证据后再验收",

@@ -140,6 +140,18 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 	if mode == "" && strings.TrimSpace(requestedPath) == "" {
 		return nil
 	}
+	if err := prepareRunWorkspaceOverride(ctx, run, proj, mode, requestedPath); err != nil {
+		return err
+	}
+	run.UpdatedAt = time.Now().UTC()
+	return e.store.UpdateRun(ctx, *run)
+}
+
+// prepareRunWorkspaceOverride validates the selection and only updates the in-memory run.
+func prepareRunWorkspaceOverride(ctx context.Context, run *domain.Run, proj domain.Project, mode domain.WorkspaceMode, requestedPath string) error {
+	if mode == "" && strings.TrimSpace(requestedPath) == "" {
+		return nil
+	}
 	if !mode.IsValid() {
 		return fmt.Errorf("invalid workspaceMode %q", mode)
 	}
@@ -159,6 +171,19 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 	resolvedPath, branch, baseCommit, err := resolveWorkspaceSelection(ctx, proj, effectiveMode, targetPath)
 	if err != nil {
 		return err
+	}
+
+	if effectiveMode == domain.WorkspaceModeLocal || effectiveMode == domain.WorkspaceModeNewWorktree {
+		st, statErr := os.Stat(resolvedPath)
+		if statErr != nil || !st.IsDir() {
+			return fmt.Errorf("所选工作目录不存在：%s", resolvedPath)
+		}
+	}
+	if effectiveMode == domain.WorkspaceModeNewWorktree {
+		snap, snapErr := runtime.SnapshotWorkspace(ctx, resolvedPath)
+		if snapErr != nil || (!snap.IsGitRepo && len(proj.Repos) < 2) {
+			return fmt.Errorf("所选目录无法创建独立 Git Worktree：%s", resolvedPath)
+		}
 	}
 
 	run.WorkspaceMode = effectiveMode
@@ -181,8 +206,7 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 		run.BaseCommit = baseCommit
 		run.CurrentHeadCommit = baseCommit
 	}
-	run.UpdatedAt = time.Now().UTC()
-	return e.store.UpdateRun(ctx, *run)
+	return nil
 }
 
 // SwitchQueuedRunToWorktree leaves the directory queue and restarts the frozen stage in isolation.

@@ -226,7 +226,11 @@ export function AlignmentStageView({
   const [customModeByQ, setCustomModeByQ] = useState<Record<string, boolean>>({})
   const [confirmedACMap, setConfirmedACMap] = useState<Record<string, boolean>>({})
   const [expandedOldDraftIds, setExpandedOldDraftIds] = useState<Record<string, boolean>>({})
-  const [editedPlan, setEditedPlan] = useState<ExecutionPlan | null>(null)
+  const [editedPlan, setEditedPlan] = useState<ExecutionPlan | null>(() =>
+    stage === 'plan' && latestPlanDraft?.execution_plan?.nodes?.length
+      ? structuredClone(latestPlanDraft.execution_plan)
+      : null,
+  )
 
   const latestCompletedKey = `${run.id}:${stage}:${latestCompletedAttempt?.id ?? ''}`
   const lastInitializedKeyRef = useRef<string>('')
@@ -958,6 +962,7 @@ export function AlignmentStageView({
                 (t) => (t.sopKey || 'default') === '_final_gate',
               )
               const repoList = project?.repos ?? []
+              const primaryRepo = repoList.find((repo) => repo.primary)?.name || repoList[0]?.name
               const showSimple =
                 nodes.length === 1 &&
                 !nodes[0].forEach &&
@@ -1033,6 +1038,11 @@ export function AlignmentStageView({
 
               return (
                 <div className="inline-draft-block">
+                  {repoList.length > 1 && pDraft?.fallback_parsed && nodes.length === 1 && nodes[0].kind !== 'checkpoint' && (
+                    <div className="callout warning" role="alert" style={{ marginBottom: 12 }}>
+                      当前方案为纯文本兜底解析，仅生成了单个默认工作包，实际只会执行所选的单一仓库。跨仓协同请调整工作包及仓库，或让 AI 重新输出结构化分工。
+                    </div>
+                  )}
                   <div className="inline-block-head" style={{ marginBottom: 8 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <span>分工计划（{nodes.length} 个工作包）</span>
@@ -1049,7 +1059,11 @@ export function AlignmentStageView({
                           第 {bNum + 1} 批{grouped.get(bNum)!.length > 1 ? '（同批可并行）' : ''}
                         </div>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 8 }}>
-                          {grouped.get(bNum)!.map(({ node, idx }) => (
+                          {grouped.get(bNum)!.map(({ node, idx }) => {
+                            const templateRepo = selectableSOPs.find(
+                              (template) => (template.sopKey || 'default') === (node.sopKey || 'default'),
+                            )?.targetRepo?.trim()
+                            return (
                             <div
                               key={node.id}
                               className="surface-card"
@@ -1105,6 +1119,7 @@ export function AlignmentStageView({
                                     value={node.repoKey || ''}
                                     onChange={(e) => updateNode(idx, { repoKey: e.target.value })}
                                   >
+                                    <option value="">{templateRepo ? `模板默认仓库: ${templateRepo}` : `默认主仓库: ${primaryRepo}`}</option>
                                     {repoList.map((r) => (
                                       <option key={r.name} value={r.name}>
                                         仓库: {r.name}
@@ -1122,7 +1137,8 @@ export function AlignmentStageView({
                                 )}
                               </div>
                             </div>
-                          ))}
+                            )
+                          })}
                         </div>
                       </div>
                     ))}

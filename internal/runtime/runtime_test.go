@@ -369,17 +369,48 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 }
 
 type fakeThinkingCaptureBackend struct {
-	gotThinking string
+	gotThinking  string
+	gotExtraArgs []string
 }
 
 func (f *fakeThinkingCaptureBackend) Execute(_ context.Context, _ string, _ string, opts runtime.BackendExecOptions) (*runtime.BackendSession, error) {
 	f.gotThinking = opts.ThinkingLevel
+	f.gotExtraArgs = append([]string(nil), opts.ExtraArgs...)
 	msgCh := make(chan runtime.BackendMessage, 1)
 	resCh := make(chan runtime.BackendResult, 1)
 	close(msgCh)
 	resCh <- runtime.BackendResult{Status: "completed", Output: "ok"}
 	close(resCh)
 	return &runtime.BackendSession{Messages: msgCh, Result: resCh}, nil
+}
+
+func TestGateEnforcingExecutorNoCodeAccessDisallowsHostTools(t *testing.T) {
+	for _, provider := range []string{"claude", "codebuddy"} {
+		t.Run(provider, func(t *testing.T) {
+			fake := &fakeThinkingCaptureBackend{}
+			executor := runtime.NewGateEnforcingExecutor(fake, "/usr/local/bin/agentplatform")
+			_, err := executor.Execute(context.Background(), runtime.ExecuteRequest{
+				AttemptID: "att-no-code", WorkspacePath: t.TempDir(),
+				Model:  domain.ModelSpec{Provider: provider, ExtraArgs: []string{"--verbose"}},
+				Prompt: "clarify product requirements", NoCodeAccess: true, ReadOnly: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			flag := slices.Index(fake.gotExtraArgs, "--disallowedTools")
+			if flag < 0 {
+				t.Fatalf("missing --disallowedTools: %v", fake.gotExtraArgs)
+			}
+			for _, tool := range []string{"AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Glob", "Grep", "Bash", "LS"} {
+				if !slices.Contains(fake.gotExtraArgs[flag+1:], tool) {
+					t.Errorf("missing disallowed tool %s: %v", tool, fake.gotExtraArgs)
+				}
+			}
+			if !slices.Contains(fake.gotExtraArgs, "--verbose") {
+				t.Errorf("lost configured extra args: %v", fake.gotExtraArgs)
+			}
+		})
+	}
 }
 
 func TestGateEnforcingExecutorForwardsThinkingLevel(t *testing.T) {

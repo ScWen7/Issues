@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,9 +122,11 @@ func TestCrossRepoParallelAndSameRepoSerialMutex(t *testing.T) {
 					}
 					time.Sleep(25 * time.Millisecond)
 					payload, _ := json.Marshal(map[string]any{
-						"verdict":       "pass",
-						"summary":       "be1 完成",
-						"changed_files": []string{"be1.txt"},
+						"verdict":            "pass",
+						"summary":            "be1 完成",
+						"verifiable_version": "api-v1",
+						"experience_entry":   "请先登录",
+						"changed_files":      []string{"be1.txt"},
 					})
 					return runtime.ExecuteResult{
 						SessionID:      "s-be1",
@@ -149,9 +152,11 @@ func TestCrossRepoParallelAndSameRepoSerialMutex(t *testing.T) {
 						return runtime.ExecuteResult{}, err
 					}
 					payload, _ := json.Marshal(map[string]any{
-						"verdict":       "pass",
-						"summary":       "fe1 完成",
-						"changed_files": []string{"fe1.tsx"},
+						"verdict":            "pass",
+						"summary":            "fe1 完成",
+						"verifiable_version": "ui-v3",
+						"experience_entry":   "https://preview.example.com/ui",
+						"changed_files":      []string{"fe1.tsx"},
 					})
 					return runtime.ExecuteResult{
 						SessionID:      "s-fe1",
@@ -172,9 +177,11 @@ func TestCrossRepoParallelAndSameRepoSerialMutex(t *testing.T) {
 					}
 					time.Sleep(25 * time.Millisecond)
 					payload, _ := json.Marshal(map[string]any{
-						"verdict":       "pass",
-						"summary":       "be2 完成",
-						"changed_files": []string{"be2.txt"},
+						"verdict":            "pass",
+						"summary":            "be2 完成",
+						"verifiable_version": "api-v1",
+						"experience_entry":   "https://preview.example.com/api",
+						"changed_files":      []string{"be2.txt"},
 					})
 					return runtime.ExecuteResult{
 						SessionID:      "s-be2",
@@ -287,12 +294,39 @@ func TestCrossRepoParallelAndSameRepoSerialMutex(t *testing.T) {
 		t.Fatalf("expected delivery receipt published")
 	}
 	receipt := receipts[0]
+	wantScope := []string{"backend:be1.txt", "backend:be2.txt", "frontend:fe1.tsx"}
+	if !slices.Equal(receipt.ChangeScope, wantScope) {
+		t.Fatalf("receipt scope = %v, want %v", receipt.ChangeScope, wantScope)
+	}
+	for _, version := range []string{"api-v1", "ui-v3"} {
+		if strings.Count(receipt.VerifiableVersion, version) != 1 {
+			t.Fatalf("missing or duplicate version %s in %s", version, receipt.VerifiableVersion)
+		}
+	}
+	if receipt.ExperienceEntry != "https://preview.example.com/ui" ||
+		!strings.Contains(receipt.ReviewSummary, "请先登录") ||
+		!strings.Contains(receipt.ReviewSummary, "https://preview.example.com/api") {
+		t.Fatalf("unexpected experience entries: %q, %q", receipt.ExperienceEntry, receipt.ReviewSummary)
+	}
 	if receipt.RepoSnapshots["backend"] == "" || receipt.RepoSnapshots["frontend"] == "" {
 		t.Fatalf("expected RepoSnapshots for backend & frontend, got %+v", receipt.RepoSnapshots)
 	}
 	wsState := engine.InspectWorkspaceState(ctx, run, receipts)
 	if !wsState.MatchesLatestReceipt || len(wsState.RepoStates) != 2 {
 		t.Fatalf("expected clean workspace state with 2 repoStates, got %+v", wsState)
+	}
+
+	// An unavailable workspace must not borrow a matching token from the primary.
+	missingWorkspace := run
+	missingWorkspace.RepoWorkspaces = map[string]domain.RepoWorkspace{"backend": run.RepoWorkspaces["backend"], "frontend": {}}
+	missingState := engine.InspectWorkspaceState(ctx, missingWorkspace, receipts)
+	if missingState.MatchesLatestReceipt || !strings.Contains(missingState.DriftReason, "frontend") || missingState.RepoStates[1].MatchesLatestReceipt {
+		t.Fatalf("expected unreadable frontend evidence to block acceptance in the UI: %+v", missingState)
+	}
+	delete(missingWorkspace.RepoWorkspaces, "frontend")
+	missingState = engine.InspectWorkspaceState(ctx, missingWorkspace, receipts)
+	if missingState.MatchesLatestReceipt || !strings.Contains(missingState.DriftReason, "frontend") {
+		t.Fatalf("receipt repository missing from run: %+v", missingState)
 	}
 
 	// 4. Editing a file in the secondary repo worktree triggers drift detection and ErrStaleReceipt on acceptance.
@@ -598,5 +632,68 @@ func TestMultiRepoParentRootWorkspaceLazyAllocation(t *testing.T) {
 	})
 	if !errors.Is(accErr, workflow.ErrStaleReceipt) {
 		t.Fatalf("expected ErrStaleReceipt after web worktree drift, got %v", accErr)
+	}
+}
+
+func TestDecideAcceptanceRequiresAllRecordedWorkspaces(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	primary, secondary := initTempGitRepo(t), initTempGitRepo(t)
+	proj := seedMultiRepoProject(t, ctx, store, primary, secondary)
+	engine := workflow.NewEngine(store, &runtime.MockExecutor{}, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	snapshots := make(map[string]string)
+	for key, dir := range map[string]string{"backend": primary, "frontend": secondary} {
+		snap, err := runtime.SnapshotWorkspace(ctx, dir)
+		if err != nil || snap.Token == "" {
+			t.Fatalf("snapshot for %s: %v", key, err)
+		}
+		snapshots[key] = snap.Token
+	}
+	for _, scenario := range []string{"unbound-secondary", "unreadable-secondary", "unreadable-primary", "matching"} {
+		t.Run(scenario, func(t *testing.T) {
+			created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: scenario, BusinessSymptom: scenario})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := created.Run
+			flow := run.EffectiveFlow()
+			flow.DistillAfterAccept = false
+			run.FlowSnapshot = &flow
+			run.CurrentHeadCommit = snapshots["backend"]
+			run.WorkspacePath = primary
+			run.RepoWorkspaces = map[string]domain.RepoWorkspace{
+				"backend":  {WorkspacePath: primary, HeadCommit: snapshots["backend"]},
+				"frontend": {WorkspacePath: secondary, HeadCommit: snapshots["frontend"]},
+			}
+			switch scenario {
+			case "unbound-secondary":
+				delete(run.RepoWorkspaces, "frontend")
+			case "unreadable-secondary":
+				run.RepoWorkspaces["frontend"] = domain.RepoWorkspace{WorkspacePath: t.TempDir(), HeadCommit: snapshots["frontend"]}
+			case "unreadable-primary":
+				run.WorkspacePath = t.TempDir()
+			}
+			if err := store.UpdateRun(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+			rc := domain.DeliveryReceipt{ID: scenario, TaskID: created.Task.ID, RunID: run.ID, HeadCommit: snapshots["backend"], RepoSnapshots: snapshots, CheckerPassed: true, AgreementVersion: created.Task.AgreementVersion}
+			if err := store.CreateDeliveryReceipt(ctx, rc); err != nil {
+				t.Fatal(err)
+			}
+			_, err = engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{TaskID: rc.TaskID, DeliveryReceiptID: rc.ID, Outcome: domain.AcceptanceOutcomeAccepted})
+			if scenario == "matching" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, workflow.ErrStaleReceipt) || !strings.Contains(err.Error(), "无法读取") {
+				t.Fatalf("expected unreadable workspace to block acceptance, got %v", err)
+			}
+			stale, err := store.GetDeliveryReceipt(ctx, rc.ID)
+			if err != nil || !stale.Stale || (strings.HasSuffix(scenario, "secondary") && !strings.Contains(stale.StaleReason, "frontend")) {
+				t.Fatalf("incorrect persisted stale reason %q, err=%v", stale.StaleReason, err)
+			}
+		})
 	}
 }

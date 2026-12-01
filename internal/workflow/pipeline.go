@@ -182,6 +182,12 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 		}
 	}
 
+	if latestReceipt != nil && latestReceipt.HeadCommit != "" && run.WorkspacePath != "" && ws.CurrentSnapshot == "" {
+		ws.MatchesLatestReceipt = false
+		ws.DriftReason = "当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收"
+	}
+	liveByRepo := make(map[string]string)
+
 	if len(run.RepoWorkspaces) > 0 {
 		keys := make([]string, 0, len(run.RepoWorkspaces))
 		primaryKey := ""
@@ -222,7 +228,7 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 				MatchesLatestReceipt: true,
 			}
 			isPrimary := (k == primaryKey) || (!hasRW && k == "primary")
-			if hasRW && rw.WorkspacePath != "" {
+			if hasRW {
 				rs.WorkspacePath = rw.WorkspacePath
 				if rw.Branch != "" {
 					rs.Branch = rw.Branch
@@ -255,7 +261,8 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 				}
 			}
 
-			if latestReceipt != nil && rs.CurrentSnapshot != "" {
+			liveByRepo[k] = rs.CurrentSnapshot
+			if latestReceipt != nil {
 				expected := ""
 				if latestReceipt.RepoSnapshots != nil {
 					expected = latestReceipt.RepoSnapshots[k]
@@ -271,6 +278,9 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 						runtime.FormatSnapshotShort(expected),
 						runtime.FormatSnapshotShort(rs.CurrentSnapshot),
 					)
+					if rs.CurrentSnapshot == "" {
+						rs.DriftReason = fmt.Sprintf("仓库 %s 当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收", k)
+					}
 					ws.MatchesLatestReceipt = false
 					if ws.DriftReason == "" {
 						ws.DriftReason = rs.DriftReason
@@ -278,6 +288,11 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 				}
 			}
 			ws.RepoStates = append(ws.RepoStates, rs)
+		}
+	}
+	if latestReceipt != nil && ws.MatchesLatestReceipt {
+		if stale, reason := latestReceipt.EvaluateRepoSnapshotsStale(liveByRepo); stale {
+			ws.MatchesLatestReceipt, ws.DriftReason = false, reason
 		}
 	}
 	return ws
@@ -1555,7 +1570,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 			if anchor.HeadCommit == "" && report.HeadCommit != "" {
 				anchor.HeadCommit = report.HeadCommit
 			}
-			if pubErr := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, report); pubErr != nil {
+			if pubErr := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, report, nil); pubErr != nil {
 				e.failAttemptAndRun(ctx, anchor, "发布交付回执失败："+pubErr.Error())
 				return anchor, pubErr
 			}
@@ -1775,11 +1790,12 @@ func (e *Engine) publishStrictDeliveryReceipt(
 	run domain.Run,
 	attempt domain.NodeAttempt,
 	report *domain.CheckerReport,
+	verifiedSnapshots *receiptVerifiedSnapshots,
 ) error {
 	if report != nil && !report.Passed {
 		return fmt.Errorf("checker report did not pass")
 	}
-	if err := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, json.RawMessage(attempt.GatePayloadJSON), report); err != nil {
+	if err := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, json.RawMessage(attempt.GatePayloadJSON), report, verifiedSnapshots); err != nil {
 		return err
 	}
 	finished := time.Now().UTC()
@@ -1892,7 +1908,7 @@ func (e *Engine) refreshDeliveryReceiptLocked(ctx context.Context, runID string)
 		anchor.HeadCommit = snapToken
 	}
 
-	if err := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, &report); err != nil {
+	if err := e.publishStrictDeliveryReceipt(ctx, proj, task, run, anchor, &report, nil); err != nil {
 		return anchor, err
 	}
 	return anchor, nil

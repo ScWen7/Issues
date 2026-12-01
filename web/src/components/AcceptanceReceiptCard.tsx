@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../api'
 import type {
   AcceptanceDecision,
+  ACVerificationItem,
   DeliveryReceipt,
   DistillProgress,
   KnowledgeItem,
@@ -138,7 +139,7 @@ export function AcceptanceReceiptCard({
   const failedACs = acCoverage.filter((a) => a.status === 'failed' || a.status === 'stale')
 
   const isAccepted = task.status === 'accepted'
-  const drifted = workspaceState?.isGitRepo && workspaceState.matchesLatestReceipt === false
+  const drifted = workspaceState?.matchesLatestReceipt === false
   const agreementMismatch = receipt.agreementVersion < task.agreementVersion
   const effectiveStale = receipt.stale || Boolean(drifted) || agreementMismatch
 
@@ -469,7 +470,7 @@ export function AcceptanceReceiptCard({
                   <div>
                     <strong>{item.acId}</strong> {item.text}
                   </div>
-                  {item.evidence && (
+                  {(item.packageResults?.length ?? 0) > 1 ? <PackageVerificationDetails item={item} /> : item.evidence && (
                     <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
                       说明：{item.evidence}
                     </div>
@@ -499,7 +500,7 @@ export function AcceptanceReceiptCard({
                     />
                     <span>
                       <strong>{item.acId}</strong> {item.text}
-                      {item.evidence && (
+                      {(item.packageResults?.length ?? 0) > 1 ? <PackageVerificationDetails item={item} /> : item.evidence && (
                         <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
                           {item.evidence}
                         </div>
@@ -520,7 +521,7 @@ export function AcceptanceReceiptCard({
                     <div>
                       <strong>{item.acId}</strong> {item.text}
                     </div>
-                    {item.evidence && (
+                    {(item.packageResults?.length ?? 0) > 1 ? <PackageVerificationDetails item={item} /> : item.evidence && (
                       <div className="muted" style={{ fontSize: 12, marginTop: 3 }}>
                         证据：{item.evidence}
                       </div>
@@ -816,5 +817,22 @@ export function AcceptanceReceiptCard({
         </div>
       )}
     </section>
+  )
+}
+
+function PackageVerificationDetails({ item }: { item: ACVerificationItem }) {
+  const labels = { verified: '已验证', pending_verification: '待核对', failed: '未通过', stale: '已过期' }
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 5, fontSize: 12 }}>
+      {item.packageResults?.map((result, index) => (
+        <div key={`${result.planNodeKey}-${result.repoKey}-${index}`}>
+          <strong>{result.planNodeTitle || result.planNodeKey || '工作包'}{result.repoKey ? ` / ${result.repoKey}` : ''}</strong>
+          <span className={`pill ${result.status === 'verified' ? 'success' : result.status === 'failed' || result.status === 'stale' ? 'danger' : 'warning'}`} style={{ marginLeft: 6 }}>
+            {result.status ? labels[result.status] : '待核对'}
+          </span>
+          {result.evidence && <div className="muted" style={{ marginTop: 2 }}>{result.evidence}</div>}
+        </div>
+      ))}
+    </div>
   )
 }

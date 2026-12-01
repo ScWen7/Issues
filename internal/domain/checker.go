@@ -78,6 +78,7 @@ type CheckerReport struct {
 	Passed             bool                   `json:"passed"`
 	FixRound           int                    `json:"fixRound,omitempty"`
 	ChangedFiles       []string               `json:"changedFiles,omitempty"`
+	RepoChangedFiles   map[string][]string    `json:"repoChangedFiles,omitempty"`
 	CommandResults     []CheckerCommandResult `json:"commandResults,omitempty"`
 	DiffFindings       []DiffFinding          `json:"diffFindings,omitempty"`
 	ManualConfirmItems []string               `json:"manualConfirmItems,omitempty"`

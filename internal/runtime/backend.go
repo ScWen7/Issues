@@ -212,7 +212,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	extraArgs := append([]string(nil), req.Model.ExtraArgs...)
 	if req.NoCodeAccess {
 		switch req.Model.Provider {
-		case "codebuddy":
+		case "codebuddy", "claude":
 			// Block ALL file reading, searching, shell, and editing tools so product clarify stays purely business-focused.
 			extraArgs = append(extraArgs,
 				"--disallowedTools",

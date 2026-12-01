@@ -652,6 +652,7 @@ export interface CheckerReport {
   passed: boolean
   fixRound?: number
   changedFiles?: string[]
+  repoChangedFiles?: Record<string, string[]>
   commandResults?: CheckerCommandResult[]
   diffFindings?: DiffFinding[]
   manualConfirmItems?: string[]
@@ -807,6 +808,13 @@ export interface ACVerificationItem {
   status: 'verified' | 'pending_verification' | 'failed' | 'stale'
   evidence?: string
   verifiedInVersion?: number
+  packageResults?: {
+    planNodeKey?: string
+    planNodeTitle?: string
+    repoKey?: string
+    status?: ACVerificationItem['status']
+    evidence?: string
+  }[]
 }
 
 export interface SecurityRedlineCheck {
