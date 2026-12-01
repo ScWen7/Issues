@@ -1,7 +1,9 @@
 import type {
   AcceptanceCriterion,
+  AttemptEvent,
   Agent,
   AliasConfig,
+  AuthStatusResponse,
   BundleImportDecision,
   BundleImportPreviewItem,
   ChatMessage,
@@ -29,6 +31,7 @@ import type {
   MarkdownImportItem,
   MarkdownImportPreviewItem,
   NodeAttempt,
+  Notification,
   Project,
   ProjectGitInfo,
   ProjectWorktreesResponse,
@@ -39,23 +42,40 @@ import type {
   RunDiffResponse,
   RuntimeProvidersResponse,
   StageKey,
+  StageOwners,
   StagePlanNode,
   StageSOP,
   StepSpec,
   Task,
+  TaskAssignmentEvent,
+  User,
   WorkflowNodeSpec,
   WorkflowTemplate,
   AnalyticsResponse,
 } from './types'
 
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
+export function onUnauthorized(listener: () => void) {
+  window.addEventListener('ap:unauthorized', listener)
+  return () => window.removeEventListener('ap:unauthorized', listener)
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
+    headers: init?.body instanceof FormData ? init.headers : { 'Content-Type': 'application/json', ...init?.headers },
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`)
+    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/status') {
+      window.dispatchEvent(new Event('ap:unauthorized'))
+    }
+    throw new ApiError(res.status, data.error || `HTTP ${res.status}`)
   }
   return data as T
 }
@@ -73,6 +93,26 @@ function knowledgeQuery(params: Record<string, string | number | string[] | unde
 }
 
 export const api = {
+  getAuthStatus: () => req<AuthStatusResponse>('/api/auth/status'),
+  setup: (body: { username: string; displayName: string; password: string }) =>
+    req<{ user: User }>('/api/auth/setup', { method: 'POST', body: JSON.stringify(body) }),
+  login: (body: { username: string; password: string }) =>
+    req<{ user: User }>('/api/auth/login', { method: 'POST', body: JSON.stringify(body) }),
+  logout: () => req<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  getMe: () => req<{ user: User }>('/api/auth/me'),
+  changePassword: (body: { currentPassword: string; newPassword: string }) =>
+    req<{ ok: boolean }>('/api/auth/password', { method: 'POST', body: JSON.stringify(body) }),
+  listUsers: () => req<{ users: User[] }>('/api/users'),
+  createUser: (body: Pick<User, 'username' | 'displayName' | 'email' | 'role' | 'title'> & { password: string }) =>
+    req<{ user: User }>('/api/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (id: string, body: Partial<Pick<User, 'displayName' | 'email' | 'role' | 'title' | 'disabled'> & { password: string }>) =>
+    req<{ user: User }>(`/api/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  listNotifications: (unreadOnly = false, limit = 30) =>
+    req<{ notifications: Notification[]; unreadCount: number }>(`/api/notifications?unreadOnly=${unreadOnly}&limit=${limit}`),
+  readNotification: (id: string) =>
+    req<{ ok: boolean; unreadCount: number }>(`/api/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
+  readAllNotifications: () => req<{ ok: boolean; unreadCount: number }>('/api/notifications/read-all', { method: 'POST' }),
+
   // Projects & Runtime Health
   listProjects: () => req<{ projects: Project[] }>('/api/projects'),
   createProject: (body: Partial<Project>) =>
@@ -88,6 +128,7 @@ export const api = {
       defaultModelAlias?: string
       previewUrlTemplate?: string
       implementMaxParallel?: number
+      defaultStageOwners?: StageOwners
       modelAliases?: Record<string, import('./types').ModelSpec>
     },
   ) => req<Project>(`/api/projects/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(body) }),
@@ -104,6 +145,7 @@ export const api = {
     const qs = repoPath ? `?repoPath=${encodeURIComponent(repoPath)}` : ''
     return req<ProjectWorktreesResponse>(`/api/projects/${encodeURIComponent(projectId)}/worktrees${qs}`)
   },
+  getCLIAvailability: () => req<Pick<RuntimeProvidersResponse, 'providers'>>('/api/runtime/availability'),
   getRuntimeProviders: (projectId?: string, refresh = false) => {
     const qs = new URLSearchParams()
     if (projectId) qs.set('projectId', projectId)
@@ -211,6 +253,8 @@ export const api = {
     req<{ tasks: Task[] }>(projectId ? `/api/tasks?projectId=${encodeURIComponent(projectId)}` : '/api/tasks'),
   createTask: (body: {
     projectId: string
+    assigneeId?: string
+    stageOwners?: StageOwners
     title?: string
     businessSymptom: string
     specMarkdown?: string
@@ -223,10 +267,20 @@ export const api = {
     worktreeBranch?: string
     autoStart?: boolean
   }) => req<{ task: Task; run: Run }>('/api/tasks', { method: 'POST', body: JSON.stringify(body) }),
-  getTask: (id: string) => req<{ task: Task; runs: Run[] }>(`/api/tasks/${encodeURIComponent(id)}`),
+  getTask: (id: string) => req<{ task: Task; runs: Run[]; assignmentEvents: TaskAssignmentEvent[] }>(`/api/tasks/${encodeURIComponent(id)}`),
+  assignTask: (id: string, body: { assigneeId?: string; setAssignee?: boolean; stageKey?: StageKey; stageOwners?: StageOwners; note?: string }) =>
+    req<{ task: Task; assignmentEvents: TaskAssignmentEvent[] }>(`/api/tasks/${encodeURIComponent(id)}/assign`, {
+      method: 'POST', body: JSON.stringify(body),
+    }),
   deleteTask: (id: string) =>
     req<{ deleted: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getRun: (id: string) => req<RunDetailResponse>(`/api/runs/${encodeURIComponent(id)}`),
+  getRunWorkbench: (id: string) =>
+    req<Omit<RunDetailResponse, 'events'> & { eventCursor: string }>(`/api/runs/${encodeURIComponent(id)}?view=workbench`),
+  getAttemptEvents: (id: string, signal: AbortSignal) =>
+    req<{ events: AttemptEvent[] }>(`/api/attempts/${encodeURIComponent(id)}/events`, { signal }),
+  getWorkspaceState: (id: string, signal: AbortSignal) =>
+    req<import('./types').WorkspaceState>(`/api/runs/${encodeURIComponent(id)}/workspace-state`, { signal }),
   getRunDiff: (id: string) => req<RunDiffResponse>(`/api/runs/${encodeURIComponent(id)}/diff`),
   stopRun: (runId: string) =>
     req<{ stopped: boolean }>(`/api/runs/${encodeURIComponent(runId)}/stop`, { method: 'POST' }),
@@ -367,6 +421,8 @@ export const api = {
     body: {
       expectedAttemptId?: string
       confirmedAcIds?: string[]
+      nextAssigneeId?: string
+      handoffNote?: string
       addAcs?: Partial<AcceptanceCriterion>[]
       addDecisions?: { questionId?: string; prompt: string; answer: string }[]
       executionPlan?: ExecutionPlan
@@ -407,16 +463,19 @@ export const api = {
       cascade?: boolean
       modelAlias?: string
       promptOverride?: string
+      latestCheckCommands?: string[]
       async?: boolean
     },
-  ) =>
-    req(
-      `/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/steps/${encodeURIComponent(stepKey)}/retry`,
+  ) => {
+    const action = body.latestCheckCommands ? 'retry-latest-check' : 'retry'
+    return req(
+      `/api/runs/${encodeURIComponent(runId)}/stages/${encodeURIComponent(stageKey)}/steps/${encodeURIComponent(stepKey)}/${action}`,
       {
         method: 'POST',
         body: JSON.stringify(body),
       },
-    ),
+    )
+  },
   waiveStageStep: (
     runId: string,
     stageKey: StageKey,
@@ -520,6 +579,8 @@ export const api = {
       reworkNodeKeys?: string[]
       confirmedAcIds?: string[]
       confirmAllAcs?: boolean
+      confirmedManualItems?: string[]
+      confirmAllManualItems?: boolean
       autoStartRework?: boolean
     },
   ) =>
@@ -725,15 +786,10 @@ export const api = {
     const form = new FormData()
     form.set('projectId', projectId)
     form.set('file', file)
-    const res = await fetch('/api/harness/import/zip/preview', {
+    return req<{ items: BundleImportPreviewItem[] }>('/api/harness/import/zip/preview', {
       method: 'POST',
       body: form,
     })
-    const data = await res.json().catch(() => ({}))
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`)
-    }
-    return data as { items: BundleImportPreviewItem[] }
   },
   previewHarnessDirImport: (projectId: string, dirPath: string) =>
     req<{ items: BundleImportPreviewItem[] }>('/api/harness/import/dir/preview', {

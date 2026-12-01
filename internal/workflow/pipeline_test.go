@@ -540,7 +540,7 @@ func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 	clarifyTurns := 0
 	var resumedSessions []string
 	var clarifyNoCodeFlags []bool
-	var planNoCodeFlags []bool
+	var planRequests []runtime.ExecuteRequest
 
 	mockExec := &runtime.MockExecutor{
 		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
@@ -570,7 +570,7 @@ func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 				}, nil
 			}
 			if req.GateTool == "submit_plan_result" {
-				planNoCodeFlags = append(planNoCodeFlags, req.NoCodeAccess)
+				planRequests = append(planRequests, req)
 				payload, _ := json.Marshal(map[string]any{
 					"verdict":              "pass",
 					"assistant_reply":      "已只读分析源码，发现实时刷新能力受上游限制。",
@@ -679,19 +679,33 @@ func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 	if err != nil || planAtt1.NodeKey != "plan" || planAtt1.Status != domain.NodeStatusWaitingHuman {
 		t.Fatalf("advance to plan after binding repo failed: att=%+v err=%v", planAtt1, err)
 	}
-	if len(planNoCodeFlags) != 1 || planNoCodeFlags[0] {
-		t.Fatalf("expected plan to have repository read access (NoCodeAccess=false), got %v", planNoCodeFlags)
+	if len(planRequests) != 1 || planRequests[0].NoCodeAccess || !planRequests[0].ReadOnly {
+		t.Fatal("expected first plan to have read-only repository access")
+	}
+	if planRequests[0].ResumeSession != "" || planRequests[0].ResumePrompt != "" {
+		t.Fatal("expected first plan to start with the full prompt")
 	}
 
 	// Multi-turn reply in plan must NOT bump product AgreementVersion!
+	const planFeedback = "接受 30s 轮询折中方案，请更新施工步骤"
 	planAtt2, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
 		RunID:             created.Run.ID,
 		NodeKey:           "plan",
-		Message:           "接受 30s 轮询折中方案，请更新施工步骤",
+		Message:           planFeedback,
 		ExpectedAttemptID: planAtt1.ID,
 	})
 	if err != nil || planAtt2.ActivationID != planAtt1.ActivationID || planAtt2.AttemptNumber != 2 {
 		t.Fatalf("plan reply failed: att=%+v err=%v", planAtt2, err)
+	}
+	if len(planRequests) != 2 {
+		t.Fatalf("expected two plan requests, got %d", len(planRequests))
+	}
+	revision := planRequests[1]
+	if revision.ResumeSession != planAtt1.SessionID || revision.ResumePrompt != planFeedback || !revision.ReadOnly {
+		t.Fatalf("expected a read-only plan reply with only the new feedback, got resume=%q prompt=%q readOnly=%t", revision.ResumeSession, revision.ResumePrompt, revision.ReadOnly)
+	}
+	if !strings.Contains(revision.Prompt, "上一版完整 plan 草案") || !strings.Contains(revision.Prompt, planFeedback) {
+		t.Fatal("expected the fresh-session prompt to contain the previous draft and new feedback")
 	}
 	taskAfterPlanReply, _ := store.GetTask(ctx, created.Task.ID)
 	if taskAfterPlanReply.AgreementVersion != 2 {

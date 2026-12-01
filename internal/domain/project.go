@@ -36,6 +36,7 @@ type Project struct {
 	KnowledgeDir         string               `json:"knowledgeDir,omitempty"`
 	PreviewURLTemplate   string               `json:"previewUrlTemplate,omitempty"`
 	ImplementMaxParallel int                  `json:"implementMaxParallel,omitempty"`
+	DefaultStageOwners   map[StageKey]string  `json:"defaultStageOwners,omitempty"`
 	CreatedAt            time.Time            `json:"createdAt"`
 	UpdatedAt            time.Time            `json:"updatedAt"`
 }

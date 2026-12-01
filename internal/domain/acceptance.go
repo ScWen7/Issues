@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -161,7 +162,10 @@ func (r DeliveryReceipt) EvaluateRepoSnapshotsStale(current map[string]string) (
 // EvaluateStale checks whether this DeliveryReceipt is outdated relative to current
 // (agreementVersion, headCommit) or missing newly added ACs.
 func (r DeliveryReceipt) EvaluateStale(currentAgreementVersion int, currentHeadCommit string) (bool, string) {
-	if r.Stale && r.StaleReason != "" {
+	if r.Stale {
+		if r.StaleReason == "" {
+			return true, "回执已过期，请重新验证"
+		}
 		return true, r.StaleReason
 	}
 	if currentAgreementVersion > 0 && r.AgreementVersion < currentAgreementVersion {
@@ -197,6 +201,10 @@ func formatCommitSnapshotShort(token string) string {
 // CanAccept enforces Invariant 4 & 5: stale receipts, failed deterministic checks,
 // or unverified ACs cannot pass acceptance.
 func (r DeliveryReceipt) CanAccept(task Task, currentHeadCommit string) (bool, string) {
+	return r.CanAcceptWithConfirmations(task, currentHeadCommit, nil, nil)
+}
+
+func (r DeliveryReceipt) CanAcceptWithConfirmations(task Task, currentHeadCommit string, confirmedACIDs, confirmedManualItems map[string]bool) (bool, string) {
 	if stale, reason := r.EvaluateStale(task.AgreementVersion, currentHeadCommit); stale {
 		return false, reason
 	}
@@ -206,17 +214,18 @@ func (r DeliveryReceipt) CanAccept(task Task, currentHeadCommit string) (bool, s
 	covered := make(map[string]ACVerificationItem, len(r.ACCoverage))
 	for _, item := range r.ACCoverage {
 		covered[item.ACID] = item
-		if item.Status != ACStatusVerified {
+		if item.Status != ACStatusVerified && !(item.Status == ACStatusPendingVerification && confirmedACIDs[item.ACID]) {
 			return false, fmt.Sprintf("AC %s 当前状态为 %s，需补齐最新验证证据后才允许验收通过", item.ACID, item.Status)
 		}
 	}
 	for _, ac := range task.Agreement.ACs {
-		item, ok := covered[ac.ID]
-		if !ok {
+		if _, ok := covered[ac.ID]; !ok {
 			return false, fmt.Sprintf("新增或变更的 AC %s（%s）尚未验证，请补齐证据后再验收", ac.ID, ac.Text)
 		}
-		if item.Status != ACStatusVerified {
-			return false, fmt.Sprintf("AC %s 尚未验证通过（状态：%s）", ac.ID, item.Status)
+	}
+	for _, item := range r.ManualConfirmItems {
+		if key := strings.TrimSpace(item); key != "" && !confirmedManualItems[key] {
+			return false, fmt.Sprintf("人工核对项尚未确认：%s", key)
 		}
 	}
 	return true, ""
@@ -232,15 +241,18 @@ const (
 
 // AcceptanceDecision records a human business acceptance or rejection with rework reason.
 type AcceptanceDecision struct {
-	ID                string            `json:"id"`
-	TaskID            string            `json:"taskId"`
-	RunID             string            `json:"runId"`
-	DeliveryReceiptID string            `json:"deliveryReceiptId"`
-	AgreementVersion  int               `json:"agreementVersion"`
-	HeadCommit        string            `json:"headCommit,omitempty"`
-	Outcome           AcceptanceOutcome `json:"outcome"`
-	Reason            string            `json:"reason,omitempty"`
-	TargetReworkNode  string            `json:"targetReworkNode,omitempty"`
-	DecidedBy         string            `json:"decidedBy,omitempty"`
-	CreatedAt         time.Time         `json:"createdAt"`
+	DecidedByUserID      string            `json:"decidedByUserId,omitempty"`
+	ConfirmedACIDs       []string          `json:"confirmedAcIds,omitempty"`
+	ConfirmedManualItems []string          `json:"confirmedManualItems,omitempty"`
+	ID                   string            `json:"id"`
+	TaskID               string            `json:"taskId"`
+	RunID                string            `json:"runId"`
+	DeliveryReceiptID    string            `json:"deliveryReceiptId"`
+	AgreementVersion     int               `json:"agreementVersion"`
+	HeadCommit           string            `json:"headCommit,omitempty"`
+	Outcome              AcceptanceOutcome `json:"outcome"`
+	Reason               string            `json:"reason,omitempty"`
+	TargetReworkNode     string            `json:"targetReworkNode,omitempty"`
+	DecidedBy            string            `json:"decidedBy,omitempty"`
+	CreatedAt            time.Time         `json:"createdAt"`
 }

@@ -71,6 +71,7 @@ export function AgentsView({
   onOpenProjectAliases,
   onNotify,
 }: Props) {
+  const [scope, setScope] = useState<'effective' | 'project' | 'team'>('effective')
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [draft, setDraft] = useState<AgentDraft>(EMPTY_DRAFT)
   const [customAliasMode, setCustomAliasMode] = useState(false)
@@ -120,7 +121,7 @@ export function AgentsView({
       return {
         value: aliasKey,
         label: preset ? preset.label : aliasKey,
-        meta: eff.spec ? eff.specLabel : '本机待映射',
+        meta: eff.spec ? eff.specLabel : '待配置模型',
         description: preset?.description || eff.sourceLabel,
         dot: eff.ready ? 'ok' : 'warn',
       }
@@ -213,7 +214,7 @@ export function AgentsView({
       return
     }
     if (!draft.modelAlias.trim()) {
-      onNotify('请选择或填写模型类型/别名槽位（如 fast / strong / implementer / reviewer）', true)
+      onNotify('请选择或填写模型别名（如 fast 或 reviewer）', true)
       return
     }
     setSaving(true)
@@ -282,9 +283,9 @@ export function AgentsView({
               <div className="list-row-meta agent-row-meta">
                 <div className="agent-col-slot">
                   {eff.alias ? (
-                    <span className="tag accent mono" title={eff.alias}>槽位 {eff.alias}</span>
+                    <span className="tag accent mono" title={eff.alias}>模型 {eff.alias}</span>
                   ) : (
-                    <span className="tag warn">遗留直连</span>
+                    <span className="tag warn">未设别名</span>
                   )}
                 </div>
                 <div className="agent-col-mapping mono muted-3" title={`${eff.specLabel} · ${eff.sourceLabel}`}>
@@ -353,14 +354,10 @@ export function AgentsView({
         <div className="page-header-title">
           <h1>Agents</h1>
           <span className="page-header-sub">
-            定义平台与项目共享的专职 Agent 角色与抽象模型类型/别名槽位；具体本机 CLI 与真实模型在「平台设置」中按开发者本机映射
+            {project ? `${project.name} · ` : ''}为专职 Agent 选择模型别名，团队共用别名并在平台或项目中映射本机 CLI
           </span>
         </div>
         <div className="page-header-actions">
-          <button type="button" className="btn secondary" onClick={onOpenPlatformAliases}>
-            <span>本机模型映射</span>
-            <ArrowUpRight size={13} />
-          </button>
           <button type="button" className="btn primary" onClick={openNew}>
             <Plus size={14} />
             <span>新建 Agent</span>
@@ -368,9 +365,45 @@ export function AgentsView({
         </div>
       </header>
 
+      <div className="page-tabs-bar">
+        <div className="underline-tabs" role="tablist" aria-label="Agent 作用域筛选">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'effective'}
+            className={`underline-tab ${scope === 'effective' ? 'active' : ''}`}
+            onClick={() => setScope('effective')}
+          >
+            <span>生效全集</span>
+            <span className="seg-tab-count tabular-nums">{agents.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'project'}
+            disabled={!project}
+            className={`underline-tab ${scope === 'project' ? 'active' : ''}`}
+            onClick={() => setScope('project')}
+          >
+            <span>本项目</span>
+            <span className="seg-tab-count tabular-nums">{projectAgents.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === 'team'}
+            className={`underline-tab ${scope === 'team' ? 'active' : ''}`}
+            onClick={() => setScope('team')}
+          >
+            <span>团队共享</span>
+            <span className="seg-tab-count tabular-nums">{globalAgents.length}</span>
+          </button>
+        </div>
+      </div>
+
       <div className="page-body">
         <div className="page-container">
-          {projectAgents.length > 0 && (
+          {scope !== 'team' && projectAgents.length > 0 && (
             <section className="list-group">
               <div className="list-group-head">
                 <span>{project?.name || '当前项目'} 专属 Agent</span>
@@ -380,21 +413,31 @@ export function AgentsView({
             </section>
           )}
 
-          <section className="list-group">
-            <div className="list-group-head">
-              <span>全局共享 Agent</span>
-              <span className="tabular-nums">{globalAgents.length}</span>
+          {scope === 'project' && projectAgents.length === 0 && (
+            <div className="empty-state">
+              <Bot size={26} />
+              <h3>本项目暂无专属 Agent</h3>
+              <p>当前项目正在使用全局共享 Agent；需要项目定制角色时点击右上角「新建 Agent」。</p>
             </div>
-            {globalAgents.length === 0 ? (
-              <div className="empty-state">
-                <Bot size={26} />
-                <h3>暂无 Agent 角色</h3>
-                <p>你可以点击右上角新建，或直接让「研发助手」帮你按项目需求创建专职 Agent。</p>
+          )}
+
+          {scope !== 'project' && (
+            <section className="list-group">
+              <div className="list-group-head">
+                <span>团队共享 Agent</span>
+                <span className="tabular-nums">{globalAgents.length}</span>
               </div>
-            ) : (
-              renderRows(globalAgents)
-            )}
-          </section>
+              {globalAgents.length === 0 ? (
+                <div className="empty-state">
+                  <Bot size={26} />
+                  <h3>暂无 Agent 角色</h3>
+                  <p>你可以点击右上角新建，或直接让「研发助手」帮你按项目需求创建专职 Agent。</p>
+                </div>
+              ) : (
+                renderRows(globalAgents)
+              )}
+            </section>
+          )}
         </div>
       </div>
 
@@ -456,7 +499,7 @@ export function AgentsView({
 
               <div className="field-group">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <label className="field-label" style={{ margin: 0 }}>模型类型 / 抽象别名槽位</label>
+                  <label className="field-label" style={{ margin: 0 }}>模型别名</label>
                   <button
                     type="button"
                     className="link-btn"
@@ -468,7 +511,7 @@ export function AgentsView({
                       setCustomAliasMode((v) => !v)
                     }}
                   >
-                    {customAliasMode ? '返回列表选择' : '输入自定义槽位名'}
+                    {customAliasMode ? '返回列表选择' : '自定义模型别名'}
                   </button>
                 </div>
 
@@ -476,7 +519,7 @@ export function AgentsView({
                   <PopoverSelect
                     value={draft.modelAlias}
                     options={aliasOptions}
-                    placeholder="选择抽象模型类型（如 fast / strong / implementer / reviewer）…"
+                    placeholder="选择模型别名（如 fast 或 reviewer）"
                     searchable={aliasOptions.length > 6}
                     fullWidth
                     onChange={(val) => setDraft({ ...draft, modelAlias: val })}
@@ -516,7 +559,7 @@ export function AgentsView({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 500 }}>当前本机生效映射</span>
+                    <span style={{ fontSize: 12, fontWeight: 500 }}>当前本机模型</span>
                     <span className={`tag ${draftResolution.ready ? 'ok' : 'warn'}`}>
                       {draftResolution.statusLabel}
                     </span>
@@ -526,7 +569,7 @@ export function AgentsView({
                     <span className="mono">{draftResolution.specLabel}</span>
                   </div>
                   <div className="muted-3" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
-                    {draftResolution.sourceLabel}；具体本机 CLI 与模型按开发者环境独立配置，不写入平台共享角色。
+                    {draftResolution.sourceLabel}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
                     <button
@@ -538,7 +581,7 @@ export function AgentsView({
                         onOpenPlatformAliases()
                       }}
                     >
-                      <span>配置本机全局映射</span>
+                      <span>配置本机模型</span>
                       <ArrowUpRight size={11} />
                     </button>
                     {project && onOpenProjectAliases && (
@@ -551,7 +594,7 @@ export function AgentsView({
                           onOpenProjectAliases()
                         }}
                       >
-                        <span>项目模型覆写</span>
+                        <span>项目模型配置</span>
                         <ArrowUpRight size={11} />
                       </button>
                     )}

@@ -436,6 +436,13 @@ func TestTwoLayerFlowAndStageSOPHTTPAPI(t *testing.T) {
 		t.Fatalf("expected 2-layer progress on implement/unit-check, got %+v", runResp.Progress)
 	}
 
+	// An explicit latest-command retry must never fall back to the frozen command.
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs/"+created.Run.ID+"/stages/implement/steps/unit-check/retry-latest-check", bytes.NewBufferString(`{"cascade":true}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("latest check without confirmed commands: got %d", rec.Code)
+	}
+
 	// Fix marker file and retry unit-check step via POST /stages/implement/steps/unit-check/retry -> publishes receipt!
 	_ = os.WriteFile(filepath.Join(runResp.Run.WorkspacePath, "ready.marker"), []byte("1"), 0o644)
 	rec = httptest.NewRecorder()
@@ -1035,10 +1042,15 @@ func TestHTTPWaiveStageStepEndpoint(t *testing.T) {
 		DeliveryReceipts []domain.DeliveryReceipt `json:"deliveryReceipts"`
 	}
 
+	var sessionCookie *http.Cookie
 	fetchRunDetail := func(runID string) runDetailResp {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/runs/"+runID, nil))
+		request := httptest.NewRequest(http.MethodGet, "/api/runs/"+runID, nil)
+		if sessionCookie != nil {
+			request.AddCookie(sessionCookie)
+		}
+		srv.ServeHTTP(rec, request)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET /api/runs/%s expected 200, got %d: %s", runID, rec.Code, rec.Body.String())
 		}
@@ -1113,7 +1125,11 @@ func TestHTTPWaiveStageStepEndpoint(t *testing.T) {
 		t.Helper()
 		b, _ := json.Marshal(payload)
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/runs/"+runID+"/stages/implement/steps/review/waive", bytes.NewReader(b)))
+		request := httptest.NewRequest(http.MethodPost, "/api/runs/"+runID+"/stages/implement/steps/review/waive", bytes.NewReader(b))
+		if sessionCookie != nil {
+			request.AddCookie(sessionCookie)
+		}
+		srv.ServeHTTP(rec, request)
 		return rec
 	}
 
@@ -1166,12 +1182,16 @@ func TestHTTPWaiveStageStepEndpoint(t *testing.T) {
 	if len(detail1.DeliveryReceipts) != 1 || len(detail1.DeliveryReceipts[0].WaivedReviews) != 1 {
 		t.Fatalf("expected 1 receipt with 1 waivedReview, got receipts=%+v", detail1.DeliveryReceipts)
 	}
-	if detail1.DeliveryReceipts[0].WaivedReviews[0].Reason != syncReason {
+	if detail1.DeliveryReceipts[0].WaivedReviews[0].Reason != syncReason || detail1.DeliveryReceipts[0].WaivedReviews[0].WaivedBy != "scwen" {
 		t.Fatalf("expected waived reason %q, got %+v", syncReason, detail1.DeliveryReceipts[0].WaivedReviews[0])
 	}
 
 	// 4: async waive returns 202 Accepted and completes DAG receipt in background.
 	runID2, attemptID2 := createBlockedRun("HTTP Waive Async")
+	member, cookie := authSetup(t, srv)
+	sessionCookie = cookie
+	events, unsubscribe := engine.Hub().Subscribe(runID2)
+	defer unsubscribe()
 	rec = postWaive(runID2, map[string]any{
 		"planNodeKey":       "empty-data-api",
 		"expectedAttemptId": attemptID2,
@@ -1190,15 +1210,30 @@ func TestHTTPWaiveStageStepEndpoint(t *testing.T) {
 		t.Fatalf("unexpected async waive result: %+v", asyncRes)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	// The old failed status remains visible until the async continuation starts.
+	// Wait for publication before requesting the Git-backed run detail.
+	timeout := time.After(30 * time.Second)
+waitForReceipt:
 	for {
-		detail2 := fetchRunDetail(runID2)
-		if detail2.Run.Status == domain.RunStatusReadyForAccept && len(detail2.DeliveryReceipts) == 1 && len(detail2.DeliveryReceipts[0].WaivedReviews) == 1 {
-			break
+		select {
+		case ev := <-events:
+			var payload struct {
+				Event string `json:"event"`
+			}
+			if json.Unmarshal([]byte(ev.PayloadJSON), &payload) == nil && payload.Event == "delivery_receipt_ready" {
+				break waitForReceipt
+			}
+		case <-timeout:
+			run, err := store.GetRun(ctx, runID2)
+			t.Fatalf("async waiver did not publish a receipt: status=%s err=%v", run.Status, err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for async waive DAG completion: status=%s receipts=%d", detail2.Run.Status, len(detail2.DeliveryReceipts))
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
+	detail2 := fetchRunDetail(runID2)
+	if detail2.Run.Status != domain.RunStatusReadyForAccept || len(detail2.DeliveryReceipts) != 1 || len(detail2.DeliveryReceipts[0].WaivedReviews) != 1 {
+		t.Fatalf("missing accepted waiver in run detail: %+v", detail2)
+	}
+	if got := detail2.DeliveryReceipts[0].WaivedReviews[0].WaivedBy; got != member.Label() {
+		t.Fatalf("waiver actor %q, want signed-in member %q", got, member.Label())
+	}
+
 }

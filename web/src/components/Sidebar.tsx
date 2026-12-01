@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  BarChart3,
   BookOpen,
   Bot,
-  BarChart3,
   Check,
+  ChevronsUpDown,
   FolderCog,
   GitBranch,
+  KeyRound,
   Layers,
+  LogOut,
   MessageSquare,
   Monitor,
   Moon,
@@ -19,9 +22,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import type { ChatSession, Project, RuntimeProvidersResponse, ThemeMode } from '../types'
-import { BrandMark } from './Icons'
+import type { ChatSession, Project, ThemeMode, User } from '../types'
+import { MemberAvatar } from './MemberSelect'
+import { NotificationPopover, type NotificationPopoverProps } from './NotificationPopover'
+import type { PersonalTab } from './PersonalSettingsView'
 import { PopoverSelect } from './PopoverSelect'
+import { BrandMark } from './Icons'
+import { usePopoverDismiss } from './usePopoverDismiss'
 
 export type NavTab =
   | 'chat'
@@ -33,21 +40,25 @@ export type NavTab =
   | 'knowledge'
   | 'project-settings'
   | 'platform-settings'
+  | 'personal-settings'
 
 interface Props {
+  currentUser: User
+  inbox: NotificationPopoverProps
+  onOpenPersonalSettings: (tab?: PersonalTab) => void
+  onLogout: () => Promise<void>
+  onNotify: (message: string, error?: boolean) => void
   projects: Project[]
   selectedProjectId: string
   onSelectProject: (id: string) => void
   onOpenProjectSettings: () => void
   onOpenPlatformSettings: () => void
+  onOpenPlatformProjects: () => void
   onOpenNewProject: () => void
   nav: NavTab
   onSelectNav: (nav: NavTab) => void
-  taskCount: number
-  customizedStageCount?: number
-  harnessCount?: number
-  agentCount: number
-  knowledgeCount: number
+  actionableTaskCount: number
+  pendingKnowledgeCount: number
   sessions: ChatSession[]
   selectedSessionId: string
   onSelectSession: (id: string) => void
@@ -57,26 +68,29 @@ interface Props {
   onDeleteSession: (id: string) => Promise<void>
   onOpenCommandPalette: () => void
   theme: ThemeMode
-  onCycleTheme: () => void
-  runtimeProviders: RuntimeProvidersResponse | null
+  onChangeTheme: (theme: ThemeMode) => void
+  cliAvailable: boolean | null
   mobileOpen?: boolean
   onCloseMobile?: () => void
 }
 
 export function Sidebar({
+  currentUser,
+  inbox,
+  onOpenPersonalSettings,
+  onLogout,
+  onNotify,
   projects,
   selectedProjectId,
   onSelectProject,
   onOpenProjectSettings,
   onOpenPlatformSettings,
+  onOpenPlatformProjects,
   onOpenNewProject,
   nav,
   onSelectNav,
-  taskCount,
-  customizedStageCount = 0,
-  harnessCount = 0,
-  agentCount,
-  knowledgeCount,
+  actionableTaskCount,
+  pendingKnowledgeCount,
   sessions,
   selectedSessionId,
   onSelectSession,
@@ -86,12 +100,14 @@ export function Sidebar({
   onDeleteSession,
   onOpenCommandPalette,
   theme,
-  onCycleTheme,
-  runtimeProviders,
+  onChangeTheme,
+  cliAvailable,
   mobileOpen,
   onCloseMobile,
 }: Props) {
   const [searchOpen, setSearchOpen] = useState(false)
+  const [accountOpen, setAccountOpen] = useState(false)
+  const accountRoot = usePopoverDismiss(accountOpen, setAccountOpen)
   const [sessionQuery, setSessionQuery] = useState('')
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -102,17 +118,31 @@ export function Sidebar({
     if (mobileOpen) mobileCloseButton.current?.focus()
   }, [mobileOpen])
 
-  const availableCliCount = runtimeProviders?.providers.filter((p) => p.available).length ?? 0
+  const filteredSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase()
+    const list = q
+      ? sessions.filter((s) => s.title.toLowerCase().includes(q))
+      : sessions
+    return [...list].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+      return 0
+    })
+  }, [sessions, sessionQuery])
 
-  const filteredSessions = sessions.filter((s) =>
-    !sessionQuery.trim() ? true : s.title.toLowerCase().includes(sessionQuery.trim().toLowerCase()),
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
   )
 
-  const projectOptions = projects.map((p) => ({
-    value: p.id,
-    label: p.name,
-    description: p.repoPath,
-  }))
+  const projectOptions = useMemo(
+    () =>
+      projects.map((p) => ({
+        value: p.id,
+        label: p.name,
+        description: p.repoPath || '未绑定仓库目录',
+      })),
+    [projects],
+  )
 
   async function commitRename(id: string) {
     const trimmed = renameDraft.trim()
@@ -121,22 +151,22 @@ export function Sidebar({
     await onRenameSession(id, trimmed)
   }
 
-  const themeTitle =
-    theme === 'light'
-      ? '浅色模式（点击切换深色）'
-      : theme === 'dark'
-        ? '深色模式（点击跟随系统）'
-        : '跟随系统（点击切换浅色）'
-
   return (
     <aside
       id="app-sidebar"
       className={`app-sidebar ${mobileOpen ? 'mobile-open' : ''}`}
       onKeyDown={(event) => {
-        if (mobileOpen && event.key === 'Escape' && !event.defaultPrevented) onCloseMobile?.()
+        if (
+          mobileOpen &&
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          !event.currentTarget.querySelector('.collab-popover, .pop-select.open, dialog[open]')
+        ) {
+          onCloseMobile?.()
+        }
       }}
     >
-      {/* Top Brand + Command Palette */}
+      {/* Top Brand + Cross-Project Personal Notifications */}
       <div className="sb-brand-row">
         <div className="sb-brand">
           <span className="sb-brand-mark" aria-hidden="true">
@@ -144,14 +174,13 @@ export function Sidebar({
           </span>
           <span className="sb-brand-name">AgentPlatform</span>
         </div>
-        <button
-          type="button"
-          className="sb-icon-btn sb-command-btn"
-          title="命令面板 (⌘K)"
-          onClick={onOpenCommandPalette}
-        >
-          <Search size={14} />
-        </button>
+        <NotificationPopover
+          {...inbox}
+          onOpenNotification={(n) => {
+            inbox.onOpenNotification(n)
+            onCloseMobile?.()
+          }}
+        />
         <button
           ref={mobileCloseButton}
           type="button"
@@ -163,9 +192,10 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Project Switcher + Dedicated Current Project Settings Button */}
+      {/* Project Switcher */}
       <div className="sb-project-row">
         <PopoverSelect
+          ariaLabel="切换当前项目"
           value={selectedProjectId}
           options={projectOptions}
           onChange={(id) => {
@@ -174,33 +204,53 @@ export function Sidebar({
           }}
           placeholder="选择项目"
           size="sm"
+          fullWidth
           className="sb-project-select"
-          footerAction={{ label: '+ 注册新项目', onClick: () => {
-            onOpenNewProject()
-            onCloseMobile?.()
-          } }}
+          footerActions={[
+            {
+              label: '+ 注册新项目',
+              onClick: () => {
+                onOpenNewProject()
+                onCloseMobile?.()
+              },
+            },
+            {
+              label: '管理全部项目',
+              onClick: () => {
+                onOpenPlatformProjects()
+                onCloseMobile?.()
+              },
+            },
+          ]}
         />
-        <button
-          type="button"
-          className={`sb-icon-btn ${nav === 'project-settings' ? 'active' : ''}`}
-          title="当前项目设置（仓库 / 默认流程 / 项目别名）"
-          onClick={() => {
-            onOpenProjectSettings()
-            onCloseMobile?.()
-          }}
-        >
-          <FolderCog size={14} />
-        </button>
       </div>
 
-      {/* Primary Monochrome Navigation */}
-      <nav className="sb-nav" aria-label="主导航" onClick={() => onCloseMobile?.()}>
+      {/* Project-Scoped Quick Search & Command Trigger */}
+      <button
+        type="button"
+        className="sb-cmd-trigger"
+        onClick={() => {
+          onOpenCommandPalette()
+          onCloseMobile?.()
+        }}
+        title="搜索或快速跳转 (⌘K)"
+      >
+        <Search size={13} />
+        <span className="sb-cmd-label">
+          {activeProject ? `在 ${activeProject.name} 中搜索…` : '搜索或快速跳转…'}
+        </span>
+        <kbd className="sb-cmd-kbd">⌘K</kbd>
+      </button>
+
+      {/* Project-Scoped Primary Navigation */}
+      <nav className="sb-nav" aria-label="当前项目导航" onClick={() => onCloseMobile?.()}>
         <div className="sb-nav-group-label">工作</div>
         <button
           type="button"
-          className={`sb-nav-item ${nav === 'chat' && !selectedSessionId ? 'active' : ''}`}
-          onClick={onNewChat}
-          title="打开研发助手（发起新对话）"
+          className={`sb-nav-item ${nav === 'chat' ? 'active' : ''}`}
+          aria-current={nav === 'chat' ? 'page' : undefined}
+          onClick={() => onSelectNav('chat')}
+          title="回到当前研发助手对话"
         >
           <MessageSquare size={15} />
           <span className="sb-nav-label">研发助手</span>
@@ -208,15 +258,24 @@ export function Sidebar({
         <button
           type="button"
           className={`sb-nav-item ${nav === 'tasks' ? 'active' : ''}`}
+          aria-current={nav === 'tasks' ? 'page' : undefined}
           onClick={() => onSelectNav('tasks')}
         >
           <Layers size={15} />
           <span className="sb-nav-label">任务与执行</span>
-          {taskCount > 0 && <span className="sb-nav-count tabular-nums">{taskCount}</span>}
+          {actionableTaskCount > 0 && (
+            <span
+              className="sb-nav-count tabular-nums"
+              title={`当前项目有 ${actionableTaskCount} 条待处理或未通过任务`}
+            >
+              {actionableTaskCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
           className={`sb-nav-item ${nav === 'stats' ? 'active' : ''}`}
+          aria-current={nav === 'stats' ? 'page' : undefined}
           onClick={() => onSelectNav('stats')}
           title="项目执行、用量与交付统计"
         >
@@ -224,52 +283,67 @@ export function Sidebar({
           <span className="sb-nav-label">统计分析</span>
         </button>
 
-        <div className="sb-nav-group-label">团队与项目</div>
+        <div className="sb-nav-group-label">项目能力与配置</div>
         <button
           type="button"
           className={`sb-nav-item ${nav === 'workflows' ? 'active' : ''}`}
+          aria-current={nav === 'workflows' ? 'page' : undefined}
           onClick={() => onSelectNav('workflows')}
         >
           <GitBranch size={15} />
-          <span className="sb-nav-label">研发流程</span>
-          {customizedStageCount > 0 && (
-            <span className="sb-nav-count tabular-nums">{customizedStageCount}</span>
-          )}
+          <span className="sb-nav-label">阶段 SOP</span>
         </button>
         <button
           type="button"
           className={`sb-nav-item ${nav === 'harness' ? 'active' : ''}`}
+          aria-current={nav === 'harness' ? 'page' : undefined}
           onClick={() => onSelectNav('harness')}
           title="团队与项目共享的 Rule / Skill 资产中心"
         >
           <ScrollText size={15} />
           <span className="sb-nav-label">规范与技能</span>
-          {harnessCount > 0 && <span className="sb-nav-count tabular-nums">{harnessCount}</span>}
         </button>
         <button
           type="button"
           className={`sb-nav-item ${nav === 'agents' ? 'active' : ''}`}
+          aria-current={nav === 'agents' ? 'page' : undefined}
           onClick={() => onSelectNav('agents')}
         >
           <Bot size={15} />
           <span className="sb-nav-label">Agents</span>
-          {agentCount > 0 && <span className="sb-nav-count tabular-nums">{agentCount}</span>}
         </button>
         <button
           type="button"
           className={`sb-nav-item ${nav === 'knowledge' ? 'active' : ''}`}
+          aria-current={nav === 'knowledge' ? 'page' : undefined}
           onClick={() => onSelectNav('knowledge')}
         >
           <BookOpen size={15} />
           <span className="sb-nav-label">知识中心</span>
-          {knowledgeCount > 0 && <span className="sb-nav-count tabular-nums">{knowledgeCount}</span>}
+          {pendingKnowledgeCount > 0 && (
+            <span
+              className="sb-nav-count tabular-nums"
+              title={`${pendingKnowledgeCount} 条知识待采纳或待复核`}
+            >
+              {pendingKnowledgeCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          className={`sb-nav-item ${nav === 'project-settings' ? 'active' : ''}`}
+          aria-current={nav === 'project-settings' ? 'page' : undefined}
+          onClick={onOpenProjectSettings}
+        >
+          <FolderCog size={15} />
+          <span className="sb-nav-label">项目设置</span>
         </button>
       </nav>
 
-      {/* Unified Conversations Section inside the SAME sidebar */}
+      {/* Project Recent Conversations (flex-1 scrollable area) */}
       <div className="sb-sessions">
         <div className="sb-section-head">
-          <span>最近对话</span>
+          <span>研发助手 · 最近对话</span>
           <div className="sb-section-actions">
             <button
               type="button"
@@ -330,7 +404,6 @@ export function Sidebar({
                   onClick={() => {
                     if (!isRenaming) {
                       onSelectSession(s.id)
-                      onSelectNav('chat')
                       onCloseMobile?.()
                     }
                   }}
@@ -414,29 +487,102 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Platform-Level Footer: Dedicated Platform Settings + Theme */}
-      <div className="sb-footer">
+      {/* Platform Management Entry (Project-Independent) */}
+      <div className="sb-platform-row">
         <button
           type="button"
-          className={`sb-cli-status ${nav === 'platform-settings' ? 'active' : ''}`}
+          className={`sb-nav-item sb-platform-btn ${nav === 'platform-settings' ? 'active' : ''}`}
+          aria-current={nav === 'platform-settings' ? 'page' : undefined}
           onClick={() => {
             onOpenPlatformSettings()
             onCloseMobile?.()
           }}
-          title="平台设置（本机 CLI 与模型扫描 / 全局别名 / 全部项目 / 外观）"
+          title="平台管理（全局模型别名 / 运行环境与 CLI / 全部项目 / 成员与权限）"
         >
-          <SlidersHorizontal size={13} />
-          <span>平台设置</span>
-          <span className={`status-dot ${availableCliCount > 0 ? 'ok' : 'warn'}`} />
+          <SlidersHorizontal size={14} />
+          <span className="sb-nav-label">平台管理</span>
+          {cliAvailable === false && (
+            <span
+              className="status-dot warn"
+              title="未检测到本机可用 Coding CLI，点击检查运行环境"
+            />
+          )}
         </button>
+      </div>
+
+      {/* Personal Account Entry & Pure Personal Menu */}
+      <div className="sb-account collab-anchor" ref={accountRoot}>
         <button
+          className={`sb-account-trigger ${nav === 'personal-settings' ? 'active' : ''}`}
           type="button"
-          className="sb-icon-btn"
-          title={themeTitle}
-          onClick={onCycleTheme}
+          aria-label={`个人账号菜单，${currentUser.displayName}`}
+          aria-expanded={accountOpen}
+          onClick={() => setAccountOpen(!accountOpen)}
         >
-          {theme === 'light' ? <Sun size={14} /> : theme === 'dark' ? <Moon size={14} /> : <Monitor size={14} />}
+          <MemberAvatar user={currentUser} />
+          <span className="sb-account-info">
+            <strong>{currentUser.displayName}</strong>
+            <small>{currentUser.title || (currentUser.role === 'admin' ? '管理员' : '成员')}</small>
+          </span>
+          <ChevronsUpDown size={13} />
         </button>
+        {accountOpen && (
+          <div className="collab-popover account-menu">
+            <div className="account-theme-seg" role="radiogroup" aria-label="界面主题">
+              {[
+                { key: 'light' as ThemeMode, label: '浅色', Icon: Sun },
+                { key: 'dark' as ThemeMode, label: '深色', Icon: Moon },
+                { key: 'system' as ThemeMode, label: '系统', Icon: Monitor },
+              ].map(({ key, label, Icon }) => (
+                <button
+                  key={key}
+                  type="button"
+                  role="radio"
+                  aria-checked={theme === key}
+                  className={theme === key ? 'active' : ''}
+                  onClick={() => onChangeTheme(key)}
+                >
+                  <Icon size={12} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+            <hr className="menu-sep" />
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                onOpenPersonalSettings('preferences')
+                onCloseMobile?.()
+              }}
+            >
+              <SlidersHorizontal size={14} />
+              <span>个人偏好设置</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                onOpenPersonalSettings('account')
+                onCloseMobile?.()
+              }}
+            >
+              <KeyRound size={14} />
+              <span>账号与安全</span>
+            </button>
+            <hr className="menu-sep" />
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                void onLogout().catch((err) => onNotify(String(err), true))
+              }}
+            >
+              <LogOut size={14} />
+              <span>退出登录</span>
+            </button>
+          </div>
+        )}
       </div>
     </aside>
   )

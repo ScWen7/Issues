@@ -16,6 +16,7 @@ interface StepFlowProps {
   attempts: NodeAttempt[]
   planNodeId?: string
   planNodeTitle?: string
+  planNodeTooltip?: string
   planNodeStatus?: string
   hasWaitingUpstreamPackage?: boolean
   selectedStepKey: string
@@ -154,6 +155,7 @@ export function StepFlow({
   attempts,
   planNodeId,
   planNodeTitle,
+  planNodeTooltip,
   planNodeStatus,
   hasWaitingUpstreamPackage,
   selectedStepKey,
@@ -249,7 +251,7 @@ export function StepFlow({
     <div className="step-flow-strip">
       <nav className="step-flow" aria-label={`${stage.name}执行步骤流水线`}>
         {planNodeTitle && (
-          <div className="step-flow-crumb" title={planNodeTitle}>
+          <div className="step-flow-crumb" title={planNodeTooltip || planNodeTitle}>
             <span className="step-flow-crumb-text">{planNodeTitle}</span>
             <ChevronRight size={12} className="step-flow-crumb-sep" />
           </div>

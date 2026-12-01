@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
@@ -14,6 +17,9 @@ import (
 // MaxHarnessRuleBudgetBytes bounds total rendered Harness prompt payload injected into a single attempt
 // so providers do not hit context overflow silently.
 const MaxHarnessRuleBudgetBytes = 256 * 1024
+
+// MaxHarnessPinnedSkillBudgetBytes limits the combined SKILL.md bodies injected per attempt.
+const MaxHarnessPinnedSkillBudgetBytes = 24 * 1024
 
 // HarnessDeliveryChannel returns the transport channel used to deliver Harness instructions to provider.
 func HarnessDeliveryChannel(provider string) string {
@@ -34,6 +40,79 @@ func HarnessDeliveryChannel(provider string) string {
 	return "prompt_stdin"
 }
 
+// SplitHarnessRuleSections separates explicitly marked sections outside fenced code.
+// Without both bodies the original trimmed rule is delivered in full.
+func SplitHarnessRuleSections(body string) (mandatory, reference string, hasSplit bool) {
+	if !strings.Contains(body, "参考说明") {
+		return strings.TrimSpace(body), "", false
+	}
+	var required, notes strings.Builder
+	dst := &required
+	var fence string
+	for rawLine := range strings.SplitAfterSeq(body, "\n") {
+		unindented := strings.TrimLeft(rawLine, " ")
+		if len(rawLine)-len(unindented) >= 4 || strings.HasPrefix(unindented, "\t") {
+			dst.WriteString(rawLine)
+			continue
+		}
+		text := strings.TrimRightFunc(unindented, unicode.IsSpace)
+		if fence != "" {
+			if len(text) >= len(fence) && strings.Trim(text, fence[:1]) == "" {
+				fence = ""
+			}
+		} else if strings.HasPrefix(text, "```") || strings.HasPrefix(text, "~~~") {
+			n := len(text) - len(strings.TrimLeft(text, text[:1]))
+			if text[0] == '~' || !strings.Contains(text[n:], "`") {
+				fence = text[:n]
+			}
+		} else if title, ok := strings.CutPrefix(text, "##"); ok && len(title) > 0 && (title[0] == ' ' || title[0] == '\t') {
+			switch strings.TrimSpace(title) {
+			case "强制条款":
+				dst = &required
+				continue
+			case "参考说明":
+				dst = &notes
+				continue
+			}
+		}
+		dst.WriteString(rawLine)
+	}
+	mandatory, reference = trimSectionBlankLines(required.String()), trimSectionBlankLines(notes.String())
+	if mandatory == "" || reference == "" {
+		return strings.TrimSpace(body), "", false
+	}
+	return mandatory, reference, true
+}
+
+func trimSectionBlankLines(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	lines := strings.Split(strings.TrimRight(s, "\r\n"), "\n")
+	for strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.TrimRight(strings.Join(lines, "\n"), "\r")
+}
+
+func ruleGranularityAndBytes(r HarnessRuleInput) (gran string, injectedBytes int) {
+	body, _, split := SplitHarnessRuleSections(r.Body)
+	if split {
+		return "mandatory_body", len(body)
+	}
+	return "full_body", len(body)
+}
+
+func ruleDeliveryDetail(gran string) string {
+	if gran == "mandatory_body" {
+		return "仅注入强制条款"
+	}
+	return "注入完整正文"
+}
+
 // FormatHarnessRuleBlock renders selected Harness Rules deterministically and enforces the byte budget.
 func FormatHarnessRuleBlock(rules []HarnessRuleInput) (string, int, error) {
 	return FormatHarnessPromptBlock(&HarnessExecutionInput{Rules: rules})
@@ -42,6 +121,10 @@ func FormatHarnessRuleBlock(rules []HarnessRuleInput) (string, int, error) {
 // FormatHarnessPromptBlock renders Rules, Pinned Skills (full SKILL.md), and Default Skill catalogs
 // deterministically while enforcing MaxHarnessRuleBudgetBytes without silent truncation.
 func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
+	return formatHarnessPromptBlock(h, "", nil)
+}
+
+func formatHarnessPromptBlock(h *HarnessExecutionInput, suffix string, breakdown *PromptBreakdown) (string, int, error) {
 	if h.IsEmpty() {
 		return "", 0, nil
 	}
@@ -74,7 +157,7 @@ func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
 		for _, r := range h.Rules {
 			scopeLabel := harnessScopeLabel(r.ScopeProjectID)
 			shaShort := shortSHA8(r.ContentSHA256)
-			body := strings.TrimSpace(r.Body)
+			body, _, isSplit := SplitHarnessRuleSections(r.Body)
 			bodyBytes := len(body)
 			totalBytes += bodyBytes
 			sized = append(sized, sizedEntry{label: fmt.Sprintf("rule:%s(v%d, %dB)", r.Slug, r.VersionNo, bodyBytes), bytes: bodyBytes})
@@ -86,13 +169,19 @@ func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
 			if len(r.ReplacedSlugs) > 0 {
 				fmt.Fprintf(&b, "- 已替代规则：%s\n", strings.Join(r.ReplacedSlugs, "、"))
 			}
+			if isSplit {
+				fmt.Fprintf(&b, "- 参考说明：如涉及背景原因或详细示例，请调用 read_rule(\"%s\") 按需查阅\n", r.Slug)
+			}
 			b.WriteString("\n")
 			b.WriteString(body)
 			b.WriteString("\n\n")
 		}
 	}
 
+	rulesEnd := b.Len()
 	if len(pinnedSkills) > 0 {
+		var pinnedBytes int
+		var largest sizedEntry
 		b.WriteString("## 平台固定技能（Pinned Harness Skills）\n\n")
 		b.WriteString("以下技能已设为本步骤固定投放并预展开完整 `SKILL.md`；如需阅读配套脚本或参考附件，请调用 MCP 工具 `read_skill(slug, path)`：\n\n")
 		for _, sk := range pinnedSkills {
@@ -101,7 +190,12 @@ func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
 			body := strings.TrimSpace(sk.EntryBody)
 			bodyBytes := len(body)
 			totalBytes += bodyBytes
-			sized = append(sized, sizedEntry{label: fmt.Sprintf("skill:%s(v%d, %dB)", sk.Slug, sk.VersionNo, bodyBytes), bytes: bodyBytes})
+			entry := sizedEntry{label: fmt.Sprintf("skill:%s(v%d, %dB)", sk.Slug, sk.VersionNo, bodyBytes), bytes: bodyBytes}
+			sized = append(sized, entry)
+			pinnedBytes += bodyBytes
+			if bodyBytes > largest.bytes {
+				largest = entry
+			}
 
 			fmt.Fprintf(&b, "### [%s · Pinned] %s (`%s` · v%d · sha:%s)\n", scopeLabel, sk.Name, sk.Slug, sk.VersionNo, shaShort)
 			if len(sk.SourceLabels) > 0 {
@@ -117,23 +211,18 @@ func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
 			b.WriteString(body)
 			b.WriteString("\n\n")
 		}
+		if pinnedBytes > MaxHarnessPinnedSkillBudgetBytes {
+			return "", totalBytes, fmt.Errorf("固定技能正文共 %d B，超过 pinned 预算 %d B；占用最大的是 %s，请改为 default 模式并按需调用 read_skill", pinnedBytes, MaxHarnessPinnedSkillBudgetBytes, largest.label)
+		}
 	}
 
+	pinnedEnd := b.Len()
 	if len(defaultSkills) > 0 {
 		b.WriteString("## 平台可用技能目录（按需调用 read_skill 读取）\n\n")
 		b.WriteString("如任务涉及以下领域，请优先通过 `agentplatform-gate` 的 `list_skills` / `read_skill(slug, path)` 按需读取方法步骤与附件：\n\n")
 		var idxBuf strings.Builder
 		for _, sk := range defaultSkills {
-			scopeLabel := harnessScopeLabel(sk.ScopeProjectID)
-			attach := skillAttachmentPaths(sk.Files)
-			fmt.Fprintf(&idxBuf, "- `%s`（%s · v%d）：%s", sk.Slug, scopeLabel, sk.VersionNo, sk.Name)
-			if desc := strings.TrimSpace(sk.Description); desc != "" {
-				fmt.Fprintf(&idxBuf, " — %s", desc)
-			}
-			if len(attach) > 0 {
-				fmt.Fprintf(&idxBuf, "（含 %d 个附件，如 `%s`）", len(attach), attach[0])
-			}
-			idxBuf.WriteByte('\n')
+			idxBuf.WriteString(formatDefaultSkillCatalogLine(sk))
 		}
 		idxText := idxBuf.String()
 		totalBytes += len(idxText)
@@ -154,7 +243,30 @@ func FormatHarnessPromptBlock(h *HarnessExecutionInput) (string, int, error) {
 			totalBytes, MaxHarnessRuleBudgetBytes, strings.Join(top, "、"),
 		)
 	}
+	section += suffix
+	if breakdown != nil {
+		rulesEnd = min(rulesEnd, len(section))
+		pinnedEnd = min(pinnedEnd, len(section))
+		breakdown.RulesChars = utf8.RuneCountInString(section[:rulesEnd])
+		breakdown.PinnedSkillsChars = utf8.RuneCountInString(section[rulesEnd:pinnedEnd])
+		breakdown.SkillCatalogChars = utf8.RuneCountInString(section[pinnedEnd:])
+	}
 	return section, len(section), nil
+}
+
+func formatDefaultSkillCatalogLine(sk HarnessSkillInput) string {
+	var line strings.Builder
+	scopeLabel := harnessScopeLabel(sk.ScopeProjectID)
+	attach := skillAttachmentPaths(sk.Files)
+	fmt.Fprintf(&line, "- `%s`（%s · v%d）：%s", sk.Slug, scopeLabel, sk.VersionNo, sk.Name)
+	if desc := strings.TrimSpace(sk.Description); desc != "" {
+		fmt.Fprintf(&line, " — %s", desc)
+	}
+	if len(attach) > 0 {
+		fmt.Fprintf(&line, "（含 %d 个附件，如 `%s`）", len(attach), attach[0])
+	}
+	line.WriteByte('\n')
+	return line.String()
 }
 
 type harnessEvidenceMeta struct {
@@ -224,38 +336,56 @@ func PrepareHarnessExecution(sink StreamSink, provider string, req *ExecuteReque
 		emitHarnessEvidence(sink, "selected", "ok", skillMeta(sk), channel, "snapshot", len(strings.TrimSpace(sk.EntryBody)), selectionDetail(sk.VersionNo, sk.SourceLabels))
 	}
 
-	section, _, err := FormatHarnessPromptBlock(req.Harness)
+	var breakdown PromptBreakdown
+	if req.PromptBreakdown != nil {
+		breakdown = *req.PromptBreakdown
+	}
+	suffix := ""
+	if strings.TrimSpace(req.Prompt) != "" {
+		suffix = "\n\n"
+	}
+	section, _, err := formatHarnessPromptBlock(req.Harness, suffix, &breakdown)
 	if err != nil {
 		for _, r := range req.Harness.Rules {
-			emitHarnessEvidence(sink, "prepared", "failed", ruleMeta(r), channel, "full_body", len(strings.TrimSpace(r.Body)), err.Error())
+			gran, bytes := ruleGranularityAndBytes(r)
+			emitHarnessEvidence(sink, "prepared", "failed", ruleMeta(r), channel, gran, bytes, err.Error())
 		}
 		for _, sk := range req.Harness.Skills {
+			bytes := len(formatDefaultSkillCatalogLine(sk))
 			gran := "skill_index"
 			if sk.Mode == domain.HarnessModePinned {
+				bytes = len(strings.TrimSpace(sk.EntryBody))
 				gran = "pinned_full_body"
 			}
-			emitHarnessEvidence(sink, "prepared", "failed", skillMeta(sk), channel, gran, len(strings.TrimSpace(sk.EntryBody)), err.Error())
+			emitHarnessEvidence(sink, "prepared", "failed", skillMeta(sk), channel, gran, bytes, err.Error())
 		}
 		return false, channel, err
 	}
 
 	for _, r := range req.Harness.Rules {
-		emitHarnessEvidence(sink, "prepared", "ok", ruleMeta(r), channel, "full_body", len(strings.TrimSpace(r.Body)), "已组装完整 RULE.md 正文注入块（不写入 argv 与工作区磁盘）")
+		gran, bytes := ruleGranularityAndBytes(r)
+		emitHarnessEvidence(sink, "prepared", "ok", ruleMeta(r), channel, gran, bytes, "已组装 RULE.md，"+ruleDeliveryDetail(gran))
 	}
 	for _, sk := range req.Harness.Skills {
 		if sk.Mode == domain.HarnessModePinned {
 			emitHarnessEvidence(sink, "prepared", "ok", skillMeta(sk), channel, "pinned_full_body", len(strings.TrimSpace(sk.EntryBody)), "已组装 Pinned 技能完整 SKILL.md 正文与 MCP 附件索引")
 		} else {
-			emitHarnessEvidence(sink, "prepared", "ok", skillMeta(sk), channel, "skill_index", len(strings.TrimSpace(sk.EntryBody)), "已组装按需技能目录摘要并挂载 list_skills / read_skill MCP 工具")
+			emitHarnessEvidence(sink, "prepared", "ok", skillMeta(sk), channel, "skill_index", len(formatDefaultSkillCatalogLine(sk)), "已组装按需技能目录摘要并挂载 list_skills / read_skill MCP 工具")
 		}
 	}
 
-	if strings.TrimSpace(req.Prompt) != "" {
-		req.Prompt = section + "\n\n" + req.Prompt
+	req.PromptBreakdown = &breakdown
+	if suffix != "" {
+		req.Prompt = section + req.Prompt
 	} else {
 		req.Prompt = section
 	}
 	return true, channel, nil
+}
+
+// EmitRuleReadEvidence records a successful read of the full frozen rule.
+func EmitRuleReadEvidence(sink StreamSink, r HarnessRuleInput, channel string) {
+	emitHarnessEvidence(sink, "used", "ok", ruleMeta(r), channel, "on_demand_rule_read", len(r.Body), "已通过 read_rule 读取完整规范与参考说明")
 }
 
 // EmitSkillReadEvidence records immediate Used="ok" evidence when `read_skill` completes during a turn.
@@ -283,31 +413,37 @@ func EmitHarnessDeliveryOutcome(
 	deliveredOK, reusedSession bool,
 	errDetail string,
 	skillReads map[string][]string,
+	ruleReads ...map[string]bool,
 ) {
 	if sink == nil || h.IsEmpty() {
 		return
 	}
 	for _, r := range h.Rules {
 		meta := ruleMeta(r)
-		bytes := len(strings.TrimSpace(r.Body))
+		gran, bytes := ruleGranularityAndBytes(r)
 		if !deliveredOK {
-			emitHarnessEvidence(sink, "delivered", "failed", meta, channel, "full_body", bytes, errDetail)
+			emitHarnessEvidence(sink, "delivered", "failed", meta, channel, gran, bytes, errDetail)
 			continue
 		}
-		delDetail := "已随首轮受控输入通道送达完整正文"
+		detail := "已随首轮受控输入送达，" + ruleDeliveryDetail(gran)
 		if reusedSession {
-			delDetail = "复用同版本冻结激活会话继续执行（完整正文已于首轮送达）"
+			detail = "复用同版本冻结会话，首轮已送达：" + ruleDeliveryDetail(gran)
 		}
-		emitHarnessEvidence(sink, "delivered", "ok", meta, channel, "full_body", bytes, delDetail)
-		emitHarnessEvidence(sink, "used", "unknown_rule_compliance", meta, channel, "full_body", bytes, "已投递完整正文，实际遵从由步骤检查与审查核验")
+		emitHarnessEvidence(sink, "delivered", "ok", meta, channel, gran, bytes, detail)
+		if slices.ContainsFunc(ruleReads, func(reads map[string]bool) bool { return reads[r.AssetID] }) {
+			EmitRuleReadEvidence(sink, r, channel)
+		} else {
+			emitHarnessEvidence(sink, "used", "unknown_rule_compliance", meta, channel, gran, bytes, "实际遵从由步骤检查与审查核验")
+		}
 	}
 
 	for _, sk := range h.Skills {
 		meta := skillMeta(sk)
-		bytes := len(strings.TrimSpace(sk.EntryBody))
+		bytes := len(formatDefaultSkillCatalogLine(sk))
 		gran := "skill_index"
 		delDetail := "已随首轮输入投递按需技能目录并暴露 read_skill 工具"
 		if sk.Mode == domain.HarnessModePinned {
+			bytes = len(strings.TrimSpace(sk.EntryBody))
 			gran = "pinned_full_body"
 			delDetail = "已随首轮输入通道送达完整 Pinned SKILL.md 正文"
 		}
@@ -321,7 +457,7 @@ func EmitHarnessDeliveryOutcome(
 		emitHarnessEvidence(sink, "delivered", "ok", meta, channel, gran, bytes, delDetail)
 
 		if paths := skillReads[sk.AssetID]; len(paths) > 0 {
-			emitHarnessEvidence(sink, "used", "ok", meta, channel, "on_demand_read", bytes, fmt.Sprintf("已通过 read_skill 读取：%s", strings.Join(paths, "、")))
+			emitHarnessEvidence(sink, "used", "ok", meta, channel, "on_demand_read", len(strings.TrimSpace(sk.EntryBody)), fmt.Sprintf("已通过 read_skill 读取：%s", strings.Join(paths, "、")))
 		} else if sk.Mode == domain.HarnessModePinned {
 			emitHarnessEvidence(sink, "used", "unknown_rule_compliance", meta, channel, "pinned_full_body", bytes, "已固定投递完整 SKILL.md 正文，实际遵从由步骤检查与审查核验")
 		} else {
@@ -369,6 +505,24 @@ func SummarizeHarnessForExecutionContext(h *HarnessExecutionInput) []map[string]
 			"fileCount":      len(sk.Files),
 			"sourceLabels":   sk.SourceLabels,
 		})
+	}
+	return out
+}
+
+// ReadRuleReceiptsFile returns the assets read from the frozen catalog for this attempt.
+func ReadRuleReceiptsFile(path string) map[string]bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	out := make(map[string]bool)
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var rec HarnessRuleReadReceipt
+		if json.Unmarshal(sc.Bytes(), &rec) == nil && rec.AssetID != "" {
+			out[rec.AssetID] = true
+		}
 	}
 	return out
 }

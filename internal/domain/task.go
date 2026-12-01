@@ -65,18 +65,22 @@ type ExternalRef struct {
 
 // Task is the single business home for a unit of engineering work.
 type Task struct {
-	ID               string        `json:"id"`
-	ProjectID        string        `json:"projectId"`
-	Title            string        `json:"title"`
-	BusinessSymptom  string        `json:"businessSymptom"`
-	AgreementVersion int           `json:"agreementVersion"`
-	Agreement        WorkAgreement `json:"agreement"`
-	Status           TaskStatus    `json:"status"`
-	ExternalRef      *ExternalRef  `json:"externalRef,omitempty"`
-	CreatedAt        time.Time     `json:"createdAt"`
-	ReadyForAcceptAt *time.Time    `json:"readyForAcceptAt,omitempty"`
-	AcceptedAt       *time.Time    `json:"acceptedAt,omitempty"`
-	UpdatedAt        time.Time     `json:"updatedAt"`
+	ID                string              `json:"id"`
+	ProjectID         string              `json:"projectId"`
+	Title             string              `json:"title"`
+	BusinessSymptom   string              `json:"businessSymptom"`
+	AgreementVersion  int                 `json:"agreementVersion"`
+	Agreement         WorkAgreement       `json:"agreement"`
+	Status            TaskStatus          `json:"status"`
+	CreatedBy         string              `json:"createdBy"`
+	CurrentAssigneeID string              `json:"currentAssigneeId"`
+	StageOwners       map[StageKey]string `json:"stageOwners"`
+	HandoffNote       string              `json:"handoffNote"`
+	ExternalRef       *ExternalRef        `json:"externalRef,omitempty"`
+	CreatedAt         time.Time           `json:"createdAt"`
+	ReadyForAcceptAt  *time.Time          `json:"readyForAcceptAt,omitempty"`
+	AcceptedAt        *time.Time          `json:"acceptedAt,omitempty"`
+	UpdatedAt         time.Time           `json:"updatedAt"`
 }
 
 // BreakpointKind classifies lightweight friction/waiting/rework telemetry on a Task.

@@ -143,7 +143,11 @@ func BuiltInGateTools() []GateToolDefinition {
 						"type":        "object",
 						"description": "可选（多模板/多仓任务必填）：结构化开发实现分工计划 DAG，指定工作包、使用的开发模板 sopKey、目标仓库 repoKey 及 needs / when / checkpoint / forEach / loop 编排。",
 						"properties": map[string]any{
-							"version":     map[string]any{"type": "integer"},
+							"version": map[string]any{
+								"type":        "integer",
+								"enum":        []int{domain.ExecutionPlanSchemaVersion},
+								"description": "执行计划格式版本，与草案修订轮次无关。可省略，由平台填写。",
+							},
 							"summary":     map[string]any{"type": "string"},
 							"maxParallel": map[string]any{"type": "integer"},
 							"nodes": map[string]any{
@@ -324,6 +328,19 @@ type KnowledgeReceiptEvent struct {
 	CreatedAt       time.Time            `json:"createdAt"`
 }
 
+type HarnessRuleCatalogFile struct {
+	Rules []HarnessRuleInput `json:"rules"`
+}
+
+type HarnessRuleReadReceipt struct {
+	AssetID   string    `json:"assetId"`
+	VersionID string    `json:"versionId"`
+	VersionNo int       `json:"versionNo"`
+	Slug      string    `json:"slug"`
+	Bytes     int       `json:"bytes"`
+	ReadAt    time.Time `json:"readAt"`
+}
+
 // HarnessSkillCatalogFile serializes frozen step skills passed to `agentplatform gate-mcp --skills-catalog`.
 type HarnessSkillCatalogFile struct {
 	Skills []HarnessSkillInput `json:"skills"`
@@ -356,9 +373,12 @@ type GateMCPServer struct {
 	OutputPath           string
 	PlanCatalog          *domain.PlanCatalog
 	ReviewContext        *ReviewGateContext
+	TaskContext          *TaskContextSnapshot
 	OnSubmit             func(GateSubmission) error
 	Knowledge            *KnowledgeCatalogFile
 	KnowledgeReceiptPath string
+	Rules                []HarnessRuleInput
+	RulesReceiptPath     string
 	Skills               []HarnessSkillInput
 	SkillsReceiptPath    string
 	DisableGateTools     bool
@@ -542,8 +562,33 @@ func (s *GateMCPServer) handleRequest(req rpcRequest) rpcResponse {
 		if s.Knowledge != nil {
 			list = append(list, knowledgeMCPTools()...)
 		}
+		if len(s.Rules) > 0 {
+			list = append(list, GateToolDefinition{
+				Name:        "read_rule",
+				Description: "按 rule slug 按需读取当前尝试冻结版本（固定 versionNo/sha256）的完整 RULE.md 规范与参考说明",
+				Annotations: knowledgeReadOnlyAnnotations(),
+				InputSchema: map[string]any{
+					"type": "object", "required": []string{"slug"},
+					"properties": map[string]any{"slug": map[string]any{"type": "string", "description": "规范 slug"}},
+				},
+			})
+		}
 		if len(s.Skills) > 0 {
 			list = append(list, harnessSkillMCPTools()...)
+		}
+		if s.TaskContext != nil {
+			list = append(list, GateToolDefinition{
+				Name:        "read_task_context",
+				Description: "按需查阅当前尝试冻结版本（固定 agreementVersion）的完整产品需求、技术方案、验收标准或已拍板决策",
+				Annotations: knowledgeReadOnlyAnnotations(),
+				InputSchema: map[string]any{
+					"type": "object", "required": []string{"section"},
+					"properties": map[string]any{
+						"section": map[string]any{"type": "string", "enum": []string{"spec", "plan", "acs", "decisions", "all"}},
+						"acIds":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "仅在读取 acs 或 all 时按 ID 筛选验收标准"},
+					},
+				},
+			})
 		}
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -573,8 +618,14 @@ func (s *GateMCPServer) handleToolCall(req rpcRequest) rpcResponse {
 			Error:   &rpcError{Code: -32602, Message: "invalid params: " + err.Error()},
 		}
 	}
+	if params.Name == "read_task_context" {
+		return s.handleTaskContextToolCall(req.ID, params.Arguments)
+	}
 	if s.Knowledge != nil && (params.Name == "search_knowledge" || params.Name == "read_knowledge" || params.Name == "flag_knowledge") {
 		return s.handleKnowledgeToolCall(req.ID, params.Name, params.Arguments)
+	}
+	if len(s.Rules) > 0 && params.Name == "read_rule" {
+		return s.handleRuleRead(req.ID, params.Arguments)
 	}
 	if len(s.Skills) > 0 && (params.Name == "list_skills" || params.Name == "read_skill") {
 		return s.handleSkillToolCall(req.ID, params.Name, params.Arguments)
@@ -659,7 +710,7 @@ func (s *GateMCPServer) handleToolCall(req rpcRequest) rpcResponse {
 					summaryStr = "按已批准技术方案执行开发实现与自检"
 				}
 				candidate = domain.ExecutionPlan{
-					Version: 1,
+					Version: domain.ExecutionPlanSchemaVersion,
 					Summary: summaryStr,
 					Nodes: []domain.PlanNodeSpec{{
 						ID:        "impl-default",
@@ -782,6 +833,73 @@ func (s *GateMCPServer) handleToolCall(req rpcRequest) rpcResponse {
 	}
 }
 
+func (s *GateMCPServer) handleTaskContextToolCall(id any, rawArgs json.RawMessage) rpcResponse {
+	snapshot := s.TaskContext
+	if snapshot == nil {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult("当前尝试未配置任务上下文快照")}
+	}
+	var args struct {
+		Section string   `json:"section"`
+		ACIDs   []string `json:"acIds"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult(err.Error())}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# 任务上下文快照：%s（口径 v%d）\n", snapshot.Title, snapshot.AgreementVersion)
+	all := args.Section == "all"
+	switch args.Section {
+	case "spec", "plan", "acs", "decisions", "all":
+	default:
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult(fmt.Sprintf("未知 section %q，可选 spec、plan、acs、decisions 或 all", args.Section))}
+	}
+	if all || args.Section == "spec" {
+		b.WriteString("\n## 产品需求\n")
+		for _, paragraph := range []string{snapshot.Summary, snapshot.BusinessSymptom, snapshot.SpecMarkdown} {
+			if paragraph != "" {
+				fmt.Fprintf(&b, "\n%s\n", paragraph)
+			}
+		}
+		if strings.TrimSpace(snapshot.SpecMarkdown) == "" {
+			if len(snapshot.UserStories) > 0 {
+				b.WriteString("\n### 用户故事\n")
+				for _, story := range snapshot.UserStories {
+					fmt.Fprintf(&b, "- %s\n", story)
+				}
+			}
+			if len(snapshot.Scope) > 0 || len(snapshot.OutOfScope) > 0 {
+				b.WriteString("\n### 功能边界\n")
+				for _, item := range snapshot.Scope {
+					fmt.Fprintf(&b, "- 做：%s\n", item)
+				}
+				for _, item := range snapshot.OutOfScope {
+					fmt.Fprintf(&b, "- 不做：%s\n", item)
+				}
+			}
+		}
+	}
+	if all || args.Section == "plan" {
+		fmt.Fprintf(&b, "\n## 技术方案\n%s\n", snapshot.PlanMarkdown)
+	}
+	if all || args.Section == "acs" {
+		b.WriteString("\n## 验收标准（AC）\n")
+		for _, ac := range snapshot.ACs {
+			if len(args.ACIDs) == 0 || slices.Contains(args.ACIDs, ac.ID) {
+				fmt.Fprintf(&b, "- [%s] %s\n", ac.ID, ac.Text)
+			}
+		}
+	}
+	if all || args.Section == "decisions" {
+		b.WriteString("\n## 已拍板决策\n")
+		for _, d := range snapshot.Decisions {
+			fmt.Fprintf(&b, "- %s → **%s**\n", d.Prompt, d.Answer)
+		}
+	}
+	return rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+		"isError": false, "content": []map[string]any{{"type": "text", "text": b.String()}},
+	}}
+}
+
 func (s *GateMCPServer) handleKnowledgeToolCall(id any, toolName string, rawArgs json.RawMessage) rpcResponse {
 	var args struct {
 		Query  string `json:"query"`
@@ -890,6 +1008,35 @@ func ReadKnowledgeReceiptsFile(path string) ([]KnowledgeReceiptEvent, error) {
 			return events, fmt.Errorf("read knowledge receipts: %w", err)
 		}
 	}
+}
+
+func (s *GateMCPServer) handleRuleRead(id any, rawArgs json.RawMessage) rpcResponse {
+	var args struct {
+		Slug string `json:"slug"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err != nil || strings.TrimSpace(args.Slug) == "" {
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult(`missing required field "slug"`)}
+	}
+	slug := strings.TrimSpace(args.Slug)
+	available := make([]string, 0, len(s.Rules))
+	for _, r := range s.Rules {
+		if !strings.EqualFold(slug, r.Slug) {
+			available = append(available, r.Slug)
+			continue
+		}
+		err := appendHarnessReceipt(s.RulesReceiptPath, HarnessRuleReadReceipt{
+			AssetID: r.AssetID, VersionID: r.VersionID, VersionNo: r.VersionNo,
+			Slug: r.Slug, Bytes: len(r.Body), ReadAt: time.Now().UTC(),
+		})
+		if err != nil {
+			return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult("record rule read receipt: " + err.Error())}
+		}
+		text := fmt.Sprintf("# %s (%s · v%d)\n\n%s", r.Name, r.Slug, r.VersionNo, r.Body)
+		return rpcResponse{JSONRPC: "2.0", ID: id, Result: map[string]any{
+			"isError": false, "content": []map[string]any{{"type": "text", "text": text}},
+		}}
+	}
+	return rpcResponse{JSONRPC: "2.0", ID: id, Result: mcpErrorResult(fmt.Sprintf("unknown rule slug %q (available: %s)", slug, strings.Join(available, ", ")))}
 }
 
 func (s *GateMCPServer) handleSkillToolCall(id any, toolName string, rawArgs json.RawMessage) rpcResponse {
@@ -1052,17 +1199,6 @@ func skillToolErr(id any, msg string) rpcResponse {
 }
 
 func (s *GateMCPServer) appendSkillReadReceipt(sk HarnessSkillInput, filePath string, byteCount int) error {
-	if strings.TrimSpace(s.SkillsReceiptPath) == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(s.SkillsReceiptPath), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(s.SkillsReceiptPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	rec := HarnessSkillReadReceipt{
 		AssetID:   sk.AssetID,
 		VersionID: sk.VersionID,
@@ -1072,12 +1208,22 @@ func (s *GateMCPServer) appendSkillReadReceipt(sk HarnessSkillInput, filePath st
 		Bytes:     byteCount,
 		ReadAt:    time.Now().UTC(),
 	}
-	line, err := json.Marshal(rec)
+	return appendHarnessReceipt(s.SkillsReceiptPath, rec)
+}
+
+func appendHarnessReceipt(path string, rec any) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(append(line, '\n'))
-	return err
+	defer f.Close()
+	return json.NewEncoder(f).Encode(rec)
 }
 
 func validateRequiredFields(def GateToolDefinition, args map[string]any) error {

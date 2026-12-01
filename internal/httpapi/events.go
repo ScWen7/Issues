@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
 // AppEntityEvent notifies connected browser tabs that a platform entity was created, updated, or deleted
@@ -20,17 +22,17 @@ type AppEntityEvent struct {
 
 type appEventHub struct {
 	mu   sync.RWMutex
-	subs map[chan AppEntityEvent]struct{}
+	subs map[chan string]string // SSE connection -> subscribed user ID
 }
 
 func newAppEventHub() *appEventHub {
-	return &appEventHub{subs: make(map[chan AppEntityEvent]struct{})}
+	return &appEventHub{subs: make(map[chan string]string)}
 }
 
-func (h *appEventHub) subscribe() (<-chan AppEntityEvent, func()) {
-	ch := make(chan AppEntityEvent, 64)
+func (h *appEventHub) subscribe(userID string) (<-chan string, func()) {
+	ch := make(chan string, 64)
 	h.mu.Lock()
-	h.subs[ch] = struct{}{}
+	h.subs[ch] = userID
 	h.mu.Unlock()
 	return ch, func() {
 		h.mu.Lock()
@@ -39,15 +41,20 @@ func (h *appEventHub) subscribe() (<-chan AppEntityEvent, func()) {
 	}
 }
 
-func (h *appEventHub) publish(ev AppEntityEvent) {
-	if ev.At == "" {
-		ev.At = time.Now().UTC().Format(time.RFC3339)
+func (h *appEventHub) publish(name string, payload any, recipient string) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
 	}
+	frame := fmt.Sprintf("event: %s\ndata: %s\n\n", name, raw)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	for ch := range h.subs {
+	for ch, userID := range h.subs {
+		if recipient != "" && userID != recipient {
+			continue
+		}
 		select {
-		case ch <- ev:
+		case ch <- frame:
 		default:
 		}
 	}
@@ -57,12 +64,19 @@ func (s *Server) emitEntityChanged(entityType, id, projectID, action string) {
 	if s.appEvents == nil {
 		return
 	}
-	s.appEvents.publish(AppEntityEvent{
+	s.appEvents.publish("entity.changed", AppEntityEvent{
 		EntityType: entityType,
 		ID:         id,
 		ProjectID:  projectID,
 		Action:     action,
-	})
+		At:         time.Now().UTC().Format(time.RFC3339),
+	}, "")
+}
+
+func (s *Server) emitNotificationCreated(n domain.Notification) {
+	if s.appEvents != nil && n.UserID != "" {
+		s.appEvents.publish("notification.created", n, n.UserID)
+	}
 }
 
 func (s *Server) handleAppEventsSSE(w http.ResponseWriter, r *http.Request) {
@@ -76,7 +90,7 @@ func (s *Server) handleAppEventsSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch, unsub := s.appEvents.subscribe()
+	ch, unsub := s.appEvents.subscribe(currentUserID(r.Context()))
 	defer unsub()
 
 	_, _ = fmt.Fprintf(w, "event: ready\ndata: {\"ok\":true}\n\n")
@@ -92,9 +106,10 @@ func (s *Server) handleAppEventsSSE(w http.ResponseWriter, r *http.Request) {
 		case <-keepalive.C:
 			_, _ = fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
-		case ev := <-ch:
-			raw, _ := json.Marshal(ev)
-			_, _ = fmt.Fprintf(w, "event: entity.changed\ndata: %s\n\n", raw)
+		case frame := <-ch:
+			if _, err := fmt.Fprint(w, frame); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

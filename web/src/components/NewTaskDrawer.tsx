@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, Copy, FileText, Play, Sparkles, Upload, X } from 'lucide-react'
 import { api } from '../api'
-import type { DeliveryFlow, Project, ProjectStageSOPItem, WorkflowTemplate, WorkspaceMode } from '../types'
+import type { DeliveryFlow, Project, ProjectStageSOPItem, StageOwners, User, WorkflowTemplate, WorkspaceMode } from '../types'
+import { MemberSelect, ownerStages } from './MemberSelect'
 import { PopoverSelect, type PopoverOption } from './PopoverSelect'
 import { WorkspaceModePicker } from './WorkspaceModePicker'
 
 interface Props {
   open: boolean
   project: Project | null
+  users: User[]
   flows: DeliveryFlow[]
   stageSops: ProjectStageSOPItem[]
   workflows?: WorkflowTemplate[]
@@ -39,6 +41,7 @@ const EXTERNAL_AGENT_TEMPLATE = `# 需求标题（一句话说清核心目标）
 export function NewTaskDrawer({
   open,
   project,
+  users,
   flows,
   stageSops,
   workflows = [],
@@ -60,6 +63,13 @@ export function NewTaskDrawer({
   const [existingWorktreePath, setExistingWorktreePath] = useState('')
   const [autoStart, setAutoStart] = useState(true)
   const [submitting, setSubmitting] = useState(false)
+  const [ownerOverrides, setOwnerOverrides] = useState<StageOwners>({})
+  useEffect(() => { setOwnerOverrides({}) }, [open, project?.id])
+  const owners: StageOwners = {}
+  for (const stage of ownerStages) {
+    const id = ownerOverrides[stage] ?? project?.defaultStageOwners?.[stage]
+    if (id !== undefined) owners[stage] = users.some((u) => u.id === id && u.disabled) ? '' : id
+  }
 
   useEffect(() => {
     if (open) {
@@ -157,6 +167,8 @@ export function NewTaskDrawer({
       try {
         const res = await api.createTask({
           projectId: project.id,
+          assigneeId: owners.clarify || undefined,
+          stageOwners: owners,
           title: title.trim() || undefined,
           businessSymptom: symptom.trim() || title.trim(),
           workflowTemplateId: workflowId || undefined,
@@ -190,6 +202,8 @@ export function NewTaskDrawer({
       const cleanUrl = sourceUrl.trim()
       const res = await api.createTask({
         projectId: project.id,
+        assigneeId: owners.clarify || undefined,
+        stageOwners: owners,
         title: title.trim() || undefined,
         businessSymptom: '',
         specMarkdown: cleanMd,
@@ -440,6 +454,14 @@ export function NewTaskDrawer({
             </div>
           </div>
 
+          {users.some((u) => !u.disabled) && (
+            <div className="new-task-owners">
+              <span>需求澄清</span><MemberSelect users={users} label="初始处理人" value={owners.clarify || ''} emptyLabel="由创建人处理"
+                onChange={(id) => setOwnerOverrides((prev) => ({ ...prev, clarify: id }))} />
+              <span>研发交接</span><MemberSelect users={users} label="方案负责人" value={owners.plan || ''}
+                onChange={(id) => setOwnerOverrides((prev) => ({ ...prev, plan: id }))} />
+            </div>
+          )}
           {mode === 'new' && (
             <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
               <input

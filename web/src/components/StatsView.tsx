@@ -701,20 +701,43 @@ export function StatsView({ project, onOpenTask, onNotify }: Props) {
 
   return (
     <div className="page-shell stats-page">
-      <div className="page-header">
+      <header className="page-header">
         <div className="page-header-title">
           <h1>统计分析</h1>
-          <div className="stats-tabs">
-            <button type="button" className={tab === 'overview' ? 'active' : ''} onClick={() => setTab('overview')}>总览</button>
-            <button type="button" className={tab === 'delivery' ? 'active' : ''} onClick={() => setTab('delivery')}>
-              交付验收{data?.delivery.totalTasks ? <i>{data.delivery.totalTasks}</i> : null}
-            </button>
-          </div>
+          <span className="page-header-sub">
+            {project.name} · 执行用量、效率与交付验收
+          </span>
         </div>
         <div className="page-header-actions">
-          <span className="stats-live"><span className={`status-dot ${totals.active + totals.waiting > 0 ? 'ok' : ''}`} />{totals.active + totals.waiting > 0 ? `${totals.active + totals.waiting} 活跃` : '无活跃执行'}</span>
           <button type="button" className="btn secondary sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />刷新
+            <RefreshCw size={13} className={loading ? 'spin' : ''} />
+            <span>刷新</span>
+          </button>
+        </div>
+      </header>
+
+      <div className="page-tabs-bar">
+        <div className="underline-tabs" role="tablist" aria-label="统计分析分区">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'overview'}
+            className={`underline-tab ${tab === 'overview' ? 'active' : ''}`}
+            onClick={() => setTab('overview')}
+          >
+            <span>总览</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'delivery'}
+            className={`underline-tab ${tab === 'delivery' ? 'active' : ''}`}
+            onClick={() => setTab('delivery')}
+          >
+            <span>交付验收</span>
+            {data?.delivery.totalTasks ? (
+              <span className="seg-tab-count tabular-nums">{data.delivery.totalTasks}</span>
+            ) : null}
           </button>
         </div>
       </div>
@@ -740,7 +763,7 @@ export function StatsView({ project, onOpenTask, onNotify }: Props) {
             </div>
             <div className="stats-scopeline">
               <span>统计范围</span>
-              <span className="stats-chip">项目「{project.name}」</span>
+              <span className="muted">项目「{project.name}」</span>
               {range && <span className="stats-chip">{range.label}<button type="button" onClick={() => setGrain('all')} title="回到全部">×</button></span>}
               <span className="stats-info" tabIndex={0}>
                 <Info size={12} />口径说明

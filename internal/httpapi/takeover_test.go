@@ -201,6 +201,24 @@ func TestHTTPTakeoverHandbackSteerAndOpenWorkspaceSecurity(t *testing.T) {
 	}
 }
 
+func TestHTTPTakeoverUsesAuthenticatedMember(t *testing.T) {
+	srv, _, _, _, _, run, _ := setupHTTPImplementRun(t)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(
+		`{"username":"developer","displayName":"研发接手人","password":"test-password"}`)))
+	if rec.Code != http.StatusCreated || len(rec.Result().Cookies()) != 1 {
+		t.Fatalf("setup status %d", rec.Code)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/runs/"+run.ID+"/takeover", strings.NewReader(`{}`))
+	req.AddCookie(rec.Result().Cookies()[0])
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var result workflow.TakeoverRunResult
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil || result.Takeover.TakenOverBy != "研发接手人" {
+		t.Fatalf("takeover status %d, member %q", rec.Code, result.Takeover.TakenOverBy)
+	}
+}
+
 func TestContextMCPReadOnlyIsolationAndRevocation(t *testing.T) {
 	srv, _, kSvc, proj, task, run, receiptID := setupHTTPImplementRun(t)
 	ctx := t.Context()

@@ -244,10 +244,10 @@ func (s *Store) CreateAcceptanceDecision(ctx context.Context, d domain.Acceptanc
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO acceptance_decisions (
 			id, task_id, run_id, delivery_receipt_id, agreement_version, head_commit,
-			outcome, reason, target_rework_node, decided_by, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			outcome, reason, target_rework_node, decided_by, created_at, decided_by_user_id, confirmed_ac_ids_json, confirmed_manual_items_json
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		d.ID, d.TaskID, d.RunID, d.DeliveryReceiptID, d.AgreementVersion, d.HeadCommit,
-		string(d.Outcome), d.Reason, d.TargetReworkNode, d.DecidedBy, d.CreatedAt,
+		string(d.Outcome), d.Reason, d.TargetReworkNode, d.DecidedBy, d.CreatedAt, d.DecidedByUserID, mustJSON(d.ConfirmedACIDs), mustJSON(d.ConfirmedManualItems),
 	)
 	return err
 }
@@ -255,7 +255,7 @@ func (s *Store) CreateAcceptanceDecision(ctx context.Context, d domain.Acceptanc
 func (s *Store) ListAcceptanceDecisionsByTask(ctx context.Context, taskID string) ([]domain.AcceptanceDecision, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, task_id, run_id, delivery_receipt_id, agreement_version, head_commit,
-			outcome, reason, target_rework_node, decided_by, created_at
+			outcome, reason, target_rework_node, decided_by, created_at, decided_by_user_id, confirmed_ac_ids_json, confirmed_manual_items_json
 		FROM acceptance_decisions WHERE task_id = $1 ORDER BY created_at DESC`, taskID)
 	if err != nil {
 		return nil, err
@@ -268,7 +268,7 @@ func (s *Store) ListAcceptanceDecisionsByTask(ctx context.Context, taskID string
 		var createdAt time.Time
 		if err := rows.Scan(
 			&d.ID, &d.TaskID, &d.RunID, &d.DeliveryReceiptID, &d.AgreementVersion, &d.HeadCommit,
-			&outcome, &d.Reason, &d.TargetReworkNode, &d.DecidedBy, &createdAt,
+			&outcome, &d.Reason, &d.TargetReworkNode, &d.DecidedBy, &createdAt, &d.DecidedByUserID, &d.ConfirmedACIDs, &d.ConfirmedManualItems,
 		); err != nil {
 			return nil, err
 		}

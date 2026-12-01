@@ -42,15 +42,16 @@ type ProviderModelOption struct {
 // ProviderHealth reports whether a local CLI provider binary is installed, its path,
 // its detected version/default model, and its discovered model catalog.
 type ProviderHealth struct {
-	Provider       string                `json:"provider"`
-	Label          string                `json:"label"`
-	Binary         string                `json:"binary"`
-	Available      bool                  `json:"available"`
-	BinaryPath     string                `json:"binaryPath,omitempty"`
-	Version        string                `json:"version,omitempty"`
-	DefaultModel   string                `json:"defaultModel,omitempty"`
-	Models         []ProviderModelOption `json:"models,omitempty"`
-	ThinkingLevels []ThinkingLevelOption `json:"thinkingLevels,omitempty"`
+	ReadOnlySupported bool                  `json:"readOnlySupported"`
+	Provider          string                `json:"provider"`
+	Label             string                `json:"label"`
+	Binary            string                `json:"binary"`
+	Available         bool                  `json:"available"`
+	BinaryPath        string                `json:"binaryPath,omitempty"`
+	Version           string                `json:"version,omitempty"`
+	DefaultModel      string                `json:"defaultModel,omitempty"`
+	Models            []ProviderModelOption `json:"models,omitempty"`
+	ThinkingLevels    []ThinkingLevelOption `json:"thinkingLevels,omitempty"`
 }
 
 // AliasOption describes one selectable model alias merged from global + project configs.
@@ -282,6 +283,19 @@ func prependDirToPATH(env []string, dir string) []string {
 	return out
 }
 
+// LocalCLIAvailability only resolves executables. Model discovery starts the native CLIs separately.
+func LocalCLIAvailability() []ProviderHealth {
+	home, _ := os.UserHomeDir()
+	providers := make([]ProviderHealth, len(cliRegistry))
+	for i, desc := range cliRegistry {
+		path, available := resolveLocalBinaryWithHome(desc.binary, home)
+		providers[i] = ProviderHealth{
+			ReadOnlySupported: desc.ReadOnlySupported, Provider: desc.id, Label: desc.label, Binary: desc.binary, BinaryPath: path, Available: available,
+		}
+	}
+	return providers
+}
+
 // ProbeLocalProviders discovers all installed coding CLIs and queries their real
 // model catalogs concurrently using native CLI protocol probes with fingerprint-aware caching.
 func ProbeLocalProviders(global AliasConfig, projectAliases map[string]domain.ModelSpec) RuntimeProvidersResponse {
@@ -347,27 +361,26 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 
 	entries := make([]cachedProviderEntry, len(cliRegistry))
 	reused := make([]bool, len(cliRegistry))
-	binPaths := make([]string, len(cliRegistry))
+	local := LocalCLIAvailability()
 	fingerprints := make([]string, len(cliRegistry))
 
 	probeCacheMu.RLock()
 	for i, desc := range cliRegistry {
-		binPath, ok := resolveLocalBinaryWithHome(desc.binary, home)
-		fp := ""
-		if ok {
-			fp = binaryFingerprint(binPath)
-		}
-		binPaths[i] = binPath
+		fp := binaryFingerprint(local[i].BinaryPath)
 		fingerprints[i] = fp
 
-		if !forceRefresh {
-			if cached, exists := probeCacheEntries[desc.id]; exists &&
-				cached.fingerprint == fp &&
-				!cached.isFallback &&
-				now.Sub(cached.scannedAt) < 5*time.Minute {
-				entries[i] = cached
-				reused[i] = true
-			}
+		cached, exists := probeCacheEntries[desc.id]
+		if forceRefresh || !exists || cached.fingerprint != fp {
+			continue
+		}
+		ttl := 5 * time.Minute
+		if cached.isFallback {
+			// Give a slow CLI a short retry interval across page reloads.
+			ttl = 30 * time.Second
+		}
+		if now.Sub(cached.scannedAt) < ttl {
+			entries[i] = cached
+			reused[i] = true
 		}
 	}
 	probeCacheMu.RUnlock()
@@ -377,16 +390,11 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 		if reused[i] {
 			continue
 		}
-		binPath := binPaths[i]
+		binPath := local[i].BinaryPath
 		fp := fingerprints[i]
 		if binPath == "" {
 			entries[i] = cachedProviderEntry{
-				health: ProviderHealth{
-					Provider:  desc.id,
-					Label:     desc.label,
-					Binary:    desc.binary,
-					Available: false,
-				},
+				health:      local[i],
 				fingerprint: "",
 				scannedAt:   now,
 			}
@@ -400,15 +408,16 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 			defModel, models, cliLevels, isFallback := discoverProviderModels(ctx, d.id, bin, home)
 			entries[idx] = cachedProviderEntry{
 				health: ProviderHealth{
-					Provider:       d.id,
-					Label:          d.label,
-					Binary:         d.binary,
-					Available:      true,
-					BinaryPath:     bin,
-					Version:        version,
-					DefaultModel:   defModel,
-					Models:         models,
-					ThinkingLevels: cliLevels,
+					Provider:          d.id,
+					ReadOnlySupported: d.ReadOnlySupported,
+					Label:             d.label,
+					Binary:            d.binary,
+					Available:         true,
+					BinaryPath:        bin,
+					Version:           version,
+					DefaultModel:      defModel,
+					Models:            models,
+					ThinkingLevels:    cliLevels,
 				},
 				fingerprint: fprint,
 				scannedAt:   time.Now(),
@@ -420,7 +429,7 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 
 	probeCacheMu.Lock()
 	for i, desc := range cliRegistry {
-		if !reused[i] {
+		if !reused[i] && ctx.Err() == nil {
 			probeCacheEntries[desc.id] = entries[i]
 		}
 	}

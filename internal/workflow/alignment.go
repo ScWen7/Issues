@@ -36,6 +36,9 @@ type ReplyStageInput struct {
 // ConfirmStageInput explicitly freezes the current live draft of clarify (product agreement)
 // or approves the current technical plan and kicks off implement->checker->review->accept.
 type ConfirmStageInput struct {
+	ActorUserID       string                       `json:"-"`
+	NextAssigneeID    string                       `json:"nextAssigneeId,omitempty"`
+	HandoffNote       string                       `json:"handoffNote,omitempty"`
 	RunID             string                       `json:"runId"`
 	NodeKey           string                       `json:"nodeKey"` // clarify | plan
 	ExpectedAttemptID string                       `json:"expectedAttemptId,omitempty"`
@@ -87,7 +90,7 @@ func (e *Engine) StartReplyStageAsync(ctx context.Context, in ReplyStageInput) e
 	if err := e.acquireRunLock(in.RunID, ""); err != nil {
 		return err
 	}
-	bgCtx, cancel := newRunContext(10 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -235,9 +238,26 @@ func (e *Engine) executePreparedReplyLocked(ctx context.Context, prep preparedRe
 // When Async=true and downstream work is triggered (plan->implement or clarify->plan), it acquires the lock
 // synchronously and launches downstream work in background.
 func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (ConfirmStageResult, error) {
+	return e.confirmAlignment(ctx, in, nil, nil)
+}
+
+// Both entry points commit the same draft under the run lock. Resolving a card
+// leaves the next activation pending for explicit advancement.
+func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, card *domain.HumanGate, answers map[string]string) (ConfirmStageResult, error) {
 	if in.NodeKey != "clarify" && in.NodeKey != "plan" {
 		return ConfirmStageResult{}, fmt.Errorf("confirm is only supported on clarify and plan, got %q", in.NodeKey)
 	}
+
+	lockErr := e.acquireRunLock(in.RunID, "")
+	if lockErr != nil && (!errors.Is(lockErr, ErrRunBusy) || card != nil) {
+		return ConfirmStageResult{}, lockErr
+	}
+	releaseLockOnReturn := lockErr == nil
+	defer func() {
+		if releaseLockOnReturn {
+			e.releaseRunLock(in.RunID)
+		}
+	}()
 
 	run, err := e.store.GetRun(ctx, in.RunID)
 	if err != nil {
@@ -253,23 +273,12 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	}
 
 	disableWT := resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
-	if err := e.acquireRunLock(run.ID, ""); err != nil {
-		return ConfirmStageResult{}, err
-	}
-	releaseLockOnReturn := true
-	defer func() {
-		if releaseLockOnReturn {
-			e.releaseRunLock(run.ID)
-		}
-	}()
-
-	// Re-read under lock to ensure latest draft agent attempt matches current activation and expectedAttemptId.
-	if task.Status == domain.TaskStatusAccepted {
-		return ConfirmStageResult{}, fmt.Errorf("%w: 任务已验收通过", ErrInvalidAdvance)
-	}
 	targetStage := domain.StageKey(in.NodeKey)
 	latestAct, hasLatestAct := e.latestStageActivation(ctx, run.ID, targetStage)
-	if hasLatestAct && latestAct.Status == domain.NodeStatusSkipped {
+	if !hasLatestAct {
+		return ConfirmStageResult{}, fmt.Errorf("%w: 当前阶段尚无草案", ErrInvalidAdvance)
+	}
+	if latestAct.Status == domain.NodeStatusSkipped {
 		return ConfirmStageResult{}, fmt.Errorf("%w: 当前阶段已被跳过，无法确认过期草案", ErrStageConflict)
 	}
 	attempts, err := e.store.ListNodeAttempts(ctx, run.ID)
@@ -279,11 +288,11 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	var latest *domain.NodeAttempt
 	for i := len(attempts) - 1; i >= 0; i-- {
 		a := attempts[i]
-		if hasLatestAct && a.ActivationID != latestAct.ID {
+		if a.ActivationID != latestAct.ID {
 			continue
 		}
 		isDraftAgent := a.EffectiveStageKey() == targetStage && (a.StepKind == "" || a.StepKind == domain.StepKindAgent)
-		if isDraftAgent && !a.Stale && a.Status != domain.NodeStatusFailed && a.Status != domain.NodeStatusRunning {
+		if isDraftAgent && !a.Stale {
 			latest = &attempts[i]
 			break
 		}
@@ -295,7 +304,46 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 		return ConfirmStageResult{}, fmt.Errorf("%w（期望 %s，最新 %s）", ErrStageConflict, in.ExpectedAttemptID, latest.ID)
 	}
 
+	if card == nil && latest.Status == domain.NodeStatusSucceeded && latestAct.Status == domain.NodeStatusSucceeded {
+		return ConfirmStageResult{Task: task, Run: run, ConfirmedNode: in.NodeKey}, nil
+	}
+	if lockErr != nil {
+		return ConfirmStageResult{}, lockErr
+	}
+	if latest.Status != domain.NodeStatusWaitingHuman && latest.Status != domain.NodeStatusSucceeded {
+		return ConfirmStageResult{}, fmt.Errorf("%w: 当前草案尚未成功完成", ErrInvalidAdvance)
+	}
+	if task.Status == domain.TaskStatusAccepted {
+		return ConfirmStageResult{}, fmt.Errorf("%w: 任务已验收通过", ErrInvalidAdvance)
+	}
+	rawDraft := strings.TrimSpace(latest.GatePayloadJSON)
+	if !strings.HasPrefix(rawDraft, "{") || !json.Valid([]byte(rawDraft)) {
+		return ConfirmStageResult{}, fmt.Errorf("%w: 当前草案缺少有效的结构化内容", ErrInvalidAdvance)
+	}
 	now := time.Now().UTC()
+
+	gate, decisions, err := e.alignmentDecisions(ctx, run.ID, card, *latest, attempts, in.AddDecisions, answers, now)
+	if err != nil {
+		return ConfirmStageResult{}, err
+	}
+	commitGate := func(tx repo.Store) error {
+		if gate.ID == "" {
+			if len(gate.Questions) == 0 {
+				return nil
+			}
+			gate.ID, gate.TaskID, gate.RunID = uuid.NewString(), task.ID, run.ID
+			gate.NodeKey, gate.AttemptID, gate.CreatedAt = in.NodeKey, latest.ID, now
+			gate.Title, gate.ResolvesAgreement = domain.StageDisplayName(targetStage), targetStage == domain.StageClarify
+			return tx.CreateHumanGate(ctx, gate)
+		}
+		return tx.UpdateHumanGate(ctx, gate)
+	}
+	reportResolved := func() {
+		if card != nil {
+			*card = gate
+			e.emitRunSystemEvent(ctx, run.ID, latest.ID, map[string]any{"event": "human_gate_resolved", "gateId": gate.ID, "nodeKey": in.NodeKey, "message": "人工拍板已提交"})
+		}
+	}
 
 	if in.NodeKey == "clarify" {
 		if runtime.IsInvalidFallbackClarifyPayload(latest.GatePayloadJSON, latest.ResolvedProvider == "import") {
@@ -313,8 +361,11 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 			OutOfScope          []string        `json:"out_of_scope"`
 			ACs                 json.RawMessage `json:"acs"`
 			InferredAssumptions []string        `json:"inferred_assumptions"`
+			UpstreamSamples     []string        `json:"upstream_samples"`
 		}
-		_ = json.Unmarshal([]byte(latest.GatePayloadJSON), &parsed)
+		if err := json.Unmarshal([]byte(latest.GatePayloadJSON), &parsed); err != nil {
+			return ConfirmStageResult{}, fmt.Errorf("%w: 需求草案格式错误: %v", ErrInvalidAdvance, err)
+		}
 
 		specMD := strings.TrimSpace(parsed.DraftMarkdown)
 		if specMD == "" {
@@ -342,67 +393,73 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 				ac.Confirmed = confirmedSet[ac.ID]
 			} else {
 				// Backward-compatible default when confirmedAcIds is omitted: confirm all scenarios in the approved draft.
-				ac.Confirmed = true
+				ac.Confirmed = card == nil || ac.Source != "inferred"
 			}
 			replaceACs = append(replaceACs, ac)
 		}
 
-		addDecisions := extractClarifyDecisionsFromAttempts(attempts, latest.ActivationID)
-		for _, d := range in.AddDecisions {
-			prompt := strings.TrimSpace(d.Prompt)
-			answer := strings.TrimSpace(d.Answer)
-			if prompt == "" || answer == "" {
-				continue
+		var notification *domain.Notification
+		if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+			updatedTask, err := updateAgreement(ctx, tx, UpdateAgreementInput{
+				TaskID:          task.ID,
+				Summary:         summary,
+				SpecMarkdown:    specMD,
+				UserStories:     parsed.UserStories,
+				Scope:           parsed.InScope,
+				OutOfScope:      parsed.OutOfScope,
+				OpenAssumptions: parsed.InferredAssumptions,
+				ReplaceACs:      replaceACs,
+				ReplaceSnapshot: true,
+				UpstreamSamples: parsed.UpstreamSamples,
+				AddACs:          in.AddACs,
+				AddDecisions:    decisions,
+				SourceNodeKey:   "clarify",
+				SourceAttemptID: latest.ID,
+			})
+			if err != nil {
+				return err
 			}
-			if d.DecidedAt.IsZero() {
-				d.DecidedAt = now
+			task = updatedTask
+			from, _, err := prepareStageHandoff(ctx, tx, &task, proj, domain.StagePlan, in.NextAssigneeID, in.HandoffNote)
+			if err != nil {
+				return err
 			}
-			if strings.TrimSpace(d.QuestionID) == "" {
-				d.QuestionID = fmt.Sprintf("Q-%d", len(addDecisions)+1)
+			task.Status = domain.TaskStatusPlanning
+			task.UpdatedAt = now
+			if err := tx.UpdateTask(ctx, task); err != nil {
+				return err
 			}
-			d.Prompt = prompt
-			d.Answer = answer
-			addDecisions = append(addDecisions, d)
+			if task.StageOwners[domain.StagePlan] != "" {
+				notification, err = persistAssignment(ctx, tx, task, from, in.ActorUserID, domain.StagePlan, domain.AssignReasonClarifyFreeze, in.HandoffNote)
+				if err != nil {
+					return err
+				}
+			}
+			latest.Status = domain.NodeStatusSucceeded
+			latest.AgreementVersion = task.AgreementVersion
+			latest.Stale = false
+			latest.StaleReason = ""
+			if err := tx.UpdateNodeAttempt(ctx, *latest); err != nil {
+				return err
+			}
+			act, err := tx.GetNodeActivation(ctx, latest.ActivationID)
+			if err != nil {
+				return err
+			}
+			act.Status, act.UpdatedAt = domain.NodeStatusSucceeded, now
+			if err := tx.UpdateNodeActivation(ctx, act); err != nil {
+				return err
+			}
+			if err := commitGate(tx); err != nil {
+				return err
+			}
+			run.Status, run.UpdatedAt = domain.RunStatusPending, now
+			return tx.UpdateRun(ctx, run)
+		}); err != nil {
+			return ConfirmStageResult{}, err
 		}
-
-		updatedTask, updErr := e.UpdateAgreement(ctx, UpdateAgreementInput{
-			TaskID:          task.ID,
-			Summary:         summary,
-			SpecMarkdown:    specMD,
-			UserStories:     parsed.UserStories,
-			Scope:           parsed.InScope,
-			OutOfScope:      parsed.OutOfScope,
-			OpenAssumptions: parsed.InferredAssumptions,
-			ReplaceACs:      replaceACs,
-			AddACs:          in.AddACs,
-			AddDecisions:    addDecisions,
-			SourceNodeKey:   "clarify",
-			SourceAttemptID: latest.ID,
-		})
-		if updErr != nil {
-			return ConfirmStageResult{}, updErr
-		}
-		task = updatedTask
-		task.Status = domain.TaskStatusPlanning
-		task.UpdatedAt = now
-		_ = e.store.UpdateTask(ctx, task)
-
-		// Mark the confirmed clarify attempt & activation succeeded and close pending clarify gate.
-		latest.Status = domain.NodeStatusSucceeded
-		latest.AgreementVersion = task.AgreementVersion
-		latest.Stale = false
-		latest.StaleReason = ""
-		_ = e.store.UpdateNodeAttempt(ctx, *latest)
-		if act, actErr := e.store.GetNodeActivation(ctx, latest.ActivationID); actErr == nil {
-			act.Status = domain.NodeStatusSucceeded
-			act.UpdatedAt = now
-			_ = e.store.UpdateNodeActivation(ctx, act)
-		}
-		e.resolvePendingGatesForNode(ctx, run.ID, "clarify", now)
-
-		run.Status = domain.RunStatusPending
-		run.UpdatedAt = now
-		_ = e.store.UpdateRun(ctx, run)
+		reportResolved()
+		e.assignmentCommitted(task, notification)
 
 		frozenMsg := fmt.Sprintf("产品需求已定稿冻结（口径 v%d）", task.AgreementVersion)
 		if !in.AutoAdvance {
@@ -441,7 +498,7 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 					res.NextNodeKey = string(nextStage.Key)
 					if in.Async {
 						releaseLockOnReturn = false
-						bgCtx, cancel := newRunContext(20 * time.Minute)
+						bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 						e.registerRunCancel(run.ID, cancel)
 						go func() {
 							defer e.releaseRunLock(run.ID)
@@ -470,14 +527,13 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	if runtime.IsInvalidFallbackPlanPayload(latest.GatePayloadJSON) {
 		return ConfirmStageResult{}, fmt.Errorf("%w: 当前方案仅包含执行异常说明，并非有效技术方案，请重新生成后再批准", ErrInvalidAdvance)
 	}
-	if latest.AgreementVersion > 0 && latest.AgreementVersion < task.AgreementVersion {
+	if latest.AgreementVersion != task.AgreementVersion {
 		return ConfirmStageResult{}, fmt.Errorf("%w: 该技术方案基于旧产品口径 v%d（当前 v%d），请先基于最新需求重新生成方案", ErrStageConflict, latest.AgreementVersion, task.AgreementVersion)
 	}
 	if err := e.validateStageVerificationStepsLocked(ctx, run, latestAct, attempts, *latest, "技术方案"); err != nil {
 		return ConfirmStageResult{}, err
 	}
 	// Prepare every fallible read and workspace check before committing approval.
-	originalRun := run
 	if strings.TrimSpace(run.WorkspacePath) == "" {
 		if strings.TrimSpace(proj.RepoPath) == "" {
 			return ConfirmStageResult{}, ErrRepoRequired
@@ -495,8 +551,8 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	if err != nil {
 		return ConfirmStageResult{}, err
 	}
-	nextKey := domain.StageImplement
-	if nextStage, hasNext := nextActiveStageInFlow(flow, domain.StagePlan, skippedStageSet(actsAfter)); hasNext && nextStage.Key != domain.StageAccept {
+	nextKey := domain.StageAccept
+	if nextStage, hasNext := nextActiveStageInFlow(flow, domain.StagePlan, skippedStageSet(actsAfter)); hasNext {
 		nextKey = nextStage.Key
 	}
 	var implAct domain.NodeActivation
@@ -525,20 +581,38 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	}
 	approvedActivation.Status = domain.NodeStatusSucceeded
 	approvedActivation.UpdatedAt = now
-	runChanged := run.WorkspacePath != originalRun.WorkspacePath || run.WorkspaceMode != originalRun.WorkspaceMode ||
-		run.WorktreeBranch != originalRun.WorktreeBranch || run.BaseCommit != originalRun.BaseCommit ||
-		run.CurrentHeadCommit != originalRun.CurrentHeadCommit || (originalRun.RepoWorkspaces != nil && run.RepoWorkspaces == nil)
-	if runChanged {
-		run.UpdatedAt = now
-	}
+	run.Status, run.UpdatedAt = domain.RunStatusPending, now
+	var notification *domain.Notification
 	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		currentTask, err := tx.GetTaskForUpdate(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if currentTask.AgreementVersion != latest.AgreementVersion {
+			return fmt.Errorf("%w: 产品口径已更新，请重新生成方案", ErrStageConflict)
+		}
+		from, changed, err := prepareStageHandoff(ctx, tx, &currentTask, proj, domain.StageImplement, in.NextAssigneeID, in.HandoffNote)
+		if err != nil {
+			return err
+		}
+		task = currentTask
+		if changed {
+			task.UpdatedAt = now
+			if err := tx.UpdateTask(ctx, task); err != nil {
+				return err
+			}
+			notification, err = persistAssignment(ctx, tx, task, from, in.ActorUserID, domain.StageImplement, domain.AssignReasonPlanApprove, in.HandoffNote)
+			if err != nil {
+				return err
+			}
+		}
 		if err := tx.UpdateNodeAttempt(ctx, approvedAttempt); err != nil {
 			return err
 		}
 		if err := tx.UpdateNodeActivation(ctx, approvedActivation); err != nil {
 			return err
 		}
-		if err := resolvePendingGatesForNode(ctx, tx, run.ID, "plan", now); err != nil {
+		if err := commitGate(tx); err != nil {
 			return err
 		}
 		if implAct.ID != "" {
@@ -551,12 +625,14 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 				}
 			}
 		}
-		if runChanged {
-			return tx.UpdateRun(ctx, run)
-		}
-		return nil
+		return tx.UpdateRun(ctx, run)
 	}); err != nil {
 		return ConfirmStageResult{}, err
+	}
+	e.assignmentCommitted(task, notification)
+	reportResolved()
+	if card != nil || nextKey == domain.StageAccept {
+		return ConfirmStageResult{Task: task, Run: run, ConfirmedNode: "plan"}, nil
 	}
 	preCreatedActivationID := implAct.ID
 
@@ -588,7 +664,7 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 
 	if in.Async {
 		releaseLockOnReturn = false
-		bgCtx, cancel := newRunContext(20 * time.Minute)
+		bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 		e.registerRunCancel(run.ID, cancel)
 		go func() {
 			defer e.releaseRunLock(run.ID)
@@ -608,6 +684,99 @@ func (e *Engine) ConfirmStage(ctx context.Context, in ConfirmStageInput) (Confir
 	att, execErr := e.runStageLocked(ctx, deliveryIn)
 	res.Attempt = &att
 	return res, execErr
+}
+
+// Resolve only the questions attached to this draft. Explicit selections override
+// earlier replies, and each answer is stored with the question that was asked.
+func (e *Engine) alignmentDecisions(ctx context.Context, runID string, card *domain.HumanGate, draft domain.NodeAttempt, attempts []domain.NodeAttempt, selected []domain.DecisionRecord, answers map[string]string, now time.Time) (domain.HumanGate, []domain.DecisionRecord, error) {
+	gates, err := e.store.ListHumanGatesByRun(ctx, runID)
+	if err != nil {
+		return domain.HumanGate{}, nil, err
+	}
+	var gate domain.HumanGate
+	for _, g := range gates {
+		if card != nil && g.ID != card.ID {
+			continue
+		}
+		if g.Status == domain.HumanGatePending && (g.AttemptID == draft.ID || card != nil && g.AttemptID == "") {
+			gate = g
+			break
+		}
+	}
+	if card != nil && gate.ID == "" {
+		return gate, nil, fmt.Errorf("%w: 拍板卡已更新", ErrStageConflict)
+	}
+	if len(gate.Questions) == 0 {
+		var payload struct {
+			Questions []domain.DecisionQuestion `json:"questions"`
+		}
+		if draft.GatePayloadJSON != "" {
+			if err := json.Unmarshal([]byte(draft.GatePayloadJSON), &payload); err != nil {
+				return gate, nil, fmt.Errorf("%w: 草案格式错误", ErrInvalidAdvance)
+			}
+		}
+		gate.Questions = payload.Questions
+	}
+	var history []domain.DecisionRecord
+	if draft.EffectiveStageKey() == domain.StageClarify {
+		history = extractClarifyDecisionsFromAttempts(attempts, draft.ActivationID)
+	}
+	applyClarifyHistory(gate.Questions, history)
+	decisions := append([]domain.DecisionRecord(nil), history...)
+	for _, d := range selected {
+		d.Prompt, d.Answer = strings.TrimSpace(d.Prompt), strings.TrimSpace(d.Answer)
+		if d.Prompt == "" || d.Answer == "" {
+			continue
+		}
+		if d.DecidedAt.IsZero() {
+			d.DecidedAt = now
+		}
+		if d.QuestionID == "" {
+			d.QuestionID = fmt.Sprintf("Q-%d", len(decisions)+1)
+		}
+		decisions = append(decisions, d)
+	}
+	answerByKey := make(map[string]string, len(answers))
+	for key, answer := range answers {
+		answerByKey[strings.TrimSpace(key)] = strings.TrimSpace(answer)
+	}
+	for i := range gate.Questions {
+		q := &gate.Questions[i]
+		prompt := strings.TrimSpace(q.Prompt)
+		answer := strings.TrimSpace(q.Answer)
+		for _, d := range selected {
+			if (q.ID != "" && d.QuestionID == q.ID || prompt != "" && strings.TrimSpace(d.Prompt) == prompt) && strings.TrimSpace(d.Answer) != "" {
+				answer = strings.TrimSpace(d.Answer)
+			}
+		}
+		if v, ok := answerByKey[q.ID]; ok {
+			answer = v
+		} else if v, ok := answerByKey[prompt]; ok {
+			answer = v
+		}
+		q.Answer = answer
+		if q.Required && answer == "" {
+			return gate, nil, fmt.Errorf("%w: 必答问题 %s（%s）尚未回答", ErrInvalidAdvance, q.ID, prompt)
+		}
+		if answer != "" {
+			decisions = append(decisions, domain.DecisionRecord{GateID: gate.ID, QuestionID: q.ID, Prompt: prompt, Answer: answer, DecidedAt: now})
+		}
+	}
+	gate.Status, gate.ResolvedAt = domain.HumanGateResolved, &now
+	return gate, decisions, nil
+}
+
+func applyClarifyHistory(questions []domain.DecisionQuestion, history []domain.DecisionRecord) {
+	for i, q := range questions {
+		if strings.TrimSpace(q.Answer) != "" {
+			continue
+		}
+		for _, d := range history {
+			if strings.TrimSpace(d.Prompt) == strings.TrimSpace(q.Prompt) {
+				questions[i].Answer = strings.TrimSpace(d.Answer)
+			}
+		}
+	}
 }
 
 func (e *Engine) ensureRunWorkspaceBound(ctx context.Context, run *domain.Run, proj domain.Project) error {
@@ -646,6 +815,10 @@ func resolvePendingGatesForNode(ctx context.Context, store repo.Store, runID, no
 // upsertStageHumanGate maintains at most one pending HumanGate per (run, stageKey),
 // updating it in place across multi-turn refinements so stale duplicate cards never pile up.
 func (e *Engine) upsertStageHumanGate(ctx context.Context, stageKey domain.StageKey, task domain.Task, run domain.Run, attempt domain.NodeAttempt, raw json.RawMessage) error {
+	return upsertStageHumanGate(ctx, e.store, stageKey, task, run, attempt, raw)
+}
+
+func upsertStageHumanGate(ctx context.Context, store repo.Store, stageKey domain.StageKey, task domain.Task, run domain.Run, attempt domain.NodeAttempt, raw json.RawMessage) error {
 	var parsed struct {
 		AssistantReply string                    `json:"assistant_reply"`
 		DraftMarkdown  string                    `json:"draft_markdown"`
@@ -668,6 +841,13 @@ func (e *Engine) upsertStageHumanGate(ctx context.Context, stageKey domain.Stage
 	if summary == "" && strings.TrimSpace(parsed.PlanMarkdown) != "" {
 		summary = runtime.ExtractSummaryFromMarkdown(parsed.PlanMarkdown)
 	}
+	if stageKey == domain.StageClarify && len(parsed.Questions) > 0 && attempt.AttemptNumber > 1 {
+		attempts, err := store.ListNodeAttempts(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		applyClarifyHistory(parsed.Questions, extractClarifyDecisionsFromAttempts(attempts, attempt.ActivationID))
+	}
 	now := time.Now().UTC()
 
 	// Cancel/supersede any older pending gate for the same stageKey so only the latest draft card stays pending.
@@ -675,12 +855,12 @@ func (e *Engine) upsertStageHumanGate(ctx context.Context, stageKey domain.Stage
 	if stageKeyStr == "" {
 		stageKeyStr = attempt.NodeKey
 	}
-	if existing, err := e.store.ListHumanGatesByRun(ctx, run.ID); err == nil {
+	if existing, err := store.ListHumanGatesByRun(ctx, run.ID); err == nil {
 		for _, g := range existing {
 			if g.NodeKey == stageKeyStr && g.Status == domain.HumanGatePending {
 				g.Status = domain.HumanGateCancelled
 				g.ResolvedAt = &now
-				_ = e.store.UpdateHumanGate(ctx, g)
+				_ = store.UpdateHumanGate(ctx, g)
 			}
 		}
 	}
@@ -702,10 +882,10 @@ func (e *Engine) upsertStageHumanGate(ctx context.Context, stageKey domain.Stage
 		ResolvesAgreement: stageKey == domain.StageClarify,
 		CreatedAt:         now,
 	}
-	if err := e.store.CreateHumanGate(ctx, gate); err != nil {
+	if err := store.CreateHumanGate(ctx, gate); err != nil {
 		return err
 	}
-	return e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
+	return store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
 		ID:        uuid.NewString(),
 		TaskID:    task.ID,
 		RunID:     run.ID,
@@ -997,6 +1177,9 @@ func (e *Engine) prepareFrozenImplementActivation(
 			UpdatedAt:    now,
 		}
 		nodes = append(nodes, pn)
+	}
+	if fg := subSnapshots[domain.SOPKeyFinalGate]; len(fg.Steps) > 0 {
+		nodes = append(nodes, frozenFinalGateNode(act, fg, nodes, now))
 	}
 	return act, nodes, nil
 }

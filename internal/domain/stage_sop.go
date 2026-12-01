@@ -401,6 +401,7 @@ const (
 
 // StepSpec defines one ordered step inside a Layer-2 StageSOP.
 type StepSpec struct {
+	TimeoutMinutes int        `json:"timeoutMinutes,omitempty"`
 	Key            string     `json:"key"`
 	Name           string     `json:"name"`
 	Kind           StepKind   `json:"kind"` // agent | check | review
@@ -523,6 +524,35 @@ func (s StageSOP) PrimaryAgentStepKey() string {
 	}
 	if len(s.Steps) > 0 {
 		return s.Steps[0].Key
+	}
+	return ""
+}
+
+// SteerAgentStepKey resolves the executable coding agent step targeted by a mid-flight steer
+// starting from fromStepKey. If fromStepKey is a check/review step, it walks backwards to the
+// nearest preceding agent step; otherwise it falls back to the first agent step, or "" if none exists.
+func (s StageSOP) SteerAgentStepKey(fromStepKey string) string {
+	from := strings.TrimSpace(fromStepKey)
+	if from != "" {
+		for idx, st := range s.Steps {
+			if st.Key != from {
+				continue
+			}
+			if st.Kind == StepKindAgent {
+				return st.Key
+			}
+			for back := idx - 1; back >= 0; back-- {
+				if s.Steps[back].Kind == StepKindAgent {
+					return s.Steps[back].Key
+				}
+			}
+			break
+		}
+	}
+	for _, st := range s.Steps {
+		if st.Kind == StepKindAgent {
+			return st.Key
+		}
 	}
 	return ""
 }
@@ -782,6 +812,7 @@ func ValidateAndNormalizeStageSOP(sop *StageSOP) error {
 				st.GateTool = DefaultGateToolForKind(string(sop.StageKey))
 			}
 		case StepKindCheck:
+			st.TimeoutMinutes = 0
 			st.GateTool = ""
 			cleaned := make([]string, 0, len(st.Commands))
 			for _, c := range st.Commands {
@@ -802,6 +833,10 @@ func ValidateAndNormalizeStageSOP(sop *StageSOP) error {
 			}
 		default:
 			return fmt.Errorf("步骤 %q 的类型 %q 不合法（仅支持 agent / check / review）", st.Key, st.Kind)
+		}
+
+		if st.TimeoutMinutes < 0 || st.TimeoutMinutes > 240 {
+			return fmt.Errorf("步骤 %q 的单次尝试超时上限须在 0–240 分钟之间", st.Key)
 		}
 
 		if st.OnFail == "" {
@@ -868,14 +903,14 @@ type DistillProgress struct {
 
 // StageProgress reports the server-derived status of one L1 stage and its L2 SOP steps.
 type StageProgress struct {
-	Key           StageKey       `json:"key"`
-	Name          string         `json:"name"`
-	Status        NodeStatus     `json:"status"`
-	CanSkip       bool           `json:"canSkip,omitempty"`
-	ActivationID  string         `json:"activationId,omitempty"`
-	Round         int            `json:"round,omitempty"`
-	TriggeredBy   string         `json:"triggeredBy,omitempty"`
-	SupportsSOP   bool           `json:"supportsSop"`
+	Key           StageKey           `json:"key"`
+	Name          string             `json:"name"`
+	Status        NodeStatus         `json:"status"`
+	CanSkip       bool               `json:"canSkip,omitempty"`
+	ActivationID  string             `json:"activationId,omitempty"`
+	Round         int                `json:"round,omitempty"`
+	TriggeredBy   string             `json:"triggeredBy,omitempty"`
+	SupportsSOP   bool               `json:"supportsSop"`
 	SOPID         string             `json:"sopId,omitempty"`
 	SOPName       string             `json:"sopName,omitempty"`
 	ActiveStepKey string             `json:"activeStepKey,omitempty"`

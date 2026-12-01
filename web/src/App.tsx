@@ -1,38 +1,46 @@
-import { Menu, Search } from 'lucide-react'
+import { Menu, Search, X } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from './api'
-import { parseTaskIdFromLocation } from './utils'
+import { api, onUnauthorized } from './api'
+import { deriveMacroStatus, parseTaskIdFromLocation } from './utils'
 import type {
   Agent,
   AliasConfig,
   AppEntityEvent,
   AttemptEvent,
+  AuthStatusResponse,
   ChatSession,
   DeliveryFlow,
   HarnessAsset,
   HarnessBinding,
   KnowledgeItem,
+  Notification,
   Project,
   ProjectStageSOPItem,
   RunDetailResponse,
   RuntimeProvidersResponse,
   StageKey,
   Task,
+  TaskAssignmentEvent,
   ThemeMode,
+  User,
   WorkflowTemplate,
 } from './types'
 import { AgentsView } from './components/AgentsView'
+import { AuthGate } from './components/AuthGate'
 import { ChatView } from './components/ChatView'
 import { CommandPalette } from './components/CommandPalette'
 import { HarnessView } from './components/HarnessView'
 import { BrandMark } from './components/Icons'
 import { KnowledgeView } from './components/KnowledgeView'
-import { StatsView } from './components/StatsView'
+import { NewProjectModal } from './components/NewProjectModal'
 import { NewTaskDrawer } from './components/NewTaskDrawer'
+import { NotificationPopover } from './components/NotificationPopover'
+import { PersonalSettingsView, type PersonalTab } from './components/PersonalSettingsView'
 import { PlatformSettingsView, type PlatformTab } from './components/PlatformSettingsView'
 import { ProjectSettingsView, type ProjectTab } from './components/ProjectSettingsView'
 import { RetryModal } from './components/RetryModal'
 import { Sidebar, type NavTab } from './components/Sidebar'
+import { StatsView } from './components/StatsView'
 import { TaskHub } from './components/TaskHub'
 import { TaskWorkspace } from './components/TaskWorkspace'
 import { WorkflowsView } from './components/WorkflowsView'
@@ -51,15 +59,110 @@ function resolveEffectiveTheme(mode: ThemeMode): 'light' | 'dark' {
 }
 
 export function App() {
-  const initialTaskIdRef = useRef(
-    typeof window !== 'undefined' ? parseTaskIdFromLocation(window.location) : '',
-  )
-  const [nav, setNav] = useState<NavTab>(initialTaskIdRef.current ? 'tasks' : 'chat')
+  const [auth, setAuth] = useState<AuthStatusResponse | null>(null)
+  const [authError, setAuthError] = useState('')
+  const authVersion = useRef(0)
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY)
-    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
-    return 'light'
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY)
+      if (saved === 'light' || saved === 'dark' || saved === 'system') return saved
+    } catch {
+      // ignore storage errors
+    }
+    return 'system'
   })
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme)
+    } catch {
+      // ignore storage errors
+    }
+    const meta = document.querySelector('meta[name="color-scheme"]')
+    if (meta) {
+      meta.setAttribute('content', theme === 'system' ? 'light dark' : theme)
+    }
+    const apply = () => document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme))
+    apply()
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_STORAGE_KEY && (e.newValue === 'light' || e.newValue === 'dark' || e.newValue === 'system')) {
+        setTheme(e.newValue)
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    if (theme === 'system') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)')
+      mq.addEventListener('change', apply)
+      return () => {
+        window.removeEventListener('storage', onStorage)
+        mq.removeEventListener('change', apply)
+      }
+    }
+    return () => window.removeEventListener('storage', onStorage)
+  }, [theme])
+
+  const refreshAuth = useCallback(async () => {
+    const version = ++authVersion.current
+    try {
+      const status = await api.getAuthStatus()
+      if (version === authVersion.current) {
+        setAuth(status)
+        setAuthError('')
+      }
+    } catch (err) {
+      if (version === authVersion.current) setAuthError(err instanceof Error ? err.message : '连接失败')
+    }
+  }, [])
+  useEffect(() => {
+    void refreshAuth()
+    const unsubscribe = onUnauthorized(refreshAuth)
+    window.addEventListener('focus', refreshAuth)
+    return () => {
+      unsubscribe()
+      window.removeEventListener('focus', refreshAuth)
+      authVersion.current++
+    }
+  }, [refreshAuth])
+
+  function setSession(user: User | null) {
+    authVersion.current++
+    setAuthError('')
+    setAuth({ authenticated: !!user, setupRequired: false, user })
+  }
+  if (!auth) return (
+    <main className="auth-screen" role="status">
+      <div className="auth-placeholder">
+        <BrandMark size={22} />
+        <span>{authError ? `读取账号状态失败 · ${authError}` : '正在连接工作台…'}</span>
+        {authError && <button type="button" className="btn secondary sm" onClick={() => {
+          setAuthError('')
+          void refreshAuth()
+        }}>重试</button>}
+      </div>
+    </main>
+  )
+  if (auth.setupRequired || !auth.authenticated || !auth.user) {
+    return <AuthGate key={String(auth.setupRequired)} setupRequired={auth.setupRequired} onAuthenticated={setSession} onRefresh={refreshAuth} />
+  }
+  return <Workspace key={auth.user.id} currentUser={auth.user} onCurrentUserChanged={setSession}
+    theme={theme} setTheme={setTheme} onLogout={async () => {
+      await api.logout()
+      window.history.replaceState(null, '', '/')
+      setSession(null)
+    }} />
+}
+
+function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setTheme }: {
+  currentUser: User
+  onCurrentUserChanged: (user: User) => void
+  onLogout: () => Promise<void>
+  theme: ThemeMode
+  setTheme: React.Dispatch<React.SetStateAction<ThemeMode>>
+}) {
+  const initialTaskIdRef = useRef(parseTaskIdFromLocation(window.location))
+  const [nav, setNav] = useState<NavTab>(initialTaskIdRef.current ? 'tasks' : 'chat')
+  const [users, setUsers] = useState<User[]>([])
+  const [inbox, setInbox] = useState<{ notifications: Notification[]; unreadCount: number }>({ notifications: [], unreadCount: 0 })
+  const inboxVersion = useRef(0)
   const [defaultProvider, setDefaultProvider] = useState<string>(
     () => localStorage.getItem(DEFAULT_CLI_KEY) || 'codebuddy',
   )
@@ -80,9 +183,20 @@ export function App() {
   const [sessions, setSessions] = useState<ChatSession[]>([])
   const [selectedSessionId, setSelectedSessionId] = useState<string>('')
   const [selectedTaskId, setSelectedTaskId] = useState<string>(initialTaskIdRef.current)
+  const selectedTaskRef = useRef(selectedTaskId)
+  useEffect(() => {
+    selectedTaskRef.current = selectedTaskId
+    return () => { selectedTaskRef.current = '' }
+  }, [selectedTaskId])
+  const detailVersion = useRef(0)
+  const [assignmentEvents, setAssignmentEvents] = useState<TaskAssignmentEvent[]>([])
   const [taskLoading, setTaskLoading] = useState(false)
   const [taskLoadError, setTaskLoadError] = useState('')
   const [runDetail, setRunDetail] = useState<RunDetailResponse | null>(null)
+  const runDetailRef = useRef(runDetail)
+  runDetailRef.current = runDetail
+  const appliedDetailVersion = useRef(0)
+  const initialRunRequests = useRef(new Map<string, ReturnType<typeof api.getRunWorkbench>>())
   const [knowledgeItems, setKnowledgeItems] = useState<KnowledgeItem[]>([])
   const [knowledgeEntryTab, setKnowledgeEntryTab] = useState<'catalog' | 'pending'>('catalog')
   const [focusKnowledgeId, setFocusKnowledgeId] = useState<string | null>(null)
@@ -90,6 +204,7 @@ export function App() {
   const [harnessAssets, setHarnessAssets] = useState<HarnessAsset[]>([])
   const [harnessBindings, setHarnessBindings] = useState<HarnessBinding[]>([])
   const [globalAliases, setGlobalAliases] = useState<AliasConfig | null>(null)
+  const [cliInventory, setCLIInventory] = useState<RuntimeProvidersResponse['providers'] | null>(null)
   const [runtimeProviders, setRuntimeProviders] = useState<RuntimeProvidersResponse | null>(null)
 
   const [focusWorkflowId, setFocusWorkflowId] = useState<string | null>(null)
@@ -97,7 +212,12 @@ export function App() {
   const [focusSopKey, setFocusSopKey] = useState<string | null>(null)
   const [platformInitialTab, setPlatformInitialTab] = useState<PlatformTab | null>(null)
   const [projectInitialTab, setProjectInitialTab] = useState<ProjectTab | null>(null)
+  const [personalInitialTab, setPersonalInitialTab] = useState<PersonalTab | null>(null)
   const [newTaskOpen, setNewTaskOpen] = useState(false)
+  const [newProjectOpen, setNewProjectOpen] = useState(false)
+  const [unsavedDirty, setUnsavedDirty] = useState(false)
+  const [pendingRouteAction, setPendingRouteAction] = useState<(() => void) | null>(null)
+  const unsavedDialogRef = useRef<HTMLDialogElement>(null)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const mobileMenuButton = useRef<HTMLButtonElement>(null)
   const [cmdkOpen, setCmdkOpen] = useState(false)
@@ -109,16 +229,65 @@ export function App() {
     stepName: string
     hasDownstream: boolean
   } | null>(null)
-  const [toast, setToast] = useState<{ msg: string; err: boolean } | null>(null)
+  const [toast, setToast] = useState<{ msg: string; err: boolean; notification?: Notification; taskTitle?: string } | null>(null)
 
   const selectedProjectRef = useRef(selectedProjectId)
   selectedProjectRef.current = selectedProjectId
+  const projectsRef = useRef(projects)
+  projectsRef.current = projects
 
-  const notify = useCallback((msg: string, err = false) => {
-    setToast({ msg, err })
-    window.setTimeout(() => {
-      setToast((cur) => (cur?.msg === msg ? null : cur))
-    }, 3600)
+  useEffect(() => {
+    const el = unsavedDialogRef.current
+    if (!el) return
+    if (pendingRouteAction) {
+      if (!el.open) el.showModal()
+    } else if (el.open) {
+      el.close()
+    }
+  }, [pendingRouteAction])
+
+  useEffect(() => {
+    if (!unsavedDirty) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [unsavedDirty])
+
+  const guardNavigation = useCallback(
+    (action: () => void) => {
+      if (unsavedDirty) {
+        setPendingRouteAction(() => action)
+        return
+      }
+      action()
+    },
+    [unsavedDirty],
+  )
+
+  const notify = useCallback((msg: string, err = false) => setToast({ msg, err }), [])
+  useEffect(() => {
+    if (!toast) return
+    const timer = window.setTimeout(() => setToast(null), toast.notification ? 7000 : 3600)
+    return () => window.clearTimeout(timer)
+  }, [toast])
+
+  const refreshInbox = useCallback(async () => {
+    const version = ++inboxVersion.current
+    try {
+      const result = await api.listNotifications()
+      if (version === inboxVersion.current) setInbox(result)
+    } catch (err) {
+      if (version === inboxVersion.current) notify(String(err), true)
+    }
+  }, [notify])
+  const taskListRef = useRef(tasks)
+  taskListRef.current = tasks
+  const refreshTasks = useCallback(async (pid: string) => {
+    const { tasks } = await api.listTasks(pid)
+    if (pid === selectedProjectRef.current) setTasks(tasks ?? [])
   }, [])
 
   const handleChangeDefaultCli = useCallback((provider: string, model: string, thinkingLevel?: string) => {
@@ -131,20 +300,6 @@ export function App() {
       localStorage.setItem(DEFAULT_THINKING_KEY, thinkingLevel)
     }
   }, [])
-
-  // Apply explicit data-theme attribute
-  useEffect(() => {
-    localStorage.setItem(THEME_STORAGE_KEY, theme)
-    const apply = () => {
-      document.documentElement.setAttribute('data-theme', resolveEffectiveTheme(theme))
-    }
-    apply()
-    if (theme === 'system') {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)')
-      mq.addEventListener('change', apply)
-      return () => mq.removeEventListener('change', apply)
-    }
-  }, [theme])
 
   // Global Cmd+K shortcut
   useEffect(() => {
@@ -187,11 +342,23 @@ export function App() {
     if (nav !== 'harness') setFocusHarnessId(null)
   }, [nav])
 
+  useEffect(() => {
+    void api.getCLIAvailability().then(({ providers }) => setCLIInventory(providers)).catch(() => {})
+  }, [])
+
+  const needsModelCatalog = nav === 'chat' || nav === 'agents' || nav === 'workflows' ||
+    nav === 'project-settings' || nav === 'platform-settings' || nav === 'personal-settings'
+  useEffect(() => {
+    if (!needsModelCatalog || !selectedProjectId) return
+    let disposed = false
+    void api.getRuntimeProviders(selectedProjectId).then((providers) => {
+      if (!disposed) setRuntimeProviders(providers)
+    }).catch(() => {})
+    return () => { disposed = true }
+  }, [selectedProjectId, needsModelCatalog])
+
   const loadProjectData = useCallback(async (projectId: string) => {
     if (!projectId) return
-    void api.getRuntimeProviders(projectId).then((providers) => {
-      if (selectedProjectRef.current === projectId) setRuntimeProviders(providers)
-    }).catch(() => {})
     const [wfRes, flowRes, sopRes, agRes, tRes, sRes, haRes, hbRes] = await Promise.all([
       api.listWorkflows(projectId),
       api.listFlows(projectId).catch(() => null),
@@ -203,6 +370,7 @@ export function App() {
       api.listHarnessBindings({ projectId, includeTeamDefaults: true }).catch(() => null),
       refreshKnowledge(projectId),
     ])
+    if (projectId !== selectedProjectRef.current) return
     setWorkflows(wfRes.workflows ?? [])
     if (flowRes?.flows) setFlows(flowRes.flows)
     if (sopRes?.stageSops) setStageSops(sopRes.stageSops)
@@ -216,33 +384,56 @@ export function App() {
   }, [refreshKnowledge])
 
   const loadTaskRunDetail = useCallback(async (taskId: string) => {
-    if (!taskId) {
-      setRunDetail(null)
-      return
-    }
+    if (!taskId || taskId !== selectedTaskRef.current) return
+    const version = ++detailVersion.current
+    const isCurrent = () => taskId === selectedTaskRef.current && version >= appliedDetailVersion.current
     setTaskLoading(true)
     try {
       const tRes = await api.getTask(taskId)
+      if (!isCurrent()) return
       const ownerProject = tRes.task?.projectId
       if (ownerProject && ownerProject !== selectedProjectRef.current) {
         setSelectedProjectId(ownerProject)
+        const ownerName = projectsRef.current.find((p) => p.id === ownerProject)?.name
+        if (ownerName) notify(`已切换到项目「${ownerName}」`)
       }
       const latestRun = tRes.runs?.[0]
       if (latestRun) {
-        const rd = await api.getRun(latestRun.id)
-        setRunDetail(rd)
+        const cached = runDetailRef.current?.run.id === latestRun.id ? runDetailRef.current : null
+        let request = cached ? api.getRunWorkbench(latestRun.id) : initialRunRequests.current.get(latestRun.id)
+        if (!request) {
+          const initial = api.getRunWorkbench(latestRun.id).finally(() => initialRunRequests.current.delete(latestRun.id))
+          initialRunRequests.current.set(latestRun.id, initial)
+          request = initial
+        }
+        const rd = await request
+        if (!isCurrent()) return
+        appliedDetailVersion.current = version
+        setRunDetail((prev) => {
+          const current = prev?.run.id === rd.run.id ? prev : cached
+          return {
+            ...rd,
+            // Keep the initial cursor until SSE subscribes, including across overlapping refreshes.
+            eventCursor: current?.eventCursor ?? rd.eventCursor,
+            events: current?.events ?? [],
+          }
+        })
+        setAssignmentEvents(tRes.assignmentEvents ?? [])
         setTaskLoadError('')
       } else {
         setRunDetail(null)
+        appliedDetailVersion.current = version
         setTaskLoadError('该任务还没有可展示的执行记录')
       }
     } catch {
+      if (!isCurrent() || version !== detailVersion.current) return
+      appliedDetailVersion.current = version
       setRunDetail(null)
       setTaskLoadError('未找到该任务，可能已被删除或链接无效')
     } finally {
-      setTaskLoading(false)
+      if (isCurrent() && version === detailVersion.current) setTaskLoading(false)
     }
-  }, [])
+  }, [notify])
 
   const syncTaskUrl = useCallback((taskId: string, replace = false) => {
     const target = taskId ? `/tasks/${encodeURIComponent(taskId)}` : '/'
@@ -272,10 +463,13 @@ export function App() {
   )
 
   function handleSelectProject(nextId: string) {
-    setFocusKnowledgeId(null)
-    setKnowledgeItems([])
-    setSelectedProjectId(nextId)
-    closeTask()
+    if (nextId === selectedProjectId) return
+    guardNavigation(() => {
+      setFocusKnowledgeId(null)
+      setKnowledgeItems([])
+      setSelectedProjectId(nextId)
+      closeTask()
+    })
   }
 
   // Normalize legacy ?task=<id> links to /tasks/<id> once on mount.
@@ -296,11 +490,17 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    void loadGlobalProjects()
-  }, [loadGlobalProjects])
+    const refreshUsers = () => {
+      void api.listUsers().then((r) => setUsers(r.users)).catch((err) => notify(String(err), true))
+    }
+    refreshUsers()
+    void loadGlobalProjects().catch((err) => notify(String(err), true))
+    window.addEventListener('focus', refreshUsers)
+    return () => window.removeEventListener('focus', refreshUsers)
+  }, [loadGlobalProjects, notify])
 
   useEffect(() => {
-    if (selectedProjectId) void loadProjectData(selectedProjectId)
+    if (selectedProjectId) void loadProjectData(selectedProjectId).catch((err) => notify(String(err), true))
     else void refreshKnowledge('').catch((err) => notify(String(err), true))
   }, [selectedProjectId, loadProjectData, refreshKnowledge, notify])
 
@@ -312,75 +512,62 @@ export function App() {
     }
   }, [selectedTaskId, loadTaskRunDetail])
 
-  const latestEventsRef = useRef<AttemptEvent[]>([])
-  latestEventsRef.current = runDetail?.events ?? []
-  const knownAttemptIdsRef = useRef<Set<string>>(new Set())
-  knownAttemptIdsRef.current = new Set((runDetail?.attempts ?? []).map((a) => a.id))
-
   useEffect(() => {
-    const runId = runDetail?.run.id
-    if (!runId) return
-    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`)
-    const seenIds = new Set(latestEventsRef.current.map((x) => x.id))
-    let refreshTimer: number | null = null
-    const scheduleRefresh = () => {
-      if (!selectedTaskId) return
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null
-        void loadTaskRunDetail(selectedTaskId)
-      }, 220)
-    }
+    const detail = runDetailRef.current
+    if (!detail || detail.task.id !== selectedTaskId) return
+    const runId = detail.run.id
+    const lastId = detail.events.at(-1)?.id ?? detail.eventCursor ?? ''
+    const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events?afterEventId=${encodeURIComponent(lastId)}`)
+    const seenIds = new Set(detail.events.map((event) => event.id))
+    const knownAttempts = new Set(detail.attempts.map((attempt) => attempt.id))
+    let pending: AttemptEvent[] = []
+    let appendTimer: number | undefined
+    let refreshTimer: number | undefined
 
+    const scheduleRefresh = () => {
+      if (refreshTimer !== undefined) return
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined
+        void loadTaskRunDetail(selectedTaskId)
+      }, 150)
+    }
+    const appendEvents = () => {
+      appendTimer = undefined
+      const batch = pending
+      pending = []
+      setRunDetail((prev) => prev?.run.id === runId
+        ? { ...prev, events: prev.events.concat(batch) }
+        : prev)
+    }
     const onAttemptEvent = (rawEv: Event) => {
-      let ev: AttemptEvent | null = null
+      let ev: AttemptEvent
       try {
         ev = JSON.parse((rawEv as MessageEvent).data) as AttemptEvent
       } catch {
-        // fallback to full refresh if payload unparseable
-      }
-      if (!ev) {
         scheduleRefresh()
         return
       }
-
-      const alreadySeen = seenIds.has(ev.id)
+      if (!ev || seenIds.has(ev.id)) return
       seenIds.add(ev.id)
+      pending.push(ev)
+      if (appendTimer === undefined) appendTimer = window.setTimeout(appendEvents, 80)
 
-      const isNewAttempt = Boolean(ev.attemptId && !knownAttemptIdsRef.current.has(ev.attemptId))
-      if (ev.attemptId) {
-        knownAttemptIdsRef.current.add(ev.attemptId)
-      }
-      setRunDetail((prev) => {
-        if (!prev || prev.run.id !== runId) return prev
-        if (prev.events.some((x) => x.id === ev!.id)) return prev
-        return { ...prev, events: [...prev.events, ev!] }
-      })
-
-      if (alreadySeen) return
-
-      let hasLifecycleField = false
-      if (ev.type === 'system') {
-        try {
-          const p = JSON.parse(ev.payloadJson) as { event?: string }
-          hasLifecycleField = Boolean(p.event)
-        } catch {
-          hasLifecycleField = false
-        }
-      }
-      if (
-        isNewAttempt ||
-        ev.type === 'gate_submit' ||
-        ev.type === 'checker' ||
-        ev.type === 'stderr' ||
-        hasLifecycleField
-      ) {
+      const newAttempt = ev.attemptId && !knownAttempts.has(ev.attemptId)
+      if (ev.attemptId) knownAttempts.add(ev.attemptId)
+      if (newAttempt || ev.type === 'gate_submit' || ev.type === 'checker' || ev.type === 'stderr') {
         scheduleRefresh()
+      } else if (ev.type === 'system') {
+        try {
+          if (JSON.parse(ev.payloadJson)?.event) scheduleRefresh()
+        } catch {
+          // A plain system message has no workflow transition to refresh.
+        }
       }
     }
     es.addEventListener('attempt_event', onAttemptEvent)
     return () => {
-      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
+      window.clearTimeout(appendTimer)
+      window.clearTimeout(refreshTimer)
       es.close()
     }
   }, [runDetail?.run.id, selectedTaskId, loadTaskRunDetail])
@@ -389,14 +576,21 @@ export function App() {
   useEffect(() => {
     const es = new EventSource('/api/events')
     let timer: number | null = null
+    let changedTaskId = ''
     const pendingTypes = new Set<string>()
+    const handleError = (err: unknown) => notify(err instanceof Error ? err.message : String(err), true)
 
     const flush = () => {
       timer = null
       const pid = selectedProjectRef.current
       const types = new Set(pendingTypes)
       pendingTypes.clear()
-      if (types.has('project')) void loadGlobalProjects()
+      if (types.has('notification')) void refreshInbox()
+      if (changedTaskId) {
+        void loadTaskRunDetail(changedTaskId)
+        changedTaskId = ''
+      }
+      if (types.has('project')) void loadGlobalProjects().catch(handleError)
       if (types.has('aliases')) {
         void api.getAliases().then(setGlobalAliases).catch(() => {})
         void api.getRuntimeProviders(pid || undefined).then(setRuntimeProviders).catch(() => {})
@@ -413,36 +607,86 @@ export function App() {
       }
       if (types.has('knowledge')) void refreshKnowledge(pid).catch((err) => notify(String(err), true))
       if (!pid) return
-      if (types.has('workflow')) void api.listWorkflows(pid).then((r) => setWorkflows(r.workflows ?? []))
+      if (types.has('workflow')) void api.listWorkflows(pid).then((r) => setWorkflows(r.workflows ?? [])).catch(handleError)
       if (types.has('flow')) {
         void api.listFlows(pid).then((r) => setFlows(r.flows ?? [])).catch(() => {})
       }
       if (types.has('stage_sop')) {
         void api.listProjectStageSOPs(pid).then((r) => setStageSops(r.stageSops ?? [])).catch(() => {})
       }
-      if (types.has('agent')) void api.listAgents(pid).then((r) => setAgents(r.agents ?? []))
+      if (types.has('agent')) void api.listAgents(pid).then((r) => setAgents(r.agents ?? [])).catch(handleError)
       if (types.has('task') || types.has('run')) {
-        void api.listTasks(pid).then((r) => setTasks(r.tasks ?? []))
+        void refreshTasks(pid).catch(handleError)
       }
-      if (types.has('chat_session')) void api.listChatSessions(pid).then((r) => setSessions(r.sessions ?? []))
+      if (types.has('chat_session')) void api.listChatSessions(pid).then((r) => setSessions(r.sessions ?? [])).catch(handleError)
     }
 
+    const scheduleFlush = () => {
+      if (timer === null) timer = window.setTimeout(flush, 150)
+    }
+    void refreshInbox()
+    window.addEventListener('focus', refreshInbox)
+    es.onopen = () => { void refreshInbox() }
+    es.onerror = () => { void api.getMe().catch(() => {}) }
+    es.addEventListener('notification.created', (ev) => {
+      let n: Notification
+      try { n = JSON.parse((ev as MessageEvent).data) } catch { return }
+      if (!n.id || n.userId !== currentUser.id) return
+      ++inboxVersion.current
+      setInbox((prev) => prev.notifications.some((item) => item.id === n.id) ? prev : ({
+        notifications: [n, ...prev.notifications].slice(0, 30),
+        unreadCount: prev.unreadCount + (n.readAt ? 0 : 1),
+      }))
+      const title = taskListRef.current.find((t) => t.id === n.taskId)?.title
+      setToast({ msg: n.title, taskTitle: title, err: false, notification: n })
+      if (!title && n.taskId) {
+        void api.getTask(n.taskId).then(({ task }) => {
+          setToast((cur) => cur?.notification?.id === n.id ? { ...cur, taskTitle: task.title } : cur)
+        }).catch(() => {})
+      }
+      pendingTypes.add('notification')
+      pendingTypes.add('task')
+      scheduleFlush()
+    })
     es.addEventListener('entity.changed', (ev) => {
       try {
         const data = JSON.parse((ev as MessageEvent).data) as AppEntityEvent
         if (data.entityType) pendingTypes.add(data.entityType)
-        if (timer === null) {
-          timer = window.setTimeout(flush, 150)
-        }
+        if (data.entityType === 'task' && data.id === selectedTaskRef.current) changedTaskId = data.id
+        scheduleFlush()
       } catch {
         // ignore
       }
     })
     return () => {
+      window.removeEventListener('focus', refreshInbox)
       if (timer !== null) window.clearTimeout(timer)
       es.close()
     }
-  }, [loadGlobalProjects, refreshKnowledge, notify])
+  }, [currentUser.id, loadGlobalProjects, loadTaskRunDetail, refreshInbox, refreshTasks, refreshKnowledge, notify])
+
+  async function markRead(n?: Notification) {
+    try {
+      if (n) await api.readNotification(n.id)
+      else await api.readAllNotifications()
+      await refreshInbox()
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '更新通知失败', true)
+    }
+  }
+
+  function openNotification(n: Notification) {
+    setToast(null)
+    if (!n.readAt) void markRead(n)
+    if (n.taskId) openTask(n.taskId)
+  }
+
+  function userSaved(user: User) {
+    setUsers((prev) => prev.some((u) => u.id === user.id)
+      ? prev.map((u) => u.id === user.id ? user : u)
+      : [...prev, user])
+    if (user.id === currentUser.id) onCurrentUserChanged(user)
+  }
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -458,36 +702,62 @@ export function App() {
     return keys.length > 0 ? keys.sort() : ['fast', 'strong', 'implementer', 'reviewer']
   }, [globalAliases, selectedProject?.modelAliases])
 
+  const navigateTo = useCallback(
+    (nextNav: NavTab, beforeSwitch?: () => void) => {
+      if (nextNav === nav && !beforeSwitch) {
+        if (nextNav === 'tasks' && selectedTaskId) closeTask()
+        return
+      }
+      guardNavigation(() => {
+        beforeSwitch?.()
+        setNav(nextNav)
+        if (nextNav === 'tasks') closeTask()
+        else if (selectedTaskId && window.location.pathname.startsWith('/tasks/')) syncTaskUrl('')
+      })
+    },
+    [nav, selectedTaskId, guardNavigation, closeTask, syncTaskUrl],
+  )
+
   function handleNavigateLink(linkTarget: string) {
     const parts = linkTarget.split(':')
     const [kind, id] = parts
     if (kind === 'stage-sop') {
       const stageKey = (parts[1] || 'implement') as StageKey
       const sopKey = parts[2] || 'default'
-      setFocusStageKey(stageKey)
-      setFocusSopKey(sopKey)
-      setNav('workflows')
+      navigateTo('workflows', () => {
+        setFocusStageKey(stageKey)
+        setFocusSopKey(sopKey)
+      })
     } else if (kind === 'workflow') {
-      setFocusWorkflowId(id || null)
-      setNav('workflows')
+      navigateTo('workflows', () => setFocusWorkflowId(id || null))
     } else if (kind === 'agent') {
-      setNav('agents')
+      navigateTo('agents')
     } else if (kind === 'task') {
-      if (id) openTask(id)
-      else setNav('tasks')
+      if (id) guardNavigation(() => openTask(id))
+      else navigateTo('tasks')
     } else if (kind === 'project') {
-      if (id) handleSelectProject(id)
-      setNav('project-settings')
+      if (id) {
+        guardNavigation(() => {
+          setFocusKnowledgeId(null)
+          setKnowledgeItems([])
+          setSelectedProjectId(id)
+          closeTask()
+          setNav('project-settings')
+        })
+      } else {
+        navigateTo('project-settings')
+      }
     } else if (kind === 'knowledge') {
-      setFocusKnowledgeId(id || null)
-      setNav('knowledge')
+      navigateTo('knowledge', () => setFocusKnowledgeId(id || null))
     }
   }
 
   function handleNewChat() {
-    closeTask()
-    setSelectedSessionId('')
-    setNav('chat')
+    guardNavigation(() => {
+      closeTask()
+      setSelectedSessionId('')
+      setNav('chat')
+    })
   }
 
   async function handleDeleteTask(id: string) {
@@ -503,8 +773,33 @@ export function App() {
     }
   }
 
-  function cycleTheme() {
-    setTheme((cur) => (cur === 'light' ? 'dark' : cur === 'dark' ? 'system' : 'light'))
+  const actionableTaskCount = useMemo(
+    () =>
+      tasks.filter((t) => {
+        const g = deriveMacroStatus(t).group
+        return (
+          g === 'product_confirm' ||
+          g === 'dev_handoff' ||
+          g === 'needs_action' ||
+          g === 'accept_pending' ||
+          g === 'check_failed'
+        )
+      }).length,
+    [tasks],
+  )
+
+  const pendingKnowledgeCount = useMemo(
+    () => knowledgeItems.filter((item) => item.status === 'candidate' || item.status === 'needs_review').length,
+    [knowledgeItems],
+  )
+
+  const inboxProps = {
+    ...inbox,
+    tasks,
+    users,
+    onOpenNotification: (n: Notification) => guardNavigation(() => openNotification(n)),
+    onReadAll: () => markRead(),
+    onRefresh: refreshInbox,
   }
 
   const refreshActiveProject = async () => {
@@ -528,26 +823,31 @@ export function App() {
         />
       )}
       <Sidebar
+        currentUser={currentUser}
+        inbox={inboxProps}
+        onOpenPersonalSettings={(tab) =>
+          navigateTo('personal-settings', () => setPersonalInitialTab(tab ?? 'preferences'))
+        }
+        onLogout={onLogout}
+        onNotify={notify}
         projects={projects}
         selectedProjectId={selectedProjectId}
         onSelectProject={handleSelectProject}
-        onOpenProjectSettings={() => setNav('project-settings')}
-        onOpenPlatformSettings={() => setNav('platform-settings')}
-        onOpenNewProject={() => setNav('platform-settings')}
+        onOpenProjectSettings={() => navigateTo('project-settings')}
+        onOpenPlatformSettings={() => navigateTo('platform-settings')}
+        onOpenPlatformProjects={() =>
+          navigateTo('platform-settings', () => setPlatformInitialTab('projects'))
+        }
+        onOpenNewProject={() => setNewProjectOpen(true)}
         nav={nav}
-        onSelectNav={(nextNav) => {
-          setNav(nextNav)
-          if (nextNav === 'tasks') closeTask()
-          else if (selectedTaskId && window.location.pathname.startsWith('/tasks/')) syncTaskUrl('')
-        }}
-        taskCount={tasks.length}
-        customizedStageCount={stageSops.filter((s) => s.isOverride).length}
-        harnessCount={harnessAssets.length}
-        agentCount={agents.length}
-        knowledgeCount={knowledgeItems.filter((item) => item.status === 'candidate' || item.status === 'needs_review').length}
+        onSelectNav={(nextNav) => navigateTo(nextNav)}
+        actionableTaskCount={actionableTaskCount}
+        pendingKnowledgeCount={pendingKnowledgeCount}
         sessions={sessions}
         selectedSessionId={selectedSessionId}
-        onSelectSession={setSelectedSessionId}
+        onSelectSession={(id) =>
+          navigateTo('chat', () => setSelectedSessionId(id))
+        }
         onNewChat={handleNewChat}
         onRenameSession={async (id, title) => {
           await api.updateChatSession(id, { title })
@@ -574,8 +874,8 @@ export function App() {
         }}
         onOpenCommandPalette={() => setCmdkOpen(true)}
         theme={theme}
-        onCycleTheme={cycleTheme}
-        runtimeProviders={runtimeProviders}
+        onChangeTheme={setTheme}
+        cliAvailable={(runtimeProviders?.providers ?? cliInventory)?.some((p) => p.available) ?? null}
         mobileOpen={mobileNavOpen}
         onCloseMobile={closeMobileNav}
       />
@@ -596,6 +896,7 @@ export function App() {
           <BrandMark size={18} />
           <strong>AgentPlatform</strong>
           <span className="mobile-project-name" title={selectedProject?.name}>{selectedProject?.name}</span>
+          <NotificationPopover {...inboxProps} />
           <button
             type="button"
             className="sb-icon-btn"
@@ -609,14 +910,11 @@ export function App() {
           <ChatView
             knowledgeItems={knowledgeItems}
             project={selectedProject}
-            projects={projects}
-            onSelectProject={handleSelectProject}
             workflows={workflows}
             runtimeProviders={runtimeProviders}
             defaultProvider={defaultProvider}
             defaultModel={defaultModel}
             defaultThinkingLevel={defaultThinkingLevel}
-            onChangeDefaultCli={handleChangeDefaultCli}
             selectedSessionId={selectedSessionId}
             onSelectSession={setSelectedSessionId}
             onSessionMutated={async () => {
@@ -629,14 +927,19 @@ export function App() {
               openTask(taskId)
               if (selectedProjectId) void loadProjectData(selectedProjectId)
             }}
-            onOpenPlatformSettings={() => setNav('platform-settings')}
+            onOpenPlatformSettings={() =>
+              navigateTo('platform-settings', () => setPlatformInitialTab('runtime'))
+            }
+            onOpenPersonalSettings={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('preferences'))
+            }
             onNavigateLink={handleNavigateLink}
             onNotify={notify}
           />
         )}
 
         {nav === 'tasks' &&
-          (selectedTaskId && !runDetail ? (
+          (selectedTaskId && runDetail?.task.id !== selectedTaskId ? (
             <div className="page-shell">
               <div className="page-body">
                 <div className="page-container">
@@ -654,6 +957,15 @@ export function App() {
             </div>
           ) : selectedTaskId && runDetail ? (
             <TaskWorkspace
+              key={selectedTaskId}
+              users={users}
+              assignmentEvents={assignmentEvents}
+              onAssigned={({ task, assignmentEvents: events }) => {
+                if (task.id !== selectedTaskRef.current) return
+                setRunDetail((prev) => prev?.task.id === task.id ? { ...prev, task } : prev)
+                setAssignmentEvents(events)
+                setTasks((prev) => prev.map((t) => t.id === task.id ? { ...t, ...task } : t))
+              }}
               detail={runDetail}
               knowledgeItems={knowledgeItems}
               onKnowledgeRefresh={() => refreshKnowledge().catch((err) => notify(String(err), true))}
@@ -683,6 +995,8 @@ export function App() {
               onConfirmStage={async (input) => {
                 const shouldAutoAdvance = input.autoAdvance ?? input.nodeKey !== 'clarify'
                 await api.confirmStage(runDetail.run.id, input.nodeKey, {
+                  nextAssigneeId: input.nextAssigneeId,
+                  handoffNote: input.handoffNote,
                   expectedAttemptId: input.expectedAttemptId,
                   confirmedAcIds: input.confirmedAcIds,
                   addAcs: input.addAcs,
@@ -791,6 +1105,7 @@ export function App() {
                     cascade: input.cascade,
                     modelAlias: input.modelAlias,
                     promptOverride: input.promptOverride,
+                    latestCheckCommands: input.latestCheckCommands,
                     async: true,
                   })
                   await loadTaskRunDetail(targetTaskId)
@@ -938,6 +1253,8 @@ export function App() {
             />
           ) : (
             <TaskHub
+              users={users}
+              currentUser={currentUser}
               project={selectedProject}
               tasks={tasks}
               onSelectTask={(id) => openTask(id)}
@@ -963,15 +1280,17 @@ export function App() {
               setFocusSopKey(null)
             }}
             onRefresh={refreshActiveProject}
-            onOpenAgents={() => setNav('agents')}
-            onOpenPlatformAliases={() => {
-              setPlatformInitialTab('aliases')
-              setNav('platform-settings')
-            }}
-            onOpenProjectAliases={() => {
-              setProjectInitialTab('aliases')
-              setNav('project-settings')
-            }}
+            onDirtyChange={setUnsavedDirty}
+            onOpenAgents={() => navigateTo('agents')}
+            onOpenPlatformAliases={() =>
+              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+            }
+            onOpenProjectAliases={() =>
+              navigateTo('project-settings', () => setProjectInitialTab('aliases'))
+            }
+            onOpenProjectGeneral={() =>
+              navigateTo('project-settings', () => setProjectInitialTab('general'))
+            }
             onNotify={notify}
           />
         )}
@@ -990,19 +1309,18 @@ export function App() {
             runtimeProviders={runtimeProviders}
             onRefresh={refreshActiveProject}
             onOpenWorkflow={(wfId, stageKey, sopKey) => {
-              setFocusWorkflowId(wfId || null)
-              setFocusStageKey(stageKey ?? null)
-              setFocusSopKey(sopKey ?? null)
-              setNav('workflows')
+              navigateTo('workflows', () => {
+                setFocusWorkflowId(wfId || null)
+                setFocusStageKey(stageKey ?? null)
+                setFocusSopKey(sopKey ?? null)
+              })
             }}
-            onOpenPlatformAliases={() => {
-              setPlatformInitialTab('aliases')
-              setNav('platform-settings')
-            }}
-            onOpenProjectAliases={() => {
-              setProjectInitialTab('aliases')
-              setNav('project-settings')
-            }}
+            onOpenPlatformAliases={() =>
+              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+            }
+            onOpenProjectAliases={() =>
+              navigateTo('project-settings', () => setProjectInitialTab('aliases'))
+            }
             onNotify={notify}
           />
         )}
@@ -1028,20 +1346,15 @@ export function App() {
             initialTab={knowledgeEntryTab}
             onRefresh={refreshKnowledge}
             onOpenTask={(taskId) => openTask(taskId)}
-            onOpenChat={(sessionId) => {
-              setSelectedSessionId(sessionId)
-              setNav('chat')
-            }}
-            onOpenHarness={(id) => {
-              setFocusHarnessId(id)
-              setNav('harness')
-            }}
+            onOpenChat={(sessionId) => navigateTo('chat', () => setSelectedSessionId(sessionId))}
+            onOpenHarness={(id) => navigateTo('harness', () => setFocusHarnessId(id))}
             onNotify={notify}
           />
         )}
 
         {nav === 'project-settings' && (
           <ProjectSettingsView
+            users={users}
             project={selectedProject}
             workflows={workflows}
             flows={flows}
@@ -1051,40 +1364,37 @@ export function App() {
             runtimeProviders={runtimeProviders}
             initialTab={projectInitialTab}
             onClearInitialTab={() => setProjectInitialTab(null)}
+            onDirtyChange={setUnsavedDirty}
             onSaved={refreshActiveProject}
-            onOpenWorkflow={(wfId) => {
-              setFocusWorkflowId(wfId)
-              setNav('workflows')
-            }}
-            onOpenStageSOP={(flowId, stageKey) => {
-              setFocusWorkflowId(flowId ?? null)
-              setFocusStageKey(stageKey ?? 'implement')
-              setNav('workflows')
-            }}
-            onOpenPlatformAliases={() => {
-              setPlatformInitialTab('aliases')
-              setNav('platform-settings')
-            }}
+            onOpenWorkflow={(wfId) => navigateTo('workflows', () => setFocusWorkflowId(wfId))}
+            onOpenStageSOP={(flowId, stageKey) =>
+              navigateTo('workflows', () => {
+                setFocusWorkflowId(flowId ?? null)
+                setFocusStageKey(stageKey ?? 'implement')
+              })
+            }
+            onOpenPlatformAliases={() =>
+              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+            }
             onNotify={notify}
           />
         )}
 
         {nav === 'platform-settings' && (
           <PlatformSettingsView
+            users={users}
+            currentUser={currentUser}
+            onUserSaved={userSaved}
             projects={projects}
             selectedProjectId={selectedProjectId}
             workflows={workflows}
             agents={agents}
             globalAliases={globalAliases}
             runtimeProviders={runtimeProviders}
-            defaultProvider={defaultProvider}
-            defaultModel={defaultModel}
-            defaultThinkingLevel={defaultThinkingLevel}
+            cliInventory={cliInventory}
             initialTab={platformInitialTab}
             onClearInitialTab={() => setPlatformInitialTab(null)}
-            onChangeDefaultCli={handleChangeDefaultCli}
-            theme={theme}
-            onChangeTheme={setTheme}
+            onDirtyChange={setUnsavedDirty}
             onRescanProviders={async () => {
               const pRes = await api.getRuntimeProviders(selectedProjectId || undefined, true)
               setRuntimeProviders(pRes)
@@ -1094,31 +1404,69 @@ export function App() {
               const pRes = await api.getRuntimeProviders(selectedProjectId || undefined).catch(() => null)
               if (pRes) setRuntimeProviders(pRes)
             }}
-            onOpenWorkflow={(wfId) => {
-              setFocusWorkflowId(wfId)
-              setNav('workflows')
-            }}
-            onOpenAgents={() => setNav('agents')}
+            onOpenWorkflow={(wfId) => navigateTo('workflows', () => setFocusWorkflowId(wfId))}
+            onOpenAgents={() => navigateTo('agents')}
             onSelectProject={(id) => {
-              handleSelectProject(id)
-              notify('已切换当前活跃项目')
+              if (id === selectedProjectId) return
+              guardNavigation(() => {
+                setFocusKnowledgeId(null)
+                setKnowledgeItems([])
+                setSelectedProjectId(id)
+                closeTask()
+                notify('已切换当前活跃项目')
+              })
             }}
-            onOpenProjectSettings={(id, initialTab) => {
-              setSelectedProjectId(id)
-              if (initialTab) setProjectInitialTab(initialTab)
-              setNav('project-settings')
-            }}
-            onProjectCreated={async (id) => {
-              await loadGlobalProjects()
-              setSelectedProjectId(id)
-              await loadProjectData(id)
-            }}
+            onOpenProjectSettings={(id, tab) =>
+              guardNavigation(() => {
+                setSelectedProjectId(id)
+                if (tab) setProjectInitialTab(tab)
+                setNav('project-settings')
+              })
+            }
+            onOpenNewProject={() => setNewProjectOpen(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {nav === 'personal-settings' && (
+          <PersonalSettingsView
+            currentUser={currentUser}
+            theme={theme}
+            onChangeTheme={setTheme}
+            runtimeProviders={runtimeProviders}
+            defaultProvider={defaultProvider}
+            defaultModel={defaultModel}
+            defaultThinkingLevel={defaultThinkingLevel}
+            onChangeDefaultCli={handleChangeDefaultCli}
+            initialTab={personalInitialTab}
+            onClearInitialTab={() => setPersonalInitialTab(null)}
+            onOpenPlatformRuntime={() =>
+              navigateTo('platform-settings', () => setPlatformInitialTab('runtime'))
+            }
+            onLogout={onLogout}
             onNotify={notify}
           />
         )}
       </main>
 
+      <NewProjectModal
+        open={newProjectOpen}
+        flows={flows}
+        workflows={workflows}
+        onClose={() => setNewProjectOpen(false)}
+        onCreated={async (id) => {
+          await loadGlobalProjects()
+          setFocusKnowledgeId(null)
+          setKnowledgeItems([])
+          setSelectedProjectId(id)
+          closeTask()
+          await loadProjectData(id)
+        }}
+        onNotify={notify}
+      />
+
       <NewTaskDrawer
+        users={users}
         open={newTaskOpen}
         project={selectedProject}
         flows={flows}
@@ -1139,22 +1487,77 @@ export function App() {
         flows={flows}
         workflows={workflows}
         agents={agents}
+        projects={projects}
+        selectedProject={selectedProject}
         onClose={() => setCmdkOpen(false)}
         onNewChat={handleNewChat}
         onNewTask={() => setNewTaskOpen(true)}
-        onSelectSession={(id) => {
-          setSelectedSessionId(id)
-          setNav('chat')
-        }}
-        onSelectTask={(id) => {
-          openTask(id)
-        }}
-        onSelectWorkflow={(id) => {
-          setFocusWorkflowId(id)
-          setNav('workflows')
-        }}
-        onSelectNav={setNav}
+        onNewProject={() => setNewProjectOpen(true)}
+        onSelectSession={(id) => navigateTo('chat', () => setSelectedSessionId(id))}
+        onSelectTask={(id) => guardNavigation(() => openTask(id))}
+        onSelectWorkflow={(id) => navigateTo('workflows', () => setFocusWorkflowId(id))}
+        onSelectProject={handleSelectProject}
+        onSelectNav={(nextNav) => navigateTo(nextNav)}
+        onOpenPersonalSettings={() =>
+          navigateTo('personal-settings', () => setPersonalInitialTab('preferences'))
+        }
+        onOpenPlatformSettings={() =>
+          navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+        }
+        onSetTheme={setTheme}
       />
+
+      <dialog
+        ref={unsavedDialogRef}
+        className="modal-dialog unsaved-leave-dialog"
+        aria-labelledby="unsaved-leave-title"
+        aria-describedby="unsaved-leave-desc"
+        onCancel={(e) => {
+          e.preventDefault()
+          setPendingRouteAction(null)
+        }}
+      >
+        <div className="drawer-head">
+          <h1 id="unsaved-leave-title" className="dialog-heading">
+            当前页面有未保存的更改
+          </h1>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="留在此页"
+            onClick={() => setPendingRouteAction(null)}
+          >
+            <X size={15} />
+          </button>
+        </div>
+        <div className="drawer-body">
+          <p id="unsaved-leave-desc" className="muted" style={{ margin: 0 }}>
+            离开当前页面将丢弃尚未保存的草稿配置。是否确认放弃更改并继续？
+          </p>
+        </div>
+        <div className="drawer-foot">
+          <button
+            type="button"
+            className="btn secondary"
+            autoFocus
+            onClick={() => setPendingRouteAction(null)}
+          >
+            留在此页
+          </button>
+          <button
+            type="button"
+            className="btn danger"
+            onClick={() => {
+              const action = pendingRouteAction
+              setPendingRouteAction(null)
+              setUnsavedDirty(false)
+              action?.()
+            }}
+          >
+            放弃更改并继续
+          </button>
+        </div>
+      </dialog>
 
       {retryTarget && runDetail && (
         <RetryModal
@@ -1183,8 +1586,9 @@ export function App() {
       )}
 
       {toast && (
-        <div className={`toast-banner ${toast.err ? 'error' : ''}`}>
-          <span>{toast.msg}</span>
+        <div role="status" className={`toast-banner ${toast.err ? 'error' : ''}`}>
+          <span>{toast.msg}{toast.taskTitle && <strong className="toast-task-title">{toast.taskTitle}</strong>}</span>
+          {toast.notification?.taskId && <button type="button" className="btn ghost xs" onClick={() => openNotification(toast.notification!)}>查看任务</button>}
         </div>
       )}
     </div>

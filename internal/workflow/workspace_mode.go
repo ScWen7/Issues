@@ -249,7 +249,7 @@ func (e *Engine) SwitchQueuedRunToWorktree(ctx context.Context, runID string) (d
 		"event": "workspace_switched_to_worktree", "message": "已退出本地目录排队，切换为独立 Git Worktree 立即并行执行",
 	})
 	e.notifyEntityChanged("run", runID, proj.ID, "updated")
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(runID, cancel)
 	async = true
 	go func() {

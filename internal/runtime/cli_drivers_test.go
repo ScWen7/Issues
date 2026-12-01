@@ -3,13 +3,18 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
 func TestJSONRPCConnRequestNotifyAndEOF(t *testing.T) {
@@ -354,6 +359,143 @@ for raw in sys.stdin:
 	}
 }
 
+func TestStreamJSONAttemptTimeoutAfterStdoutCloses(t *testing.T) {
+	tmp := t.TempDir()
+	script := `#!/bin/sh
+read -r prompt || exit 1
+exec 1>&-
+trap 'exit 0' TERM
+echo "$$" > leader.pid
+sh -c '
+  trap "" TERM
+  exec 1>&- 2>&-
+  echo "$$" > descendant.pid
+  exec sleep 30
+' &
+wait
+`
+	if err := os.WriteFile(filepath.Join(tmp, "claude"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	readPID := func(name string) int {
+		data, _ := os.ReadFile(filepath.Join(tmp, name+".pid"))
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+		return pid
+	}
+	names := []string{"leader", "descendant"}
+	t.Cleanup(func() {
+		for _, name := range names {
+			if pid := readPID(name); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := NewGateEnforcingExecutor(NewLocalCLIBackend(nil), "").Execute(t.Context(), ExecuteRequest{
+			WorkspacePath:  tmp,
+			Model:          domain.ModelSpec{Provider: "claude"},
+			Prompt:         "Run the fixture",
+			AttemptTimeout: 1200 * time.Millisecond,
+		})
+		done <- err
+	}()
+	for _, name := range names {
+		for readPID(name) <= 0 {
+			select {
+			case err := <-done:
+				t.Fatalf("attempt returned before %s PID was ready: %v", name, err)
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	err := <-done
+	if !errors.Is(err, ErrAttemptWallTimeout) {
+		t.Fatalf("expected attempt timeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("attempt waited %s after the child closed stdout", elapsed)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for _, name := range names {
+		pid := readPID(name)
+		for {
+			err := syscall.Kill(pid, 0)
+			if err == syscall.ESRCH {
+				break
+			}
+			if err != nil || time.Now().After(deadline) {
+				t.Fatalf("%s PID %d after timeout: kill(pid, 0) = %v, want ESRCH", name, pid, err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestACPInFlightToolStatusExtendsAttemptIdleTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	script := `#!/bin/sh
+exec python3 -u -c '
+import json, sys, time
+
+def send(**message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+def update(**fields):
+    send(method="session/update", params={"update": {"toolCallId": "tool-1", "title": "LongTool", **fields}})
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        send(id=msg["id"], result={"protocolVersion": 1})
+    elif method == "session/new":
+        send(id=msg["id"], result={"sessionId": "tool-idle-session"})
+    elif method == "session/prompt":
+        kind = msg["params"]["prompt"][0]["text"]
+        status = "in_progress" if kind == "tool_call" else "running"
+        update(sessionUpdate=kind, status=status, rawInput={})
+        time.sleep(2.0)
+        update(sessionUpdate="tool_call_update", status="completed")
+        send(method="session/update", params={"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done"}}})
+        send(id=msg["id"], result={"stopReason": "end_turn"})
+        break
+'
+`
+	if err := os.WriteFile(filepath.Join(tmp, "devin"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, kind := range []string{"tool_call", "tool_call_update"} {
+		t.Run(kind, func(t *testing.T) {
+			var toolResults int
+			res, err := NewGateEnforcingExecutor(NewLocalCLIBackend(nil), "").Execute(t.Context(), ExecuteRequest{
+				WorkspacePath:   tmp,
+				Model:           domain.ModelSpec{Provider: "devin"},
+				Prompt:          kind,
+				AttemptTimeout:  8 * time.Second,
+				IdleTimeout:     1500 * time.Millisecond,
+				ToolIdleTimeout: 5 * time.Second,
+				OnEvent: func(ev StreamEvent) {
+					if ev.Type == domain.EventTypeToolCall || ev.Payload["status"] == "tool_in_progress" {
+						t.Errorf("internal progress emitted as a user event: %+v", ev)
+					}
+					if ev.Type == domain.EventTypeToolResult && ev.Payload["callId"] == "tool-1" {
+						toolResults++
+					}
+				},
+			})
+			if err != nil || res.RawOutput != "Done" || toolResults != 1 {
+				t.Fatalf("outcome = %+v, error = %v, tool results = %d", res, err, toolResults)
+			}
+		})
+	}
+}
+
 func TestClaudeStreamJSONArgsAndDiscovery(t *testing.T) {
 	args := buildStreamJSONArgs(streamDialectForProvider("claude"), BackendExecOptions{
 		Model:           "claude-sonnet-5-5",
@@ -562,5 +704,98 @@ for raw in sys.stdin:
 	u := res.Usage["hy4flash-free"]
 	if u.InputTokens != 1000 || u.OutputTokens != 50 || u.CacheReadTokens != 200 {
 		t.Fatalf("unexpected deduplicated ACP usage: %+v", u)
+	}
+}
+
+func TestACPRestrictedSession(t *testing.T) {
+	for _, opts := range []BackendExecOptions{{ReadOnly: true}, {NoCodeAccess: true}} {
+		for _, provider := range []string{"qoder", "grok"} {
+			spec, _ := lookupProviderSpec(provider)
+			for _, arg := range acpLaunchArgs(spec, opts) {
+				if arg == "--yolo" || arg == "--always-approve" {
+					t.Fatalf("unsafe %s args: %s", provider, arg)
+				}
+			}
+		}
+		if mode := acpSessionMode([]string{"bypassPermissions", "yolo", "bypass"}, true); mode != "" {
+			t.Fatal(mode)
+		}
+		if mode := acpSessionMode([]string{"bypassPermissions", "readOnly"}, true); mode != "readOnly" {
+			t.Fatal(mode)
+		}
+		for _, tc := range []struct {
+			name, kind string
+			allow      bool
+		}{
+			{"mcp__agentplatform-copilot__list_tasks", "other", true}, {"submit_plan_result", "other", true},
+			{"read_skill", "read", true}, {"Read", "read", !opts.NoCodeAccess}, {"Glob", "other", !opts.NoCodeAccess},
+			{"Write", "edit", false}, {"Edit", "read", false}, {"Bash", "execute", false}, {"unknown", "other", false},
+		} {
+			raw, _ := json.Marshal(map[string]any{"toolCall": map[string]any{"title": tc.name, "kind": tc.kind}, "options": []map[string]string{
+				{"kind": "allow_always", "optionId": "permit"}, {"kind": "reject_once", "optionId": "deny"},
+			}})
+			id, ok := selectACPPermissionOption(raw, opts.ReadOnly, opts.NoCodeAccess)
+			if !ok || (id == "permit") != tc.allow {
+				t.Errorf("opts=%+v tool=%s selected=%s", opts, tc.name, id)
+			}
+		}
+		if _, ok := selectACPPermissionOption([]byte(`{"toolCall":{"title":"Shell"},"options":[{"kind":"allow_once","optionId":"yes"}]}`), opts.ReadOnly, opts.NoCodeAccess); ok {
+			t.Fatal("expected cancellation without a reject option")
+		}
+	}
+}
+
+func TestRestrictedACPDriverPermissions(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "test-acp")
+	script := `#!/usr/bin/env python3
+import json, sys
+
+def send(message):
+    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+assert not {"--yolo","--always-approve"}.intersection(sys.argv)
+for raw in sys.stdin:
+    req = json.loads(raw)
+    method = req.get("method")
+    if "id" not in req: continue
+    result = {}
+    if method == "initialize":
+        result = {"protocolVersion":1}
+    elif method == "session/new":
+        result = {"sessionId":"restricted", "modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"yolo"},{"id":"plan"}]}}
+    elif method == "session/set_mode":
+        assert req["params"]["modeId"] == "plan"
+    elif method == "session/prompt":
+        prompt = req["params"]["prompt"][0]["text"]
+        for idx, (name,kind,want) in enumerate([("Bash","execute","deny"),("read_skill","other","allow"),("Read","read","allow" if prompt=="review" else "deny")]):
+            send({"id":100+idx,"method":"session/request_permission","params":{"toolCall":{"kind":kind,"title":name},"options":[{"kind":"allow_once","optionId":"allow"},{"kind":"reject_once","optionId":"deny"}]}})
+            assert json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"] == want
+        send({"id":req["id"],"result":{"stopReason":"end_turn"}})
+        break
+    send({"id":req["id"],"result":result})
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		provider, prompt string
+		opts             BackendExecOptions
+	}{
+		{"qoder", "review", BackendExecOptions{ReadOnly: true}}, {"grok", "clarify", BackendExecOptions{NoCodeAccess: true}},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			spec, _ := lookupProviderSpec(tc.provider)
+			tc.opts.Cwd, tc.opts.Timeout = dir, 10*time.Second
+			session, err := executeACP(t.Context(), nil, spec, bin, dir, tc.prompt, tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range session.Messages {
+			}
+			if res := <-session.Result; res.Status != "completed" {
+				t.Fatalf("restricted ACP: %+v", res)
+			}
+		})
 	}
 }

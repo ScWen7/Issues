@@ -84,7 +84,9 @@ type Store interface {
 	// Tasks & Breakpoints
 	CreateTask(ctx context.Context, t domain.Task) error
 	UpdateTask(ctx context.Context, t domain.Task) error
+	UpdateTaskStatus(ctx context.Context, id string, status domain.TaskStatus, updatedAt time.Time) error
 	GetTask(ctx context.Context, id string) (domain.Task, error)
+	GetTaskForUpdate(ctx context.Context, id string) (domain.Task, error)
 	ListTasks(ctx context.Context, projectID string) ([]domain.Task, error)
 	DeleteTaskCascade(ctx context.Context, id string) error
 	ListLatestRunsByProject(ctx context.Context, projectID string) (map[string]domain.Run, error)
@@ -122,8 +124,11 @@ type Store interface {
 	GetStagePlanNodeByKey(ctx context.Context, activationID, nodeKey string) (domain.StagePlanNode, error)
 
 	AppendAttemptEvent(ctx context.Context, ev domain.AttemptEvent) error
+	GetAttemptExecutionAgentID(ctx context.Context, attemptID string) (string, error)
 	ListAttemptEvents(ctx context.Context, attemptID string, afterSeq int64) ([]domain.AttemptEvent, error)
+	LatestRunEventID(ctx context.Context, runID string) (string, error)
 	ListRunEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.AttemptEvent, error)
+	ListRunEventsAfterID(ctx context.Context, runID, afterID string) ([]domain.AttemptEvent, error)
 
 	// Human Gates, Delivery Receipts & Acceptance Decisions
 	CreateHumanGate(ctx context.Context, g domain.HumanGate) error
@@ -195,4 +200,28 @@ type Store interface {
 	ListHarnessSyncFiles(ctx context.Context, projectID, repoKey, targetFormat string) ([]domain.HarnessSyncFile, error)
 	UpsertHarnessSyncFile(ctx context.Context, f domain.HarnessSyncFile) error
 	DeleteHarnessSyncFile(ctx context.Context, id string) error
+
+	// Users, Sessions, Task Assignments & In-App Notifications
+	LockUsers(ctx context.Context) error
+	CountUsers(ctx context.Context) (int, error)
+	CreateUser(ctx context.Context, u domain.User) error
+	UpdateUser(ctx context.Context, u domain.User) error
+	GetUser(ctx context.Context, id string) (domain.User, error)
+	GetUserByUsername(ctx context.Context, username string) (domain.User, error)
+	ListUsers(ctx context.Context) ([]domain.User, error)
+
+	CreateUserSession(ctx context.Context, sess domain.UserSession) error
+	GetUserSession(ctx context.Context, tokenHash string) (domain.UserSession, error)
+	TouchUserSession(ctx context.Context, tokenHash string, lastSeenAt time.Time) error
+	DeleteUserSession(ctx context.Context, tokenHash string) error
+	DeleteUserSessionsByUser(ctx context.Context, userID string) error
+
+	CreateTaskAssignmentEvent(ctx context.Context, ev domain.TaskAssignmentEvent) error
+	ListTaskAssignmentEvents(ctx context.Context, taskID string) ([]domain.TaskAssignmentEvent, error)
+
+	CreateNotification(ctx context.Context, n domain.Notification) error
+	ListNotifications(ctx context.Context, userID string, unreadOnly bool, limit int) ([]domain.Notification, error)
+	CountUnreadNotifications(ctx context.Context, userID string) (int, error)
+	MarkNotificationRead(ctx context.Context, userID, notificationID string, readAt time.Time) error
+	MarkAllNotificationsRead(ctx context.Context, userID string, readAt time.Time) error
 }

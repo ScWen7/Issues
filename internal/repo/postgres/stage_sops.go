@@ -212,12 +212,12 @@ func (s *Store) CreateStagePlanNode(ctx context.Context, n domain.StagePlanNode)
 		INSERT INTO stage_plan_nodes (
 			id, activation_id, run_id, stage_key, node_key, parent_node_key, item_index, item_key,
 			item_payload_json, spec_json, batch_index, status, pass_count, pass_history_json,
-			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at, source_plan_node_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
 		n.ID, n.ActivationID, n.RunID, string(n.StageKey), n.NodeKey, n.ParentNodeKey, n.ItemIndex, n.ItemKey,
 		n.ItemPayloadJSON, mustJSON(n.Spec), n.BatchIndex, string(n.Status), n.PassCount, mustJSON(passHist),
 		n.OutputJSON, n.HumanSignalJSON, n.ErrorMessage, n.StartedAt, n.FinishedAt,
-		n.CreatedAt, n.UpdatedAt,
+		n.CreatedAt, n.UpdatedAt, n.SourcePlanNodeID,
 	)
 	return err
 }
@@ -231,12 +231,12 @@ func (s *Store) UpdateStagePlanNode(ctx context.Context, n domain.StagePlanNode)
 		UPDATE stage_plan_nodes SET
 			spec_json = $1, batch_index = $2, status = $3, pass_count = $4, pass_history_json = $5,
 			output_json = $6, human_signal_json = $7, error_message = $8,
-			started_at = $9, finished_at = $10, updated_at = $11
+			started_at = $9, finished_at = $10, updated_at = $11, source_plan_node_id = $13
 		WHERE id = $12`,
 		mustJSON(n.Spec), n.BatchIndex, string(n.Status), n.PassCount, mustJSON(passHist),
 		n.OutputJSON, n.HumanSignalJSON, n.ErrorMessage,
 		n.StartedAt, n.FinishedAt, n.UpdatedAt,
-		n.ID,
+		n.ID, n.SourcePlanNodeID,
 	)
 	if err != nil {
 		return err
@@ -252,7 +252,7 @@ func (s *Store) GetStagePlanNodeByKey(ctx context.Context, activationID, nodeKey
 	row := s.db.QueryRow(ctx, `
 		SELECT id, activation_id, run_id, stage_key, node_key, parent_node_key, item_index, item_key,
 			item_payload_json, spec_json, batch_index, status, pass_count, pass_history_json,
-			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at
+			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at, source_plan_node_id
 		FROM stage_plan_nodes WHERE activation_id = $1 AND node_key = $2`, activationID, nodeKey)
 	return scanStagePlanNode(row)
 }
@@ -261,7 +261,7 @@ func (s *Store) ListStagePlanNodes(ctx context.Context, activationID string) ([]
 	rows, err := s.db.Query(ctx, `
 		SELECT id, activation_id, run_id, stage_key, node_key, parent_node_key, item_index, item_key,
 			item_payload_json, spec_json, batch_index, status, pass_count, pass_history_json,
-			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at
+			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at, source_plan_node_id
 		FROM stage_plan_nodes WHERE activation_id = $1
 		ORDER BY batch_index ASC, item_index ASC, created_at ASC`, activationID)
 	if err != nil {
@@ -283,7 +283,7 @@ func (s *Store) ListStagePlanNodesByRun(ctx context.Context, runID string) ([]do
 	rows, err := s.db.Query(ctx, `
 		SELECT id, activation_id, run_id, stage_key, node_key, parent_node_key, item_index, item_key,
 			item_payload_json, spec_json, batch_index, status, pass_count, pass_history_json,
-			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at
+			output_json, human_signal_json, error_message, started_at, finished_at, created_at, updated_at, source_plan_node_id
 		FROM stage_plan_nodes WHERE run_id = $1
 		ORDER BY batch_index ASC, item_index ASC, created_at ASC`, runID)
 	if err != nil {
@@ -309,7 +309,7 @@ func scanStagePlanNode(sc scanner) (domain.StagePlanNode, error) {
 	err := sc.Scan(
 		&n.ID, &n.ActivationID, &n.RunID, &stageKey, &n.NodeKey, &n.ParentNodeKey, &n.ItemIndex, &n.ItemKey,
 		&n.ItemPayloadJSON, &specJSON, &n.BatchIndex, &status, &n.PassCount, &passHistoryJSON,
-		&n.OutputJSON, &n.HumanSignalJSON, &n.ErrorMessage, &startedAt, &finishedAt, &createdAt, &updatedAt,
+		&n.OutputJSON, &n.HumanSignalJSON, &n.ErrorMessage, &startedAt, &finishedAt, &createdAt, &updatedAt, &n.SourcePlanNodeID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return n, repo.ErrNotFound

@@ -110,8 +110,8 @@ func ValidateExecutionPlan(plan *ExecutionPlan, catalog PlanCatalog) (ExecutionP
 	if plan == nil {
 		return ExecutionPlan{}, nil, fmt.Errorf("execution_plan 不能为空")
 	}
-	if plan.Version < 0 || plan.Version > 1 {
-		return ExecutionPlan{}, nil, fmt.Errorf("不支持的 execution_plan.version=%d（仅支持 1）", plan.Version)
+	if plan.Version != 0 && plan.Version != ExecutionPlanSchemaVersion {
+		return ExecutionPlan{}, nil, fmt.Errorf("不支持的 execution_plan.version=%d（仅支持 %d）", plan.Version, ExecutionPlanSchemaVersion)
 	}
 	if len(plan.Nodes) == 0 {
 		return ExecutionPlan{}, nil, fmt.Errorf("execution_plan.nodes 至少需要 1 个工作包节点")
@@ -145,7 +145,7 @@ func ValidateExecutionPlan(plan *ExecutionPlan, catalog PlanCatalog) (ExecutionP
 	}
 
 	norm := ExecutionPlan{
-		Version:     1,
+		Version:     ExecutionPlanSchemaVersion,
 		Summary:     strings.TrimSpace(plan.Summary),
 		MaxParallel: plan.MaxParallel,
 		Nodes:       make([]PlanNodeSpec, len(plan.Nodes)),

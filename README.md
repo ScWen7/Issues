@@ -25,3 +25,33 @@ AgentPlatform 是一个面向研发团队的 **本地优先、可平滑演进为
 - [核心术语表](CONTEXT.md) · [开发规范](AGENTS.md)
 - 实证与避坑：[试点项目盘点（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与实践吸收](docs/research/upstream-runtime-and-e2e-findings.md) · [78 份历史调研实证精华（编码按需查）](docs/research/empirical-evidence-digest.md)
 - 历史归档：[docs/archive/](docs/archive/README.md)（仅供查阅历史脉络，不再约束当前实现）
+
+## 成员账号与任务交接
+
+首次打开工作台时创建管理员账号。在侧边栏底部的账号菜单中可以修改密码、退出登录，管理员可从「成员管理」进入「成员与账号」增改或停用成员。团队成员均可在平台设置中查看名单。
+
+在项目设置中保存四个阶段的默认负责人。新建需求时可调整初始处理人和方案负责人，需求定稿时可选定接手人并填写交接备注。接手人可点击通知铃铛直达任务，也可在「任务与执行」筛选「指派给我」。点击任务顶栏的处理人即可转交任务、调整阶段预设或查看交接记录。
+
+### 成员认证、任务交接与通知 API
+
+前端先请求 `GET /api/auth/status`，读取 `{setupRequired, authenticated, user}`。`setupRequired` 为真时通过 `/api/auth/setup` 创建首位管理员，已初始化且 `authenticated` 为假时进入登录页。登录态由浏览器的 `ap_session` Cookie 维持 14 天。零账号时原有业务 API 继续可用。
+
+| 操作 | 接口与请求 | 成功响应 |
+| --- | --- | --- |
+| 首次初始化、登录 | `POST /api/auth/setup` 传 `username, displayName, password`。之后用 `POST /api/auth/login` 传 `username, password` | 初始化 `201`、登录 `200`，均返回 `{user}` 并设置 Cookie |
+| 查询自己、改密、登出 | `GET /api/auth/me`。改密用 `POST /api/auth/password` 传 `currentPassword, newPassword`。登出用 `POST /api/auth/logout` | 查询返回 `{user}`，改密和登出返回 `{ok:true}` |
+| 成员 | `GET /api/users`。管理员用 `POST /api/users` 创建，用 `PATCH /api/users/{id}` 修改 | 列表返回 `{users}`，创建和修改返回 `{user}`。派发选择器使用启用成员的 `id` 和 `displayName` |
+| 项目及任务负责人 | `PATCH /api/projects/{id}` 传 `defaultStageOwners`。创建任务用 `POST /api/tasks`，可传 `stageOwners, assigneeId`。省略 `createdBy` 时取登录成员 | 项目返回 Project，创建任务返回 `{task, run}` |
+| 查看任务 | `GET /api/tasks` 或 `GET /api/tasks/{id}` | 列表和详情的 Task 均含 `createdBy, currentAssigneeId, stageOwners, handoffNote`。详情另含 `assignmentEvents`，最新在前 |
+| 手动转交 | `POST /api/tasks/{id}/assign` 可传 `assigneeId, stageKey, stageOwners, note, setAssignee` | `{task, assignmentEvents}` |
+| 阶段确认、业务验收 | `POST /api/runs/{id}/nodes/{nodeKey}/confirm` 可传 `nextAssigneeId, handoffNote`。验收用 `POST /api/tasks/{id}/accept`，传 `deliveryReceiptId, outcome`，退回时传 `reason` 和可选的 `targetReworkNode` | 确认返回阶段结果，验收返回裁决。操作人取自登录会话。验收及接管省略 `decidedBy`、`takenOverBy` 时填入成员显示名 |
+| 通知列表、已读 | `GET /api/notifications?unreadOnly=true&limit=30`。用 `POST /api/notifications/{id}/read` 标一条，用 `POST /api/notifications/read-all` 标全部 | 查询返回 `{notifications, unreadCount}`，已读操作返回 `{ok:true, unreadCount}`。计数为本人全部未读数 |
+| 实时通知 | 在同源 `GET /api/events` 上监听 `notification.created` | `event.data` 为完整 Notification 的 JSON，按 `id` 去重。实体变更继续监听 `entity.changed` |
+
+成员创建必填 `username, displayName, password`，可填 `email, title, role`。角色值为 `admin` 或 `member`。零账号模式也开放 `POST /api/users`，通过它建首个账号时须显式选择 `admin` 才能继续管理成员。用户名至少 2 个字符，可用英文字母、数字、下划线、点及短横线。密码至少 6 个字符。成员 PATCH 按需传入 `displayName, email, title, role, disabled, password`，其中 `password` 用于重置密码。
+
+阶段键为 `clarify`、`plan`、`implement`、`accept`，值为成员 ID。项目 PATCH 提交整张默认负责人表，传 `{}` 可清空。任务派发中的 `stageOwners` 按键合并，单独提交时保留当前处理人和交接说明。只传非空 `note` 会修改现有说明。显式传 `{"assigneeId":""}` 或 `{"setAssignee":true}` 可清空处理人。派发时带 `stageKey` 会同步设置该阶段负责人。
+
+通知的 `kind` 有 `task_assigned`、`stage_handoff`、`ready_for_accept`、`acceptance_rejected`。前端可用 `taskId` 跳转任务，按 `readAt` 判断已读，通过列表补取断线期间的通知。SSE 按建连时的登录成员订阅，切换账号时关闭原连接并重新订阅。验收通过后，任务的当前处理人和交接说明都返回空字符串。成员、交接历史和通知的完整字段见[协作对象定义](internal/domain/collaboration.go)。
+
+接口错误统一返回 `{error}`。登录失效或密码错误返回 `401`，成员管理权限不足返回 `403`，重复初始化、用户名冲突、禁用或降级最后一位启用的管理员返回 `409`。

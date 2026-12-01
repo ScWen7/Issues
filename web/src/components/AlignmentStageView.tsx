@@ -1,4 +1,4 @@
-import { KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentProps, KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpRight,
@@ -20,6 +20,7 @@ import type {
   AttemptEvent,
   ClarifyDraftPayload,
   DecisionQuestion,
+  HumanGate,
   ExecutionPlan,
   NodeAttempt,
   PlanNodeSpec,
@@ -29,11 +30,12 @@ import type {
   StageKey,
   StageSOP,
   Task,
+  User,
   WorkspaceMode,
 } from '../types'
 import { WorkspaceModePicker } from './WorkspaceModePicker'
+import { MemberSelect } from './MemberSelect'
 import {
-  buildTimelineFromAttemptEvents,
   formatDuration,
   formatModelLabel,
   formatUsage,
@@ -45,6 +47,7 @@ import {
   resolveClarifyMarkdown,
   resolvePlanMarkdown,
 } from '../utils'
+import { useAttemptTimeline } from './useAttemptTimeline'
 import { AgentActivityTimeline } from './AgentActivityTimeline'
 import { MarkdownRenderer } from './MarkdownRenderer'
 
@@ -56,11 +59,14 @@ interface AlignmentStageViewProps {
   stageName?: string
   clarifySkipped?: boolean
   task: Task
+  users: User[]
   run: Run
   project?: Project
   implementTemplates?: StageSOP[]
   attempts: NodeAttempt[]
+  pendingGate?: HumanGate
   liveEvents: AttemptEvent[]
+  onNotify?: (message: string, isError?: boolean) => void
   elapsedSec: number
   isRunning: boolean
   readOnly: boolean
@@ -76,6 +82,8 @@ interface AlignmentStageViewProps {
   onConfirmDraft: (input: {
     nodeKey: 'clarify' | 'plan'
     expectedAttemptId: string
+    nextAssigneeId?: string
+    handoffNote?: string
     confirmedAcIds?: string[]
     addAcs?: { text: string; source?: string; confirmed?: boolean }[]
     addDecisions?: { questionId?: string; prompt: string; answer: string }[]
@@ -144,16 +152,29 @@ function resolveRecommended(q: DecisionQuestion): string {
   )
 }
 
+function AlignmentAttemptTimeline({ attemptId, liveEvents, onNotify, ...props }:
+  Omit<ComponentProps<typeof AgentActivityTimeline>, 'steps'> & {
+    attemptId: string
+    liveEvents: AttemptEvent[]
+    onNotify: AlignmentStageViewProps['onNotify']
+  }) {
+  const steps = useAttemptTimeline(attemptId, liveEvents, props.running, onNotify)
+  return <AgentActivityTimeline {...props} steps={steps} />
+}
+
 export function AlignmentStageView({
   stage,
   stageName: _stageName,
   clarifySkipped = false,
   task,
+  users,
   run,
   project,
   implementTemplates = [],
   attempts,
+  pendingGate,
   liveEvents,
+  onNotify,
   elapsedSec,
   isRunning,
   readOnly,
@@ -171,6 +192,14 @@ export function AlignmentStageView({
   reviewStatus,
   onInspectExtraStep,
 }: AlignmentStageViewProps) {
+  const targetStage = stage === 'clarify' ? 'plan' : 'implement'
+  const presetOwner = task.stageOwners?.[targetStage] || project?.defaultStageOwners?.[targetStage] || ''
+  const [chosenOwner, setChosenOwner] = useState<string>()
+  const [handoffNote, setHandoffNote] = useState('')
+  const [confirmError, setConfirmError] = useState('')
+  const currentOwner = users.find((u) => u.id === task.currentAssigneeId)
+  const presetMember = users.find((u) => u.id === presetOwner)
+  const nextOwner = chosenOwner ?? presetOwner
   const stageAttempts = useMemo(
     () =>
       attempts.filter(
@@ -217,9 +246,10 @@ export function AlignmentStageView({
     : isInvalidFallbackPlanDraft(latestPlanDraft)
 
   const latestQuestions = useMemo<DecisionQuestion[]>(() => {
+    if (pendingGate?.attemptId === latestCompletedAttempt?.id && pendingGate?.questions?.length) return pendingGate.questions
     if (stage === 'clarify') return latestClarifyDraft?.questions ?? []
     return latestPlanDraft?.questions ?? []
-  }, [stage, latestClarifyDraft, latestPlanDraft])
+  }, [stage, latestClarifyDraft, latestPlanDraft, pendingGate, latestCompletedAttempt?.id])
 
   // Interactive decision selections + AC confirmations keyed strictly on latestCompletedAttempt?.id!
   const [selectedAnswers, setSelectedAnswers] = useState<Record<string, string>>({})
@@ -299,15 +329,19 @@ export function AlignmentStageView({
       .map((q, index) => ({
         index,
         question: q,
-        answer: (selectedAnswers[q.id] ?? '').trim(),
+        answer: (selectedAnswers[q.id] ?? q.answer ?? '').trim(),
       }))
       .filter((item) => item.answer.length > 0)
   }, [latestQuestions, selectedAnswers])
 
   const unansweredQuestionsCount = useMemo(
-    () => latestQuestions.filter((q) => !(selectedAnswers[q.id] ?? '').trim()).length,
+    () => latestQuestions.filter((q) => !(selectedAnswers[q.id] ?? q.answer ?? '').trim()).length,
     [latestQuestions, selectedAnswers],
   )
+
+  const unansweredRequiredCount = latestQuestions.filter(
+    (q) => q.required && !(selectedAnswers[q.id] ?? q.answer ?? '').trim(),
+  ).length
 
   const latestACs = latestClarifyDraft?.acs ?? []
   const frozenACConfirmedMap = useMemo(() => {
@@ -435,9 +469,10 @@ export function AlignmentStageView({
     }
   }
 
-  async function handleConfirm(includeSelectedDecisionsAsACs = false) {
-    if (!latestAttempt || confirming || isRunning || readOnly) return
+  async function handleConfirm() {
+    if (!latestAttempt || confirming || isRunning || readOnly || unansweredRequiredCount > 0) return
     setConfirming(true)
+    setConfirmError('')
     try {
       let confirmedAcIds: string[] | undefined
       if (stage === 'clarify' && latestACs.length > 0) {
@@ -447,7 +482,7 @@ export function AlignmentStageView({
           .filter(Boolean)
       }
       const addDecisions =
-        includeSelectedDecisionsAsACs && selectedEntries.length > 0
+        selectedEntries.length > 0
           ? selectedEntries.map((e) => ({
               questionId: e.question.id,
               prompt: e.question.prompt,
@@ -456,6 +491,8 @@ export function AlignmentStageView({
           : undefined
       await onConfirmDraft({
         nodeKey: stage,
+        nextAssigneeId: nextOwner || presetOwner || (handoffNote.trim() ? currentOwner?.id : undefined),
+        handoffNote: handoffNote.trim() || undefined,
         expectedAttemptId: latestAttempt.id,
         confirmedAcIds,
         addDecisions,
@@ -469,6 +506,9 @@ export function AlignmentStageView({
       })
       setSelectedAnswers({})
       setCustomModeByQ({})
+      setHandoffNote('')
+    } catch (err) {
+      setConfirmError(err instanceof Error ? err.message : '阶段确认失败，请重试')
     } finally {
       setConfirming(false)
     }
@@ -502,7 +542,7 @@ export function AlignmentStageView({
   const canSendComposer = Boolean((inputText.trim() || selectedEntries.length > 0) && !sending && !isRunning)
 
   function renderVerticalQuestionOptions(q: DecisionQuestion) {
-    const currentAns = selectedAnswers[q.id] ?? ''
+    const currentAns = selectedAnswers[q.id] ?? q.answer ?? ''
     const hasOptions = (q.options?.length ?? 0) > 0
     const isCustomMode =
       !hasOptions ||
@@ -592,7 +632,7 @@ export function AlignmentStageView({
 
     const versionNum = idx + 1
     const isCollapsedOld = !isActiveLatest && !expandedOldDraftIds[att.id]
-    const questions = (stage === 'clarify' ? cDraft?.questions : pDraft?.questions) ?? []
+    const questions = isActiveLatest ? latestQuestions : (stage === 'clarify' ? cDraft?.questions : pDraft?.questions) ?? []
     const acs = cDraft?.acs ?? []
     const clarifyMd = stage === 'clarify' ? resolveClarifyMarkdown(cDraft, task.businessSymptom) : ''
     const prevClarifyMd =
@@ -890,7 +930,7 @@ export function AlignmentStageView({
 
                 <div className="inline-decision-list">
                   {questions.map((q, qIdx) => {
-                    const ans = (selectedAnswers[q.id] ?? '').trim()
+                    const ans = (selectedAnswers[q.id] ?? q.answer ?? '').trim()
                     return (
                       <div
                         key={q.id}
@@ -908,7 +948,7 @@ export function AlignmentStageView({
                                 已选
                               </span>
                             ) : q.required ? (
-                              <span className="tag warn">建议确认</span>
+                              <span className="tag warn">必答</span>
                             ) : (
                               <span className="tag">可选</span>
                             )}
@@ -1179,7 +1219,7 @@ export function AlignmentStageView({
 
                 <div className="inline-decision-list">
                   {questions.map((q, qIdx) => {
-                    const ans = (selectedAnswers[q.id] ?? '').trim()
+                    const ans = (selectedAnswers[q.id] ?? q.answer ?? '').trim()
                     return (
                       <div key={q.id} className={`decision-q-card ${ans ? 'answered' : ''}`}>
                         <div className="decision-q-head">
@@ -1194,7 +1234,7 @@ export function AlignmentStageView({
                                 已选
                               </span>
                             ) : q.required ? (
-                              <span className="tag warn">建议确认</span>
+                              <span className="tag warn">必答</span>
                             ) : (
                               <span className="tag">可选</span>
                             )}
@@ -1211,8 +1251,23 @@ export function AlignmentStageView({
         )}
 
         {/* ================= INLINE CARD FOOTER CTA (LATEST ROUND ONLY) ================= */}
+        {isActiveLatest && stage === 'clarify' && isStageFrozen && currentOwner && (
+          <div className="frozen-owner"><CheckCircle2 size={14} />已派发给 {currentOwner.displayName}</div>
+        )}
         {isActiveLatest && !readOnly && (
           <div className="inline-draft-foot">
+            {!isInvalidFallback && !isStageFrozen && users.some((user) => !user.disabled) && (
+              <div className="stage-handoff-row">
+                <span>{stage === 'clarify' ? '定稿后派发给' : '批准后派发给'}</span>
+                <MemberSelect label={stage === 'clarify' ? '定稿后派发给' : '批准后派发给'} users={users}
+                  value={nextOwner} onChange={setChosenOwner} placement="top" disabled={confirming || isRunning}
+                  emptyLabel={presetMember ? `沿用预设 · ${presetMember.displayName}` : currentOwner ? `保留当前处理人 · ${currentOwner.displayName}` : '未指派'} />
+                <input className="input" aria-label="交接备注" value={handoffNote} onChange={(e) => setHandoffNote(e.target.value)}
+                  disabled={confirming || isRunning} placeholder="交接备注（可选，例如重点关注边界或接口）" />
+              </div>
+            )}
+            {!isStageFrozen && unansweredRequiredCount > 0 && <p role="status">还有 {unansweredRequiredCount} 项必答决策待回答</p>}
+            {confirmError && <p className="form-error" role="alert">{confirmError}</p>}
             {isInvalidFallback && !isStageFrozen && (
               <div className="inline-foot-bar">
                 <div className="inline-foot-status">需要重新生成一版有效草案后才能继续</div>
@@ -1250,8 +1305,8 @@ export function AlignmentStageView({
                     <button
                       type="button"
                       className="btn secondary sm"
-                      disabled={confirming || isRunning}
-                      onClick={() => void handleConfirm(true)}
+                      disabled={unansweredRequiredCount > 0 || confirming || isRunning}
+                      onClick={() => void handleConfirm()}
                     >
                       <span>{confirming ? '定稿冻结中…' : '附带决策定稿并交接'}</span>
                     </button>
@@ -1276,7 +1331,7 @@ export function AlignmentStageView({
                         : cDraft?.imported
                           ? '外部导入原文尚未拆分验收场景，建议先 AI 清洗一轮或直接冻结'
                           : '暂未列出验收场景'}
-                      {unansweredQuestionsCount > 0 ? ` · ${unansweredQuestionsCount} 项决策未选（不阻断冻结）` : ''}
+                      {unansweredRequiredCount === 0 && unansweredQuestionsCount > 0 ? ` · ${unansweredQuestionsCount} 项决策未选（不阻断冻结）` : ''}
                     </div>
                     <div className="inline-foot-actions">
                       {(cDraft?.imported || cDraft?.fallback_parsed) && (
@@ -1308,8 +1363,8 @@ export function AlignmentStageView({
                       <button
                         type="button"
                         className="btn primary sm"
-                        disabled={confirming || isRunning || Boolean(reviewStatus?.running)}
-                        onClick={() => void handleConfirm(false)}
+                        disabled={unansweredRequiredCount > 0 || confirming || isRunning || Boolean(reviewStatus?.running)}
+                        onClick={() => void handleConfirm()}
                       >
                         <Check size={13} />
                         <span>
@@ -1395,8 +1450,8 @@ export function AlignmentStageView({
                       <button
                         type="button"
                         className="btn secondary sm"
-                        disabled={confirming || isRunning}
-                        onClick={() => void handleConfirm(false)}
+                        disabled={unansweredRequiredCount > 0 || confirming || isRunning}
+                        onClick={() => void handleConfirm()}
                       >
                         <span>{confirming ? '启动中…' : '直接批准当前方案'}</span>
                       </button>
@@ -1471,13 +1526,14 @@ export function AlignmentStageView({
                         type="button"
                         className={showReturnClarify ? 'btn secondary sm' : 'btn primary sm'}
                         disabled={
+                          unansweredRequiredCount > 0 ||
                           showReturnClarify ||
                           confirming ||
                           isRunning ||
                           Boolean(reviewStatus?.running) ||
                           (workspaceMode === 'existing_worktree' && !existingWorktreePath.trim())
                         }
-                        onClick={() => void handleConfirm(false)}
+                        onClick={() => void handleConfirm()}
                       >
                         <Check size={13} />
                         <span>
@@ -1560,8 +1616,6 @@ export function AlignmentStageView({
             {activeAttempts.map((att, idx) => {
               const isTurnRunning = att.status === 'running'
               const isLatestCompleted = att.id === latestCompletedAttempt?.id
-              const attEvents = liveEvents.filter((ev) => ev.attemptId === att.id)
-              const timelineSteps = buildTimelineFromAttemptEvents(attEvents, isTurnRunning)
 
               const cPayload = stage === 'clarify' ? parsedByAttemptId.clarifyMap[att.id] ?? null : null
               const prevAtt = idx > 0 ? activeAttempts[idx - 1] : undefined
@@ -1622,9 +1676,6 @@ export function AlignmentStageView({
                       <span className="align-ai-name">
                         {isImportedTurn ? '外部需求导入' : stage === 'clarify' ? '产品需求助手' : '技术架构助手'}
                       </span>
-                      <span className="tag">
-                        {isImportedTurn ? 'Markdown 原文' : stage === 'clarify' ? '纯业务视角' : '源码只读'}
-                      </span>
                       {att.status === 'failed' ? (
                         <span className="align-ai-ver failed tabular-nums">尝试 #{idx + 1} · 失败</span>
                       ) : (
@@ -1652,8 +1703,10 @@ export function AlignmentStageView({
                     <div className="align-ai-body">
                       {/* Antigravity/Codex progressive disclosure: live thinking & tool timeline ABOVE response/draft */}
                       {!isImportedTurn && (
-                        <AgentActivityTimeline
-                          steps={timelineSteps}
+                        <AlignmentAttemptTimeline
+                          attemptId={att.id}
+                          liveEvents={liveEvents}
+                          onNotify={onNotify}
                           running={isTurnRunning}
                           elapsedSec={isTurnRunning ? elapsedSec : undefined}
                           totalDurationMs={att.durationMs}

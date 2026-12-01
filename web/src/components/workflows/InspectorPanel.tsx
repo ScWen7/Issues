@@ -237,6 +237,15 @@ export function InspectorPanel({
           </div>
         )}
 
+        {step.kind !== 'check' && step.timeoutMinutes !== undefined && step.timeoutMinutes > 0 && (
+          <div className="sop-ro-block">
+            <div className="sop-ro-label">单次尝试超时上限</div>
+            <div>
+              <span className="tag mono">超时上限 {step.timeoutMinutes}m</span>
+            </div>
+          </div>
+        )}
+
         <div className="sop-ro-block">
           <div className="sop-ro-label">失败策略</div>
           <div className="muted" style={{ fontSize: 12.5 }}>
@@ -580,10 +589,10 @@ export function InspectorPanel({
                 <>
                   <div className="sop-binding-block">
                     <label className="field-label" style={{ margin: 0 }}>
-                      执行主体绑定
+                      执行方式
                     </label>
 
-                    <div className="seg-tabs sop-kind-seg" role="group" aria-label="执行主体绑定">
+                    <div className="seg-tabs sop-kind-seg" role="group" aria-label="执行方式">
                       <button
                         type="button"
                         className={`seg-tab sop-kind-seg-btn ${!activeDraftStep.agentId ? 'active' : ''}`}
@@ -593,14 +602,14 @@ export function InspectorPanel({
                           onUpdateStep(activeDraftStep._uid, { agentId: '' })
                         }}
                       >
-                        模型别名槽位
+                        指定模型
                       </button>
                       <button
                         type="button"
                         className={`seg-tab sop-kind-seg-btn ${activeDraftStep.agentId ? 'active' : ''}`}
                         aria-pressed={Boolean(activeDraftStep.agentId)}
                         disabled={agents.length === 0}
-                        title={agents.length === 0 ? '当前项目尚未创建专属 Agent' : undefined}
+                        title={agents.length === 0 ? '暂无专职 Agent，可在「管理 Agent」中创建' : undefined}
                         onClick={() => {
                           setCustomAliasMode(false)
                           const firstAgent = agents[0]?.id || ''
@@ -609,7 +618,7 @@ export function InspectorPanel({
                           })
                         }}
                       >
-                        专属 Agent 角色
+                        专职 Agent
                       </button>
                     </div>
 
@@ -644,7 +653,7 @@ export function InspectorPanel({
                               setCustomAliasMode(true)
                             }}
                           >
-                            输入自定义槽位名
+                            自定义模型别名
                           </button>
                         </div>
                       </div>
@@ -678,6 +687,12 @@ export function InspectorPanel({
                       </div>
                     )}
 
+                    {!activeDraftStep.agentId && (
+                      <div className="sop-field-hint">
+                        团队共用 fast 等模型别名，各自选择本机 CLI 和模型。
+                      </div>
+                    )}
+
                     <div className="sop-related-links">
                       <span className="muted-3">相关设置：</span>
                       <button type="button" className="link-btn" onClick={onOpenAgents}>
@@ -686,15 +701,42 @@ export function InspectorPanel({
                       </button>
                       <span className="muted-3">·</span>
                       <button type="button" className="link-btn" onClick={onOpenProjectAliases}>
-                        <span>项目槽位</span>
+                        <span>项目模型配置</span>
                         <ArrowUpRight size={10} />
                       </button>
                       <span className="muted-3">·</span>
                       <button type="button" className="link-btn" onClick={onOpenPlatformAliases}>
-                        <span>全局映射</span>
+                        <span>全局模型配置</span>
                         <ArrowUpRight size={10} />
                       </button>
                     </div>
+                  </div>
+
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="sop-step-timeout-input">
+                      单次尝试超时上限（分钟，可选）
+                    </label>
+                    <input
+                      id="sop-step-timeout-input"
+                      type="number"
+                      className="input"
+                      min={0}
+                      max={240}
+                      step={1}
+                      placeholder="留空走默认（编码 45 / 其余 20）"
+                      value={activeDraftStep.timeoutMinutes && activeDraftStep.timeoutMinutes > 0 ? activeDraftStep.timeoutMinutes : ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim()
+                        if (!raw) {
+                          onUpdateStep(activeDraftStep._uid, { timeoutMinutes: undefined })
+                          return
+                        }
+                        const parsed = Number(raw)
+                        onUpdateStep(activeDraftStep._uid, {
+                          timeoutMinutes: Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : undefined,
+                        })
+                      }}
+                    />
                   </div>
 
                   <div className="field-group" style={{ marginBottom: 0 }}>

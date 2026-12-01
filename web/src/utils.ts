@@ -28,14 +28,21 @@ import type { PopoverOption } from './components/PopoverSelect'
 
 export type ToneKind = 'neutral' | 'running' | 'warning' | 'success' | 'danger'
 
+export function formatElapsedSeconds(seconds: number): string {
+  const totalSeconds = Math.round(seconds)
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const minutes = Math.floor(totalSeconds / 60)
+  const remainder = totalSeconds % 60
+  if (minutes < 60) return `${minutes}m${remainder}s`
+  return `${Math.floor(minutes / 60)}h${minutes % 60}m${remainder}s`
+}
+
 export function formatDuration(ms?: number): string {
   if (!ms || ms <= 0) return '计算中'
   if (ms < 1000) return `${ms}ms`
-  const sec = ms / 1000
-  if (sec < 60) return `${sec.toFixed(1)}s`
-  const mins = Math.floor(sec / 60)
-  const rem = Math.round(sec % 60)
-  return `${mins}m${rem}s`
+  const seconds = Math.round(ms / 100) / 10
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  return formatElapsedSeconds(ms / 1000)
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -76,6 +83,24 @@ export interface FormattedEventLine {
   label: string
   text: string
   kind: string
+}
+
+const TASK_CONTEXT_SECTION_LABELS = new Map([
+  ['spec', '产品需求'],
+  ['plan', '技术方案'],
+  ['acs', '验收标准'],
+  ['decisions', '已拍板决策'],
+  ['all', '全部上下文'],
+])
+
+const READ_RULE_TOOL = /(?:^|__|[/:])read_rule$/
+
+function formatTaskContextArgs(inputObj: Record<string, unknown> | null): string {
+  const section = typeof inputObj?.section === 'string' ? inputObj.section.trim() : ''
+  const label = TASK_CONTEXT_SECTION_LABELS.get(section) ?? (section || '任务上下文')
+  return Array.isArray(inputObj?.acIds) && inputObj.acIds.length > 0
+    ? `${label} · ${inputObj.acIds.length} 条 AC`
+    : label
 }
 
 export function formatEventLine(ev: AttemptEvent): FormattedEventLine | null {
@@ -127,6 +152,12 @@ export function formatEventLine(ev: AttemptEvent): FormattedEventLine | null {
           const relPath = String(inputObj?.path ?? '').trim() || 'SKILL.md'
           const tgt = slug ? `${slug} · ${relPath}` : relPath
           return { label: '读取平台技能', text: tgt, kind: 'tool_call' }
+        }
+        if (toolName.includes('read_task_context')) {
+          return { label: '查阅任务上下文', text: formatTaskContextArgs(inputObj), kind: 'tool_call' }
+        }
+        if (READ_RULE_TOOL.test(toolName)) {
+          return { label: '查阅平台规范参考', text: String(inputObj?.slug ?? '').trim() || 'RULE.md', kind: 'tool_call' }
         }
         // Extract concise human-readable argument for standard file/shell tools.
         let summary = ''
@@ -259,6 +290,7 @@ export type HarnessEvidenceStatus = 'ok' | 'failed' | 'unknown_rule_compliance' 
 export interface HarnessEvidenceLayer {
   status: HarnessEvidenceStatus
   detail?: string
+  granularity?: string
 }
 
 export interface ExecutionHarnessItem {
@@ -280,6 +312,18 @@ export interface ExecutionHarnessItem {
   prepared?: HarnessEvidenceLayer
   delivered?: HarnessEvidenceLayer
   used?: HarnessEvidenceLayer
+}
+
+export interface PromptBreakdown {
+  rulesChars?: number
+  pinnedSkillsChars?: number
+  skillCatalogChars?: number
+  taskContextChars?: number
+  agentPromptChars?: number
+  stageDisciplineChars?: number
+  reviewEvidenceChars?: number
+  totalChars?: number
+  totalBytes?: number
 }
 
 export interface ExecutionContextDetail {
@@ -318,6 +362,7 @@ export interface ExecutionContextDetail {
   cliTools: string[]
   prompt?: string
   promptChars?: number
+  promptBreakdown?: PromptBreakdown
   promptTruncated?: boolean
   hasPromptTemplate?: boolean
   hasPromptOverride?: boolean
@@ -611,6 +656,22 @@ export function unwrapAndHumanizeTool(rawTool: string, rawInput: unknown): Human
       category: 'knowledge',
       title: '读取平台技能',
       target: slug ? `${slug} · ${relPath}` : relPath,
+      inputDetail: inputObj ? JSON.stringify(inputObj, null, 2) : undefined,
+    }
+  }
+  if (baseName === 'read_task_context') {
+    return {
+      category: 'knowledge',
+      title: '查阅任务上下文',
+      target: formatTaskContextArgs(inputObj),
+      inputDetail: inputObj ? JSON.stringify(inputObj, null, 2) : undefined,
+    }
+  }
+  if (READ_RULE_TOOL.test(toolName)) {
+    return {
+      category: 'knowledge',
+      title: '查阅平台规范参考',
+      target: String(inputObj?.slug ?? '').trim() || 'RULE.md',
       inputDetail: inputObj ? JSON.stringify(inputObj, null, 2) : undefined,
     }
   }
@@ -978,7 +1039,8 @@ export function buildTimelineFromAttemptEvents(
               ? 'not_read'
               : 'ok'
       const layerDetail = typeof incoming.detail === 'string' ? incoming.detail.trim() : undefined
-      target[evidenceLayer] = { status, detail: layerDetail }
+      const granularity = typeof incoming.granularity === 'string' ? incoming.granularity.trim() : undefined
+      target[evidenceLayer] = { status, detail: layerDetail, granularity }
     }
   }
 
@@ -1149,6 +1211,18 @@ export function buildTimelineFromAttemptEvents(
           if (typeof p.hasPromptOverride === 'boolean') detail.hasPromptOverride = p.hasPromptOverride
           if (typeof p.prompt === 'string') detail.prompt = p.prompt
           if (typeof p.promptChars === 'number') detail.promptChars = p.promptChars
+          if (p.promptBreakdown && typeof p.promptBreakdown === 'object') {
+            const raw = p.promptBreakdown as Record<string, unknown>
+            const breakdown: PromptBreakdown = {}
+            for (const key of [
+              'rulesChars', 'pinnedSkillsChars', 'skillCatalogChars', 'taskContextChars',
+              'agentPromptChars', 'stageDisciplineChars', 'reviewEvidenceChars', 'totalChars', 'totalBytes',
+            ] as const) {
+              const value = raw[key]
+              if (typeof value === 'number' && value > 0) breakdown[key] = value
+            }
+            detail.promptBreakdown = breakdown
+          }
           if (typeof p.promptTruncated === 'boolean') detail.promptTruncated = p.promptTruncated
           if (Array.isArray(p.disallowedTools)) {
             detail.disallowedTools = p.disallowedTools.filter(
@@ -2166,36 +2240,36 @@ export function resolveAgentEffectiveSpec(
       spec: legacySpec,
       specLabel: formatSpecLabel(legacySpec, providers),
       ready,
-      statusLabel: ready ? '遗留直连' : 'CLI 未就绪',
-      sourceLabel: 'Agent 遗留直连配置（建议迁移为抽象模型槽位）',
+      statusLabel: ready ? '已就绪' : 'CLI 未就绪',
+      sourceLabel: '此 Agent 直接指定本机 CLI，可改用模型别名',
     }
   }
   if (!alias) {
     return {
       alias: '',
       isLegacyDirect: false,
-      specLabel: '未配置模型类型',
+      specLabel: '未配置',
       ready: false,
-      statusLabel: '未配置',
-      sourceLabel: '尚未选择模型类型/别名槽位',
+      statusLabel: '待配置模型',
+      sourceLabel: '尚未选择模型别名',
     }
   }
   const projSpec = project?.modelAliases?.[alias]
   const globSpec = globalAliases?.aliases?.[alias]
   const effSpec = projSpec?.provider ? projSpec : globSpec
   const sourceLabel = projSpec?.provider
-    ? `来自项目「${project?.name || project?.id}」模型覆写`
+    ? `来自「${project?.name || project?.id}」的项目模型配置`
     : globSpec?.provider
-      ? '来自本机「平台设置 · 全局映射」'
-      : '当前本机尚未配置此槽位映射'
+      ? '来自「平台设置 → 全局模型配置」'
+      : '当前本机尚未配置此模型别名'
 
   if (!effSpec?.provider) {
     return {
       alias,
       isLegacyDirect: false,
-      specLabel: '本机待映射',
+      specLabel: '未配置',
       ready: false,
-      statusLabel: '待映射',
+      statusLabel: '待配置模型',
       sourceLabel,
     }
   }
@@ -2224,7 +2298,7 @@ export function collectAgentAliasUsages(agents: Agent[]): Map<string, Agent[]> {
 }
 
 export function formatSpecLabel(spec: ModelSpec | undefined, providers: ProviderHealth[]): string {
-  if (!spec || !spec.provider) return '未映射'
+  if (!spec || !spec.provider) return '未配置'
   const prov = providers.find((p) => p.provider === spec.provider)
   const pLabel = prov?.label || spec.provider
   const base = spec.model ? `${pLabel} · ${spec.model}` : `${pLabel} · 默认模型`
@@ -2687,4 +2761,21 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     // Fall back to execCommand when clipboard permissions or HTTPS context are unavailable.
   }
   return legacyCopyToClipboard(text)
+}
+
+export function resolveSteerTargetStep(
+  steps: StepProgress[],
+  liveStepKey?: string,
+): StepProgress | undefined {
+  const key = liveStepKey?.trim()
+  if (key) {
+    const idx = steps.findIndex((s) => s.key === key)
+    if (idx >= 0) {
+      if (steps[idx].kind === 'agent') return steps[idx]
+      for (let i = idx - 1; i >= 0; i--) {
+        if (steps[i].kind === 'agent') return steps[i]
+      }
+    }
+  }
+  return steps.find((s) => s.kind === 'agent')
 }

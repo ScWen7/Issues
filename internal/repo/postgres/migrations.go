@@ -161,6 +161,7 @@ CREATE TABLE IF NOT EXISTS attempt_events (
 );
 CREATE INDEX IF NOT EXISTS idx_attempt_events_attempt_seq ON attempt_events(attempt_id, seq);
 CREATE INDEX IF NOT EXISTS idx_attempt_events_run_seq ON attempt_events(run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_attempt_events_run_position ON attempt_events(run_id, created_at, seq, id);
 
 CREATE TABLE IF NOT EXISTS human_gates (
 	id TEXT PRIMARY KEY,
@@ -470,7 +471,70 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_access_run ON knowledge_access_logs(run
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS human_takeover_json JSONB NOT NULL DEFAULT 'null';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_mode TEXT NOT NULL DEFAULT '';
 
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_stage_owners_json JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS current_assignee_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stage_owners_json JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS handoff_note TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS users (
+ id TEXT PRIMARY KEY,
+ username TEXT NOT NULL UNIQUE,
+ display_name TEXT NOT NULL DEFAULT '',
+ email TEXT NOT NULL DEFAULT '',
+ role TEXT NOT NULL DEFAULT 'member',
+ title TEXT NOT NULL DEFAULT '',
+ disabled BOOLEAN NOT NULL DEFAULT FALSE,
+ password_hash TEXT NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL,
+ updated_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+ token_hash TEXT PRIMARY KEY,
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ expires_at TIMESTAMPTZ NOT NULL,
+ created_at TIMESTAMPTZ NOT NULL,
+ last_seen_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS task_assignment_events (
+ id TEXT PRIMARY KEY,
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ project_id TEXT NOT NULL DEFAULT '',
+ stage_key TEXT NOT NULL DEFAULT '',
+ from_assignee_id TEXT NOT NULL DEFAULT '',
+ to_assignee_id TEXT NOT NULL DEFAULT '',
+ assigned_by_id TEXT NOT NULL DEFAULT '',
+ reason TEXT NOT NULL DEFAULT 'manual',
+ note TEXT NOT NULL DEFAULT '',
+ created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_assignment_events_task ON task_assignment_events(task_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS notifications (
+ id TEXT PRIMARY KEY,
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL DEFAULT '',
+ project_id TEXT NOT NULL DEFAULT '',
+ kind TEXT NOT NULL,
+ title TEXT NOT NULL,
+ body TEXT NOT NULL DEFAULT '',
+ actor_id TEXT NOT NULL DEFAULT '',
+ read_at TIMESTAMPTZ,
+ created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id) WHERE read_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS idx_knowledge_items_trgm ON knowledge_items USING gin ((title || ' ' || content) public.gin_trgm_ops);
+ALTER TABLE stage_plan_nodes ADD COLUMN IF NOT EXISTS source_plan_node_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS decided_by_user_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS confirmed_ac_ids_json JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS confirmed_manual_items_json JSONB NOT NULL DEFAULT '[]';
+
 `
 
 // ConnectDatabase opens the target, creating it through the maintenance database on first use.

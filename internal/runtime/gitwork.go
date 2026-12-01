@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,9 +58,11 @@ func FormatSnapshotShort(token string) string {
 // SnapshotWorkspace computes HEAD, branch, and a temporary-index tree OID covering
 // tracked files and untracked non-ignored files without mutating the repository index.
 func SnapshotWorkspace(ctx context.Context, dir string) (WorkspaceSnapshot, error) {
-	if _, err := gitRun(ctx, dir, nil, "rev-parse", "--git-dir"); err != nil {
+	root, err := gitRun(ctx, dir, nil, "rev-parse", "--show-toplevel")
+	if err != nil {
 		return WorkspaceSnapshot{IsGitRepo: false}, nil
 	}
+	dir = strings.TrimSuffix(root, "\n")
 
 	headOut, err := gitRun(ctx, dir, nil, "rev-parse", "HEAD")
 	if err != nil {
@@ -90,8 +93,19 @@ func SnapshotWorkspace(ctx context.Context, dir string) (WorkspaceSnapshot, erro
 	if _, err := gitRun(ctx, dir, env, "read-tree", "HEAD"); err != nil {
 		return WorkspaceSnapshot{}, fmt.Errorf("read-tree HEAD: %w", err)
 	}
-	if _, err := gitRun(ctx, dir, env, "add", "-A", "--", ":(top)", ":(top,glob,exclude).tmp/agentplatform*", ":(top,glob,exclude).tmp/agentplatform*/**"); err != nil {
-		return WorkspaceSnapshot{}, fmt.Errorf("stage temp index: %w", err)
+	paths := []string{":(top)", ":(top,glob,exclude).tmp/agentplatform*", ":(top,glob,exclude).tmp/agentplatform*/**"}
+	if _, err := gitRun(ctx, dir, env, append([]string{"add", "-u", "--"}, paths...)...); err != nil {
+		return WorkspaceSnapshot{}, fmt.Errorf("stage tracked files in temp index: %w", err)
+	}
+	// Let Git apply its ignore rules before passing explicit untracked paths to git add.
+	untracked, err := gitRun(ctx, dir, env, append([]string{"ls-files", "--others", "--exclude-standard", "-z", "--"}, paths...)...)
+	if err != nil {
+		return WorkspaceSnapshot{}, fmt.Errorf("list untracked files for temp index: %w", err)
+	}
+	if untracked != "" {
+		if _, err := gitRunWithInput(ctx, dir, env, strings.NewReader(untracked), "--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
+			return WorkspaceSnapshot{}, fmt.Errorf("stage untracked files in temp index: %w", err)
+		}
 	}
 	treeOut, err := gitRun(ctx, dir, env, "write-tree")
 	if err != nil {
@@ -526,8 +540,13 @@ func parseGitWorktreePorcelain(raw string) []GitWorktreeInfo {
 }
 
 func gitRun(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	return gitRunWithInput(ctx, dir, env, nil, args...)
+}
+
+func gitRunWithInput(ctx context.Context, dir string, env []string, stdin io.Reader, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.Stdin = stdin
 	if env != nil {
 		cmd.Env = env
 	}

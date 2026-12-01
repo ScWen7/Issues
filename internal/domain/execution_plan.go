@@ -33,6 +33,9 @@ func (s PlanNodeStatus) IsTerminal() bool {
 	}
 }
 
+// ExecutionPlanSchemaVersion is the format version of an execution plan.
+const ExecutionPlanSchemaVersion = 1
+
 // ExecutionPlan is the structured work-package DAG emitted by the plan stage and frozen
 // onto the implement StageActivation upon human confirmation.
 type ExecutionPlan struct {
@@ -112,27 +115,28 @@ type NodePassRecord struct {
 // StagePlanNode is the persisted runtime instance of a work package, checkpoint, forEach child,
 // or automatic _final_gate inside an implement StageActivation.
 type StagePlanNode struct {
-	ID              string           `json:"id"`
-	ActivationID    string           `json:"activationId"`
-	RunID           string           `json:"runId"`
-	StageKey        StageKey         `json:"stageKey"`
-	NodeKey         string           `json:"nodeKey"`
-	ParentNodeKey   string           `json:"parentNodeKey,omitempty"`
-	ItemIndex       int              `json:"itemIndex,omitempty"`
-	ItemKey         string           `json:"itemKey,omitempty"`
-	ItemPayloadJSON string           `json:"itemPayloadJson,omitempty"`
-	Spec            PlanNodeSpec     `json:"spec"`
-	BatchIndex      int              `json:"batchIndex"`
-	Status          PlanNodeStatus   `json:"status"`
-	PassCount       int              `json:"passCount"`
-	PassHistory     []NodePassRecord `json:"passHistory,omitempty"`
-	OutputJSON      string           `json:"outputJson,omitempty"`
-	HumanSignalJSON string           `json:"humanSignalJson,omitempty"`
-	ErrorMessage    string           `json:"errorMessage,omitempty"`
-	StartedAt       *time.Time       `json:"startedAt,omitempty"`
-	FinishedAt      *time.Time       `json:"finishedAt,omitempty"`
-	CreatedAt       time.Time        `json:"createdAt"`
-	UpdatedAt       time.Time        `json:"updatedAt"`
+	SourcePlanNodeID string           `json:"sourcePlanNodeId,omitempty"`
+	ID               string           `json:"id"`
+	ActivationID     string           `json:"activationId"`
+	RunID            string           `json:"runId"`
+	StageKey         StageKey         `json:"stageKey"`
+	NodeKey          string           `json:"nodeKey"`
+	ParentNodeKey    string           `json:"parentNodeKey,omitempty"`
+	ItemIndex        int              `json:"itemIndex,omitempty"`
+	ItemKey          string           `json:"itemKey,omitempty"`
+	ItemPayloadJSON  string           `json:"itemPayloadJson,omitempty"`
+	Spec             PlanNodeSpec     `json:"spec"`
+	BatchIndex       int              `json:"batchIndex"`
+	Status           PlanNodeStatus   `json:"status"`
+	PassCount        int              `json:"passCount"`
+	PassHistory      []NodePassRecord `json:"passHistory,omitempty"`
+	OutputJSON       string           `json:"outputJson,omitempty"`
+	HumanSignalJSON  string           `json:"humanSignalJson,omitempty"`
+	ErrorMessage     string           `json:"errorMessage,omitempty"`
+	StartedAt        *time.Time       `json:"startedAt,omitempty"`
+	FinishedAt       *time.Time       `json:"finishedAt,omitempty"`
+	CreatedAt        time.Time        `json:"createdAt"`
+	UpdatedAt        time.Time        `json:"updatedAt"`
 }
 
 // PlanNodeProgress projects one StagePlanNode plus its L2 steps for frontend consumption.

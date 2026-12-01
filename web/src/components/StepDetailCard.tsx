@@ -68,9 +68,13 @@ interface StepDetailCardProps {
   downstreamStepNames: string[]
   aliases: string[]
   isRunRunning: boolean
+  canRetryWhileRunning?: boolean
+  frozenCheckCommands?: string[]
+  latestCheckCommands?: string[]
   isTakeover?: boolean
   elapsedSec: number
   changedFileCount: number
+  compactHeader?: boolean
   onOpenDiff: () => void
   onStartStage?: () => Promise<void>
   onNavigateStep?: (stepKey: string) => void
@@ -82,6 +86,7 @@ interface StepDetailCardProps {
     cascade: boolean
     modelAlias?: string
     promptOverride?: string
+    latestCheckCommands?: string[]
   }) => Promise<void>
   onWaiveStep?: (input: {
     stageKey: StageKey
@@ -121,9 +126,13 @@ export function StepDetailCard({
   downstreamStepNames,
   aliases,
   isRunRunning,
+  canRetryWhileRunning = false,
+  frozenCheckCommands,
+  latestCheckCommands,
   isTakeover = false,
   elapsedSec,
   changedFileCount,
+  compactHeader = false,
   onOpenDiff,
   onStartStage,
   onNavigateStep,
@@ -238,7 +247,7 @@ export function StepDetailCard({
   )
 
   useEffect(() => {
-    if (isRunRunning || isStepRunning) {
+    if (isStepRunning) {
       setPendingStart(null)
       setStartStalled(false)
       return
@@ -254,7 +263,7 @@ export function StepDetailCard({
       setStartStalled(true)
     }, 8000)
     return () => window.clearTimeout(timer)
-  }, [pendingStart, isRunRunning, isStepRunning, stepsSignature])
+  }, [pendingStart, isStepRunning, stepsSignature])
 
   const prevRunningRef = useRef(isStepRunning)
   useEffect(() => {
@@ -293,6 +302,22 @@ export function StepDetailCard({
     !(isLatestAttemptSelected && step.stale) &&
     effectiveStatus === 'waiting_human'
   const isActionableBlocked = isBlockedOrFailed || isWaitingHuman
+  const canRetryDuringRun = canRetryWhileRunning && isBlockedOrFailed && isLatestAttemptSelected
+  const currentStageCheckCommands =
+    frozenCheckCommands ?? checkReport?.commandResults?.map((result) => result.command)
+  const hasUpdatedCheckCommands =
+    stage.key === 'implement' &&
+    planNode?.kind === 'sub_sop' &&
+    !planNode.parentNodeKey &&
+    !planNode.isForEachParent &&
+    !planNode.isFinalGate &&
+    !planNode.maxIterations &&
+    step.kind === 'check' &&
+    isBlockedOrFailed &&
+    isLatestAttemptSelected &&
+    Boolean(latestCheckCommands?.length) &&
+    Boolean(currentStageCheckCommands?.length) &&
+    JSON.stringify(currentStageCheckCommands) !== JSON.stringify(latestCheckCommands)
   const hasDownstream = downstreamStepNames.length > 0
   const isWaivedAttempt =
     !isStepRunning &&
@@ -410,9 +435,10 @@ export function StepDetailCard({
     cascade: boolean
     alias?: string
     prompt?: string
+    latestCheckCommands?: string[]
     label: string
   }) {
-    if (busyAction || pendingStart || isRunRunning || forEachChildBlocked) return
+    if (busyAction || pendingStart || (isRunRunning && (!canRetryDuringRun || !input.cascade)) || forEachChildBlocked) return
     const baselineSignature = stepsSignatureRef.current
     setActionError(null)
     setStartStalled(false)
@@ -426,6 +452,7 @@ export function StepDetailCard({
         cascade: input.cascade,
         modelAlias: input.alias || undefined,
         promptOverride: input.prompt?.trim() || undefined,
+        latestCheckCommands: input.latestCheckCommands,
       })
       setComposerOpen(false)
       if (stepsSignatureRef.current === baselineSignature) {
@@ -527,7 +554,7 @@ export function StepDetailCard({
       ? '工作区确定性检查命令'
       : modelAliasText && resolvedText
         ? `${modelAliasText} → ${resolvedText}`
-        : resolvedText || (modelAliasText ? `槽位：${modelAliasText}` : '默认模型配置')
+        : resolvedText || (modelAliasText ? `模型：${modelAliasText}` : '默认模型配置')
 
   const usageText = displayedAttempt ? formatUsage(displayedAttempt) : undefined
   const showUsage = Boolean(usageText && !usageText.includes('未知'))
@@ -550,88 +577,173 @@ export function StepDetailCard({
   )
 
   return (
-    <section className={`step-detail-card ${isStepRunning ? 'is-running' : ''}`}>
+    <section className={`step-detail-card ${isStepRunning ? 'is-running' : ''} ${compactHeader ? 'is-compact-head' : ''}`}>
       {/* Header */}
-      <div className="step-detail-head">
-        <div className="step-detail-title-wrap">
-          <div className="step-detail-title-row">
-            <span className={`sop-card-icon sm kind-${step.kind}`}>
-              {step.kind === 'check' ? (
-                <Terminal size={13} />
-              ) : step.kind === 'review' ? (
-                <ShieldCheck size={13} />
-              ) : (
-                <Bot size={13} />
-              )}
-            </span>
-            <h2 className="step-detail-title">{step.name}</h2>
-            <span className="tag">{stepKindLabel(step.kind)}</span>
-            <span
-              className={`pill ${
-                isWaitingRerun
-                  ? 'neutral'
-                  : isEffectiveStale
-                    ? 'warning'
-                    : isWaivedAttempt
-                      ? 'warning'
-                      : statusInfo.tone
-              }`}
-            >
-              {isStepRunning && <span className="status-halo step-head-halo" />}
-              <span>
-                {isWaitingRerun
-                  ? '待重新执行'
-                  : isEffectiveStale
-                    ? '已过期'
-                    : isWaivedAttempt
-                      ? '人工放行'
-                      : statusInfo.label}
-              </span>
-            </span>
-          </div>
-
-          <div className="step-detail-meta">
-            <span>{modelLine}</span>
-            {durationText && (
-              <>
-                <span className="meta-dot">·</span>
-                <span className="tabular-nums">{durationText}</span>
-              </>
-            )}
-            {attemptsForStep.length > 0 && (
-              <>
-                <span className="meta-dot">·</span>
-                <span className="tabular-nums">
-                  尝试 {displayedAttemptIndex}/{attemptsForStep.length}
+      {compactHeader ? (
+        <div className="step-compact-bar">
+          {isStepRunning ? (
+            <>
+              <div className="step-compact-left">
+                <span className="status-halo step-live-halo" aria-hidden="true" />
+                <span className="step-compact-live-label" title={liveSummary.label}>
+                  {liveSummary.label}
                 </span>
-              </>
-            )}
-            {showUsage && (
-              <>
-                <span className="meta-dot">·</span>
-                <span className="tabular-nums">{usageText}</span>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="step-detail-head-actions">
-          {attemptsForStep.length > 1 && (
-            <div className="attempt-pills" title="切换查看历史尝试记录">
-              {attemptsForStep.map((a, idx) => (
-                <button
-                  key={a.id}
-                  type="button"
-                  className={`attempt-pill-btn tabular-nums ${(displayedAttempt?.id ?? '') === a.id ? 'active' : ''}`}
-                  onClick={() => onSelectAttempt(a.id === latestAttemptId ? null : a.id)}
-                >
-                  #{idx + 1}
-                </button>
-              ))}
-            </div>
+              </div>
+              <div className="step-compact-right">
+                {liveSummary.meta && (
+                  <>
+                    <span className="step-compact-meta tabular-nums">{liveSummary.meta}</span>
+                    <span className="meta-dot">·</span>
+                  </>
+                )}
+                <span className="step-compact-model" title={modelLine}>
+                  {modelLine}
+                </span>
+                {attemptsForStep.length > 1 && (
+                  <div className="attempt-pills" title="切换查看历史尝试记录">
+                    {attemptsForStep.map((a, idx) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`attempt-pill-btn tabular-nums ${(displayedAttempt?.id ?? '') === a.id ? 'active' : ''}`}
+                        onClick={() => onSelectAttempt(a.id === latestAttemptId ? null : a.id)}
+                      >
+                        #{idx + 1}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="step-compact-left">
+                <span className="step-compact-model" title={modelLine}>
+                  {modelLine}
+                </span>
+                {durationText && (
+                  <>
+                    <span className="meta-dot">·</span>
+                    <span className="step-compact-meta tabular-nums">{durationText}</span>
+                  </>
+                )}
+                {showUsage && (
+                  <>
+                    <span className="meta-dot">·</span>
+                    <span className="step-compact-meta tabular-nums">{usageText}</span>
+                  </>
+                )}
+                {(isWaitingRerun || isEffectiveStale || isWaivedAttempt) && (
+                  <span className={`pill ${isWaitingRerun ? 'neutral' : 'warning'}`}>
+                    {isWaitingRerun ? '待重新执行' : isEffectiveStale ? '已过期' : '人工放行'}
+                  </span>
+                )}
+              </div>
+              <div className="step-compact-right">
+                {attemptsForStep.length > 1 ? (
+                  <div className="attempt-pills" title="切换查看历史尝试记录">
+                    {attemptsForStep.map((a, idx) => (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`attempt-pill-btn tabular-nums ${(displayedAttempt?.id ?? '') === a.id ? 'active' : ''}`}
+                        onClick={() => onSelectAttempt(a.id === latestAttemptId ? null : a.id)}
+                      >
+                        #{idx + 1}
+                      </button>
+                    ))}
+                  </div>
+                ) : attemptsForStep.length > 0 ? (
+                  <span className="step-compact-meta tabular-nums">
+                    尝试 {displayedAttemptIndex}/{attemptsForStep.length}
+                  </span>
+                ) : null}
+              </div>
+            </>
           )}
         </div>
-      </div>
+      ) : (
+        <div className="step-detail-head">
+          <div className="step-detail-title-wrap">
+            <div className="step-detail-title-row">
+              <span className={`sop-card-icon sm kind-${step.kind}`}>
+                {step.kind === 'check' ? (
+                  <Terminal size={13} />
+                ) : step.kind === 'review' ? (
+                  <ShieldCheck size={13} />
+                ) : (
+                  <Bot size={13} />
+                )}
+              </span>
+              <h2 className="step-detail-title">{step.name}</h2>
+              <span className="tag">{stepKindLabel(step.kind)}</span>
+              <span
+                className={`pill ${
+                  isWaitingRerun
+                    ? 'neutral'
+                    : isEffectiveStale
+                      ? 'warning'
+                      : isWaivedAttempt
+                        ? 'warning'
+                        : statusInfo.tone
+                }`}
+              >
+                {isStepRunning && <span className="status-halo step-head-halo" />}
+                <span>
+                  {isWaitingRerun
+                    ? '待重新执行'
+                    : isEffectiveStale
+                      ? '已过期'
+                      : isWaivedAttempt
+                        ? '人工放行'
+                        : statusInfo.label}
+                </span>
+              </span>
+            </div>
+
+            <div className="step-detail-meta">
+              <span>{modelLine}</span>
+              {durationText && (
+                <>
+                  <span className="meta-dot">·</span>
+                  <span className="tabular-nums">{durationText}</span>
+                </>
+              )}
+              {attemptsForStep.length > 0 && (
+                <>
+                  <span className="meta-dot">·</span>
+                  <span className="tabular-nums">
+                    尝试 {displayedAttemptIndex}/{attemptsForStep.length}
+                  </span>
+                </>
+              )}
+              {showUsage && (
+                <>
+                  <span className="meta-dot">·</span>
+                  <span className="tabular-nums">{usageText}</span>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="step-detail-head-actions">
+            {attemptsForStep.length > 1 && (
+              <div className="attempt-pills" title="切换查看历史尝试记录">
+                {attemptsForStep.map((a, idx) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    className={`attempt-pill-btn tabular-nums ${(displayedAttempt?.id ?? '') === a.id ? 'active' : ''}`}
+                    onClick={() => onSelectAttempt(a.id === latestAttemptId ? null : a.id)}
+                  >
+                    #{idx + 1}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Historical Attempt Viewing Banner */}
       {!isLatestAttemptSelected && (
@@ -699,15 +811,17 @@ export function StepDetailCard({
 
         {isStepRunning ? (
           <div className="step-stage-live">
-            <div className="step-live-action-bar">
-              <span className="status-halo step-live-halo" aria-hidden="true" />
-              <span className="step-live-label" title={liveSummary.label}>
-                {liveSummary.label}
-              </span>
-              {liveSummary.meta && (
-                <span className="step-live-meta tabular-nums">{liveSummary.meta}</span>
-              )}
-            </div>
+            {!compactHeader && (
+              <div className="step-live-action-bar">
+                <span className="status-halo step-live-halo" aria-hidden="true" />
+                <span className="step-live-label" title={liveSummary.label}>
+                  {liveSummary.label}
+                </span>
+                {liveSummary.meta && (
+                  <span className="step-live-meta tabular-nums">{liveSummary.meta}</span>
+                )}
+              </div>
+            )}
 
             {step.kind === 'check' && timelineSteps.length === 0 ? (
               <div className="step-check-running-card">
@@ -1142,11 +1256,34 @@ export function StepDetailCard({
       </div>
 
       {/* Sticky Footer Actions: unified minimal surface */}
-      {!isRunRunning &&
+      {(!isRunRunning || canRetryDuringRun) &&
         !isTakeover &&
         isLatestAttemptSelected &&
         (step.attemptCount > 0 || (stage.status === 'pending' && Boolean(onStartStage))) && (
           <div className="step-detail-footer-wrap">
+            {hasUpdatedCheckCommands && (
+              <div className="step-command-update">
+                <strong>构建命令已更新</strong>
+                <span>本阶段命令（重新检查）</span>
+                <pre>{currentStageCheckCommands?.join('\n')}</pre>
+                <span>最新命令</span>
+                <pre>{latestCheckCommands?.join('\n')}</pre>
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  disabled={isSubmitting}
+                  onClick={() => void runRetry({
+                    stepKey: step.key,
+                    stepName: step.name,
+                    cascade: true,
+                    latestCheckCommands,
+                    label: 'latest_check',
+                  })}
+                >
+                  {activeSubmitLabel === 'latest_check' ? '正在启动…' : '按最新命令重新检查'}
+                </button>
+              </div>
+            )}
             {actionError && (
               <div className="step-inline-notice danger" role="alert">
                 <AlertCircle size={14} />
@@ -1169,7 +1306,7 @@ export function StepDetailCard({
               </div>
             )}
 
-            {showMultiRoundAlert && !waiveOpen && (
+            {!isRunRunning && showMultiRoundAlert && !waiveOpen && (
               <div className="step-inline-notice warn">
                 <AlertTriangle size={14} />
                 <span>
@@ -1190,7 +1327,50 @@ export function StepDetailCard({
               </div>
             )}
 
-            {waiveOpen ? (
+            {isRunRunning ? (
+              <div className="step-detail-footer">
+                <div className="step-detail-footer-left">
+                  {canFixUpstream && precedingAgentStep && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={isSubmitting}
+                      onClick={() => void runRetry({
+                        stepKey: precedingAgentStep.key,
+                        stepName: precedingAgentStep.name,
+                        cascade: true,
+                        label: 'fix_upstream',
+                      })}
+                    >
+                      {activeSubmitLabel === 'fix_upstream'
+                        ? '正在提交…'
+                        : step.kind === 'review'
+                          ? `按审查意见修复「${precedingAgentStep.name}」`
+                          : `带报告修复「${precedingAgentStep.name}」`}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn secondary sm"
+                    disabled={isSubmitting}
+                    onClick={() => void runRetry({
+                      stepKey: step.key,
+                      stepName: step.name,
+                      cascade: true,
+                      label: 'retry_cascade',
+                    })}
+                  >
+                    {activeSubmitLabel === 'retry_cascade'
+                      ? '正在提交…'
+                      : step.kind === 'check'
+                        ? '重新检查'
+                        : step.kind === 'review'
+                          ? '重新审查'
+                          : `重试「${step.name}」`}
+                  </button>
+                </div>
+              </div>
+            ) : waiveOpen ? (
               <div className="step-retry-composer">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                   <strong style={{ fontSize: 13 }}>人工仲裁处理</strong>
@@ -1615,7 +1795,7 @@ export function StepDetailCard({
                   {activeTargetStep.kind !== 'check' && (
                     <div style={{ minWidth: 200 }}>
                       <label className="field-label" style={{ marginTop: 0 }}>
-                        临时切换模型槽位
+                        临时切换模型
                       </label>
                       <PopoverSelect
                         value={modelAlias}

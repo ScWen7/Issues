@@ -4,6 +4,7 @@ import { Check, ChevronDown, Search } from 'lucide-react'
 export interface PopoverOption {
   value: string
   label: string
+  icon?: ReactNode
   description?: string
   meta?: string
   group?: string
@@ -12,6 +13,7 @@ export interface PopoverOption {
 }
 
 interface Props {
+  ariaLabel?: string
   value: string
   options: PopoverOption[]
   onChange: (value: string) => void
@@ -27,10 +29,13 @@ interface Props {
   menuLayout?: 'inline' | 'stacked'
   className?: string
   disabled?: boolean
+  triggerDot?: 'ok' | 'warn' | 'off'
   footerAction?: { label: string; onClick: () => void }
+  footerActions?: { label: string; onClick: () => void }[]
 }
 
 export function PopoverSelect({
+  ariaLabel,
   value,
   options,
   onChange,
@@ -46,7 +51,9 @@ export function PopoverSelect({
   menuLayout = 'inline',
   className = '',
   disabled = false,
+  triggerDot,
   footerAction,
+  footerActions,
 }: Props) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -108,6 +115,8 @@ export function PopoverSelect({
     setOpen((v) => !v)
   }
 
+  const allFooterActions = footerActions ?? (footerAction ? [footerAction] : [])
+
   return (
     <div
       ref={rootRef}
@@ -116,10 +125,19 @@ export function PopoverSelect({
       <button
         type="button"
         className="pop-select-trigger"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
         disabled={disabled}
         onClick={handleToggleOpen}
       >
-        {icon && <span className="pop-select-icon">{icon}</span>}
+        {(selected?.icon || icon) && <span className="pop-select-icon">{selected?.icon || icon}</span>}
+        {triggerDot && (
+          <span
+            className={`status-dot ${triggerDot === 'ok' ? 'ok' : triggerDot === 'warn' ? 'warn' : ''}`}
+            aria-hidden="true"
+          />
+        )}
         <span className="pop-select-label">{selected?.label ?? (value || placeholder)}</span>
         {variant !== 'ghost' && menuLayout !== 'stacked' && selected?.meta && (
           <span className="pop-select-meta">{selected.meta}</span>
@@ -128,7 +146,11 @@ export function PopoverSelect({
       </button>
 
       {open && (
-        <div className={`pop-select-menu align-${align} place-${resolvedPlacement} layout-${menuLayout}`}>
+        <div
+          className={`pop-select-menu align-${align} place-${resolvedPlacement} layout-${menuLayout}`}
+          role="listbox"
+          aria-label={ariaLabel || placeholder}
+        >
           {searchable && (
             <div className="pop-select-search">
               <Search size={12} />
@@ -155,6 +177,8 @@ export function PopoverSelect({
                     <button
                       key={opt.value}
                       type="button"
+                      role="option"
+                      aria-selected={isActive}
                       disabled={opt.disabled}
                       className={`pop-select-item ${isActive ? 'active' : ''}`}
                       onClick={() => {
@@ -162,6 +186,7 @@ export function PopoverSelect({
                         setOpen(false)
                       }}
                     >
+                      {opt.icon}
                       {opt.dot && (
                         <span
                           className={`status-dot ${opt.dot === 'ok' ? 'ok' : opt.dot === 'warn' ? 'warn' : ''}`}
@@ -189,18 +214,21 @@ export function PopoverSelect({
             ))
           )}
 
-          {footerAction && (
+          {allFooterActions.length > 0 && (
             <div className="pop-select-footer">
-              <button
-                type="button"
-                className="pop-select-footer-btn"
-                onClick={() => {
-                  setOpen(false)
-                  footerAction.onClick()
-                }}
-              >
-                {footerAction.label}
-              </button>
+              {allFooterActions.map((act) => (
+                <button
+                  key={act.label}
+                  type="button"
+                  className="pop-select-footer-btn"
+                  onClick={() => {
+                    setOpen(false)
+                    act.onClick()
+                  }}
+                >
+                  {act.label}
+                </button>
+              ))}
             </div>
           )}
         </div>

@@ -2,19 +2,61 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
+var (
+	ErrAttemptIdleTimeout = errors.New("attempt idle timeout")
+	ErrAttemptWallTimeout = errors.New("attempt wall-clock timeout")
+)
+
+const (
+	DefaultAttemptIdleTimeout     = 6 * time.Minute
+	DefaultAttemptToolIdleTimeout = 15 * time.Minute
+)
+
+func formatCLITimeoutMessage(provider string, d time.Duration) string {
+	if d <= 0 {
+		return fmt.Sprintf("%s timed out (context deadline exceeded)", provider)
+	}
+	return fmt.Sprintf("%s timed out after %s", provider, timeoutDisplayDuration(d))
+}
+
+func timeoutDisplayDuration(d time.Duration) time.Duration {
+	if rounded := d.Round(time.Second); rounded > 0 {
+		return rounded
+	}
+	return d
+}
+
+func isAttemptProgressMessage(msg BackendMessage) bool {
+	switch msg.Type {
+	case "tool-use", "tool-result":
+		return true
+	case "text", "thinking":
+		return strings.TrimSpace(msg.Content) != ""
+	case "status":
+		return msg.Status == "tool_in_progress" && msg.CallID != ""
+	default:
+		return false
+	}
+}
+
 // BackendExecOptions is the ultra-thin execution contract decoupled from any specific vendor package.
 type BackendExecOptions struct {
+	ReadOnly        bool
+	NoCodeAccess    bool
 	Cwd             string
 	Model           string
 	ThinkingLevel   string
@@ -96,6 +138,35 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		return ExecuteResult{}, fmt.Errorf("agent backend is nil")
 	}
 
+	attemptCtx := ctx
+	if req.AttemptTimeout > 0 {
+		var cancelAttempt context.CancelFunc
+		attemptCtx, cancelAttempt = context.WithTimeoutCause(ctx, req.AttemptTimeout, ErrAttemptWallTimeout)
+		defer cancelAttempt()
+	}
+	classifyAttemptError := func(parentCtx, attemptCtx, turnCtx context.Context, fallbackErr error) error {
+		if cause := context.Cause(turnCtx); errors.Is(cause, ErrAttemptIdleTimeout) {
+			return cause
+		}
+		if errors.Is(context.Cause(attemptCtx), ErrAttemptWallTimeout) {
+			return fmt.Errorf("超过单次尝试上限 %s: %w", timeoutDisplayDuration(req.AttemptTimeout), errors.Join(ErrAttemptWallTimeout, context.DeadlineExceeded))
+		}
+		if parentCtx.Err() != nil {
+			return parentCtx.Err()
+		}
+		return fallbackErr
+	}
+
+	idleLimit := req.IdleTimeout
+	if idleLimit <= 0 {
+		idleLimit = DefaultAttemptIdleTimeout
+	}
+	toolIdleLimit := req.ToolIdleTimeout
+	if toolIdleLimit <= 0 {
+		toolIdleLimit = DefaultAttemptToolIdleTimeout
+	}
+	toolIdleLimit = max(toolIdleLimit, idleLimit)
+
 	tmpBase := safeTempDir()
 	tmpDir, err := os.MkdirTemp(tmpBase, "agentplatform-attempt-*")
 	if err != nil {
@@ -103,16 +174,8 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	var (
-		gateOutPath          string
-		planCatalogPath      string
-		reviewContextPath    string
-		skillsCatalogPath    string
-		skillsReceiptPath    string
-		knowledgeCatalogPath string
-		knowledgeReceiptPath string
-		mcpConfig            json.RawMessage
-	)
+	gateConfig := gateMCPConfigOptions{Tool: req.GateTool, ProjectID: req.ProjectID}
+	var mcpConfig json.RawMessage
 	selfBin := e.SelfBinaryPath
 	if selfBin == "" {
 		if exe, exeErr := os.Executable(); exeErr == nil {
@@ -121,29 +184,50 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			selfBin = "agentplatform"
 		}
 	}
+	if req.TaskContext != nil {
+		gateConfig.TaskContextPath = filepath.Join(tmpDir, "task-context.json")
+		raw, err := json.Marshal(req.TaskContext)
+		if err != nil {
+			return ExecuteResult{}, fmt.Errorf("marshal task context: %w", err)
+		}
+		if err := os.WriteFile(gateConfig.TaskContextPath, raw, 0o600); err != nil {
+			return ExecuteResult{}, fmt.Errorf("write task context: %w", err)
+		}
+	}
+	if req.Harness != nil && len(req.Harness.Rules) > 0 {
+		gateConfig.RulesCatalogPath = filepath.Join(tmpDir, "harness-rules.json")
+		gateConfig.RulesReceiptPath = filepath.Join(tmpDir, "harness-rules-receipt.jsonl")
+		raw, err := json.Marshal(HarnessRuleCatalogFile{Rules: req.Harness.Rules})
+		if err != nil {
+			return ExecuteResult{}, fmt.Errorf("marshal harness rules catalog: %w", err)
+		}
+		if err := os.WriteFile(gateConfig.RulesCatalogPath, raw, 0o600); err != nil {
+			return ExecuteResult{}, fmt.Errorf("write harness rules catalog: %w", err)
+		}
+	}
 	if req.Harness != nil && len(req.Harness.Skills) > 0 {
-		skillsCatalogPath = filepath.Join(tmpDir, "harness-skills.json")
-		skillsReceiptPath = filepath.Join(tmpDir, "harness-skills-receipt.jsonl")
+		gateConfig.SkillsCatalogPath = filepath.Join(tmpDir, "harness-skills.json")
+		gateConfig.SkillsReceiptPath = filepath.Join(tmpDir, "harness-skills-receipt.jsonl")
 		catBytes, mErr := json.Marshal(HarnessSkillCatalogFile{Skills: req.Harness.Skills})
 		if mErr != nil {
 			return ExecuteResult{}, fmt.Errorf("marshal harness skills catalog: %w", mErr)
 		}
-		if wErr := os.WriteFile(skillsCatalogPath, catBytes, 0o600); wErr != nil {
+		if wErr := os.WriteFile(gateConfig.SkillsCatalogPath, catBytes, 0o600); wErr != nil {
 			return ExecuteResult{}, fmt.Errorf("write harness skills catalog: %w", wErr)
 		}
 	}
 	if req.Knowledge != nil {
-		knowledgeCatalogPath = filepath.Join(tmpDir, "knowledge-catalog.json")
-		knowledgeReceiptPath = filepath.Join(tmpDir, "knowledge-receipt.jsonl")
+		gateConfig.KnowledgeCatalogPath = filepath.Join(tmpDir, "knowledge-catalog.json")
+		gateConfig.KnowledgeReceiptPath = filepath.Join(tmpDir, "knowledge-receipt.jsonl")
 		raw, err := json.Marshal(req.Knowledge)
 		if err != nil {
 			return ExecuteResult{}, err
 		}
-		if err := os.WriteFile(knowledgeCatalogPath, raw, 0600); err != nil {
+		if err := os.WriteFile(gateConfig.KnowledgeCatalogPath, raw, 0600); err != nil {
 			return ExecuteResult{}, err
 		}
 		defer func() {
-			events, err := ReadKnowledgeReceiptsFile(knowledgeReceiptPath)
+			events, err := ReadKnowledgeReceiptsFile(gateConfig.KnowledgeReceiptPath)
 			result.KnowledgeEvents = events
 			if err != nil {
 				executeErr = errors.Join(executeErr, err)
@@ -151,20 +235,20 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}()
 	}
 	if req.GateTool != "" {
-		gateOutPath = filepath.Join(tmpDir, "gate-submission.json")
+		gateConfig.OutputPath = filepath.Join(tmpDir, "gate-submission.json")
 		if req.GateTool == "submit_plan_result" && len(req.PlanCatalogJSON) > 0 {
-			planCatalogPath = filepath.Join(tmpDir, "plan-catalog.json")
-			if writeErr := os.WriteFile(planCatalogPath, req.PlanCatalogJSON, 0o600); writeErr != nil {
+			gateConfig.PlanCatalogPath = filepath.Join(tmpDir, "plan-catalog.json")
+			if writeErr := os.WriteFile(gateConfig.PlanCatalogPath, req.PlanCatalogJSON, 0o600); writeErr != nil {
 				return ExecuteResult{}, fmt.Errorf("write plan catalog: %w", writeErr)
 			}
 		}
 		if req.GateTool == "submit_review_result" && len(req.ReviewContextJSON) > 0 {
-			reviewContextPath = filepath.Join(tmpDir, "review-context.json")
-			if writeErr := os.WriteFile(reviewContextPath, req.ReviewContextJSON, 0o600); writeErr != nil {
+			gateConfig.ReviewContextPath = filepath.Join(tmpDir, "review-context.json")
+			if writeErr := os.WriteFile(gateConfig.ReviewContextPath, req.ReviewContextJSON, 0o600); writeErr != nil {
 				return ExecuteResult{}, fmt.Errorf("write review context: %w", writeErr)
 			}
 		}
-		mcpConfig, err = buildGateMCPConfig(selfBin, req.GateTool, gateOutPath, req.ProjectID, planCatalogPath, reviewContextPath, skillsCatalogPath, skillsReceiptPath, knowledgeCatalogPath, knowledgeReceiptPath, false)
+		mcpConfig, err = buildGateMCPConfig(req.Model.Provider, selfBin, gateConfig)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build gate mcp config: %w", err)
 		}
@@ -173,8 +257,9 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build copilot mcp config: %w", err)
 		}
-	} else if skillsCatalogPath != "" || knowledgeCatalogPath != "" {
-		mcpConfig, err = buildGateMCPConfig(selfBin, "", "", req.ProjectID, "", "", skillsCatalogPath, skillsReceiptPath, knowledgeCatalogPath, knowledgeReceiptPath, true)
+	} else if gateConfig.RulesCatalogPath != "" || gateConfig.SkillsCatalogPath != "" || gateConfig.KnowledgeCatalogPath != "" || gateConfig.TaskContextPath != "" {
+		gateConfig.SkillsOnly = true
+		mcpConfig, err = buildGateMCPConfig(req.Model.Provider, selfBin, gateConfig)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build skills mcp config: %w", err)
 		}
@@ -189,6 +274,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		codexHome, err := prepareIsolatedCodexHome(tmpDir)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("prepare isolated codex home: %w", err)
+		}
+		if err := attachCodexReviewSessions(codexHome, req); err != nil {
+			if req.OnEvent != nil {
+				req.OnEvent(StreamEvent{Type: domain.EventTypeSystem, Payload: map[string]any{
+					"event":   "codex_review_history_unavailable",
+					"message": fmt.Sprintf("审查会话历史暂不可用，将通过独立会话及完整复审上下文继续：%v", err),
+				}})
+			}
 		}
 		env["CODEX_HOME"] = codexHome
 	}
@@ -210,34 +303,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}
 
 	extraArgs := append([]string(nil), req.Model.ExtraArgs...)
-	if req.NoCodeAccess {
+	if req.ReadOnly || req.NoCodeAccess {
 		switch req.Model.Provider {
-		case "codebuddy", "claude":
-			// Block ALL file reading, searching, shell, and editing tools so product clarify stays purely business-focused.
-			extraArgs = append(extraArgs,
-				"--disallowedTools",
-				"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-				"Edit", "Write", "MultiEdit", "NotebookEdit",
-				"Read", "Glob", "Grep", "Bash", "LS",
-			)
-		case "codex":
-			extraArgs = append(extraArgs, "-c", `sandbox_mode="read-only"`)
-		}
-	} else if req.ReadOnly {
-		switch req.Model.Provider {
-		case "codebuddy", "claude":
-			// Preserve headless disallowedTools and block file-editing tools
-			// so plan/review/chat never mutate the target repository. When running Platform Copilot
-			// chat, also block Bash so all mutations strictly go through AgentPlatform's audited MCP tools.
-			disallowed := []string{
-				"AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-				"Edit", "Write", "MultiEdit", "NotebookEdit",
+		case "claude":
+			extraArgs = append(extraArgs, "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
+				"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash")
+			if req.NoCodeAccess {
+				extraArgs = append(extraArgs, "Read", "Glob", "Grep", "LS")
 			}
-			if req.CopilotMCP != nil {
-				disallowed = append(disallowed, "Bash")
-			}
-			extraArgs = append(extraArgs, "--disallowedTools")
-			extraArgs = append(extraArgs, disallowed...)
 		case "codex":
 			extraArgs = append(extraArgs, "-c", `sandbox_mode="read-only"`)
 		}
@@ -267,11 +340,11 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		totalUsage      map[string]domain.TokenUsage
 	)
 
+	modelDisplay := req.Model.Model
+	if modelDisplay == "" {
+		modelDisplay = "(CLI 默认)"
+	}
 	if req.OnEvent != nil {
-		modelDisplay := req.Model.Model
-		if modelDisplay == "" {
-			modelDisplay = "(CLI 默认)"
-		}
 		thinkPart := ""
 		if tl := strings.TrimSpace(req.Model.ThinkingLevel); tl != "" {
 			thinkPart = fmt.Sprintf("，思考等级：%s", tl)
@@ -287,13 +360,18 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 				"gateTool":      req.GateTool,
 			},
 		})
+	}
 
+	emitExecutionContext := func(observedPrompt, resumeSess string) {
+		if req.OnEvent == nil {
+			return
+		}
 		var wsSkills []map[string]any
 		var wsInstructions []string
 		if !req.NoCodeAccess {
 			wsSkills, wsInstructions = discoverWorkspaceInjections(cwd)
 		}
-		promptText, promptChars, promptTruncated := truncatePromptUTF8(initialPrompt, maxObservedPromptBytes)
+		promptText, promptChars, promptTruncated := truncatePromptUTF8(observedPrompt, maxObservedPromptBytes)
 		execCtxPayload := map[string]any{
 			"event":            "execution_context",
 			"provider":         req.Model.Provider,
@@ -302,15 +380,28 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			"cwd":              cwd,
 			"readOnly":         req.ReadOnly,
 			"noCodeAccess":     req.NoCodeAccess,
-			"resumeSession":    req.ResumeSession,
+			"resumeSession":    resumeSess,
 			"disallowedTools":  extractDisallowedTools(extraArgs, req.Model.Provider),
 			"extraArgs":        redactExtraArgs(extraArgs),
-			"mcpServers":       summarizeInjectedMCPServers(mcpConfig, req.GateTool, planCatalogPath),
+			"mcpServers":       summarizeInjectedMCPServers(mcpConfig, req.GateTool, gateConfig.PlanCatalogPath),
 			"skills":           wsSkills,
 			"instructionFiles": wsInstructions,
 			"prompt":           promptText,
 			"promptChars":      promptChars,
 			"promptTruncated":  promptTruncated,
+		}
+		if req.PromptBreakdown != nil {
+			breakdown := *req.PromptBreakdown
+			if resumeSess != "" && strings.TrimSpace(req.ResumePrompt) != "" {
+				if req.ResumeBreakdown != nil {
+					breakdown = *req.ResumeBreakdown
+				}
+				// The compact resume input reuses Harness content delivered in the earlier session.
+				breakdown.RulesChars, breakdown.PinnedSkillsChars, breakdown.SkillCatalogChars = 0, 0, 0
+			}
+			breakdown.TotalChars = utf8.RuneCountInString(observedPrompt)
+			breakdown.TotalBytes = len(observedPrompt)
+			execCtxPayload["promptBreakdown"] = breakdown
 		}
 		if m := req.InjectionMeta; m != nil {
 			if m.ResumedFromAttemptID != "" {
@@ -362,11 +453,12 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			Payload: execCtxPayload,
 		})
 	}
+	emitExecutionContext(initialPrompt, sessionID)
 
 	retriedFreshSession := false
 	deliveredHarness := false
-	liveSkillReads := make(map[string][]string)
-	liveSkillReadSeen := make(map[string]map[string]bool)
+	ruleReads := make(map[string]bool)
+	skillReads := make(map[string][]string)
 	recordSkillReadPath := func(slug, readPath string) (HarnessSkillInput, []string, bool) {
 		if req.Harness == nil {
 			return HarnessSkillInput{}, nil, false
@@ -379,20 +471,17 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 		for _, sk := range req.Harness.Skills {
 			if strings.EqualFold(sk.Slug, strings.TrimSpace(slug)) {
-				if liveSkillReadSeen[sk.AssetID] == nil {
-					liveSkillReadSeen[sk.AssetID] = make(map[string]bool)
+				if !slices.Contains(skillReads[sk.AssetID], normPath) {
+					skillReads[sk.AssetID] = append(skillReads[sk.AssetID], normPath)
 				}
-				if !liveSkillReadSeen[sk.AssetID][normPath] {
-					liveSkillReadSeen[sk.AssetID][normPath] = true
-					liveSkillReads[sk.AssetID] = append(liveSkillReads[sk.AssetID], normPath)
-				}
-				return sk, liveSkillReads[sk.AssetID], true
+				return sk, skillReads[sk.AssetID], true
 			}
 		}
 		return HarnessSkillInput{}, nil, false
 	}
 	retryFresh := func() {
 		sessionID = ""
+		emitExecutionContext(req.Prompt, "")
 		retriedFreshSession = true
 		if req.OnEvent != nil {
 			req.OnEvent(StreamEvent{Type: domain.EventTypeSystem, Payload: map[string]any{
@@ -401,9 +490,9 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 	}
 	for turn := 0; turn <= maxRetries; turn++ {
-		if ctx.Err() != nil {
+		if err := classifyAttemptError(ctx, attemptCtx, attemptCtx, nil); err != nil {
 			if hasHarness && !deliveredHarness {
-				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, false, ctx.Err().Error(), nil)
+				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, false, err.Error(), nil)
 			}
 			return ExecuteResult{
 				SessionID:      sessionID,
@@ -411,7 +500,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 				DurationMS:     totalDuration,
 				Usage:          totalUsage,
 				RawOutput:      lastOutput,
-			}, ctx.Err()
+			}, err
 		}
 		lastTurn = turn
 		usedResume := turn == 0 && sessionID != ""
@@ -439,7 +528,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 
 		turnStart := time.Now()
-		sess, err := e.Backend.Execute(ctx, req.Model.Provider, prompt, BackendExecOptions{
+		var remaining time.Duration
+		if deadline, ok := attemptCtx.Deadline(); ok {
+			remaining = max(time.Until(deadline), time.Nanosecond)
+		}
+		turnCtx, cancelTurn := context.WithCancelCause(attemptCtx)
+		sess, err := e.Backend.Execute(turnCtx, req.Model.Provider, prompt, BackendExecOptions{
+			Timeout:  remaining,
+			ReadOnly: req.ReadOnly, NoCodeAccess: req.NoCodeAccess,
 			Cwd:             cwd,
 			Model:           req.Model.Model,
 			ThinkingLevel:   strings.TrimSpace(req.Model.ThinkingLevel),
@@ -448,38 +544,88 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			ExtraArgs:       extraArgs,
 			Env:             env,
 		})
-		if err != nil && usedResume && !retriedFreshSession && ctx.Err() == nil {
-			retryFresh()
-			turn--
-			continue
-		}
 		if err != nil {
-			if hasHarness && !deliveredHarness {
-				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, usedResume, err.Error(), nil)
+			failure := classifyAttemptError(ctx, attemptCtx, turnCtx, fmt.Errorf("backend execute (turn %d): %w", turn+1, err))
+			cancelTurn(nil)
+			if usedResume && !retriedFreshSession && attemptCtx.Err() == nil {
+				retryFresh()
+				turn--
+				continue
 			}
-			if ctx.Err() != nil {
-				return ExecuteResult{
-					SessionID:      sessionID,
-					GateRetryCount: turn,
-					DurationMS:     totalDuration,
-					Usage:          totalUsage,
-				}, fmt.Errorf("backend execute (turn %d): %w", turn+1, ctx.Err())
+			if hasHarness && !deliveredHarness {
+				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, usedResume, failure.Error(), nil)
 			}
 			return ExecuteResult{
 				SessionID:      sessionID,
 				GateRetryCount: turn,
 				DurationMS:     totalDuration,
 				Usage:          totalUsage,
-			}, fmt.Errorf("backend execute (turn %d): %w", turn+1, err)
+			}, failure
 		}
 
 		gateCallIDs := make(map[string]bool)
+		pendingRuleReads := make(map[string]string)
 		pendingReadSkillCalls := make(map[string]struct{ slug, path string })
 		nonRetryableGateErr := ""
 		sawToolUse := false
-		for msg := range sess.Messages {
-			if msg.Type == "tool-use" {
-				sawToolUse = true
+		inFlightTools := make(map[string]struct{})
+		anonToolSeq := 0
+		activeLimit := idleLimit
+		idleTimer := time.NewTimer(activeLimit)
+		idleFired := false
+		var res BackendResult
+		messages := sess.Messages
+		var terminal <-chan BackendResult
+	stream:
+		for {
+			var msg BackendMessage
+			select {
+			case <-idleTimer.C:
+				idleFired = true
+				firedLimit := activeLimit
+				cancelTurn(fmt.Errorf("%w: 连续 %s 无有效输出或工具进展", ErrAttemptIdleTimeout, timeoutDisplayDuration(firedLimit)))
+				continue
+			case res = <-terminal:
+				break stream
+			case m, ok := <-messages:
+				if !ok {
+					messages = nil
+					terminal = sess.Result
+					continue
+				}
+				if idleFired {
+					continue
+				}
+				msg = m
+			}
+			if isAttemptProgressMessage(msg) {
+				switch msg.Type {
+				case "tool-use":
+					sawToolUse = true
+					id := msg.CallID
+					if id == "" {
+						anonToolSeq++
+						id = fmt.Sprintf("__anon_%d", anonToolSeq)
+					}
+					inFlightTools[id] = struct{}{}
+				case "status":
+					inFlightTools[msg.CallID] = struct{}{}
+				case "tool-result":
+					id := msg.CallID
+					if id == "" {
+						for id = range inFlightTools {
+							break
+						}
+					}
+					delete(inFlightTools, id)
+				}
+				activeLimit = idleLimit
+				if len(inFlightTools) > 0 {
+					activeLimit = toolIdleLimit
+				}
+				// Go 1.23+ Reset discards any unread tick from the previous setting.
+				idleTimer.Stop()
+				idleTimer.Reset(activeLimit)
 			}
 			if msg.SessionID != "" {
 				sessionID = msg.SessionID
@@ -488,11 +634,43 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			if msg.Type == "status" && strings.TrimSpace(msg.Content) == "" {
 				continue
 			}
+			if hasHarness && len(req.Harness.Rules) > 0 {
+				emitRuleRead := func(slug string) {
+					for _, rule := range req.Harness.Rules {
+						if !ruleReads[rule.AssetID] && strings.EqualFold(rule.Slug, slug) {
+							ruleReads[rule.AssetID] = true
+							EmitRuleReadEvidence(req.OnEvent, rule, harnessChannel)
+							break
+						}
+					}
+				}
+				switch msg.Type {
+				case "tool-use":
+					if matchesGateTool(extractInvokedToolName(msg), "read_rule") {
+						slug, _ := extractHarnessReadArgs(msg.Input)
+						if slug != "" {
+							if msg.CallID != "" {
+								pendingRuleReads[msg.CallID] = slug
+							} else {
+								emitRuleRead(slug)
+							}
+						}
+					}
+				case "tool-result":
+					if slug, ok := pendingRuleReads[msg.CallID]; ok {
+						delete(pendingRuleReads, msg.CallID)
+						st := strings.TrimSpace(msg.Status)
+						if !strings.EqualFold(st, "failed") && !strings.EqualFold(st, "error") {
+							emitRuleRead(slug)
+						}
+					}
+				}
+			}
 			if hasHarness && len(req.Harness.Skills) > 0 {
 				switch msg.Type {
 				case "tool-use":
 					if matchesGateTool(extractInvokedToolName(msg), "read_skill") {
-						slug, relPath := extractReadSkillArgs(msg.Input)
+						slug, relPath := extractHarnessReadArgs(msg.Input)
 						if slug != "" {
 							if msg.CallID != "" {
 								pendingReadSkillCalls[msg.CallID] = struct{ slug, path string }{slug: slug, path: relPath}
@@ -535,7 +713,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			}
 		}
 
-		res := <-sess.Result
+		idleTimer.Stop()
 		if res.SessionID != "" {
 			sessionID = res.SessionID
 		}
@@ -547,22 +725,56 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 		totalUsage = mergeUsage(totalUsage, res.Usage)
 
+		var backendErr error
 		if res.Status != "" && res.Status != "completed" {
-			if usedResume && !retriedFreshSession && !sawToolUse && ctx.Err() == nil && res.Status != "aborted" {
-				retryFresh()
-				turn--
-				continue
-			}
 			errText := res.Error
 			if errText == "" {
 				errText = fmt.Sprintf("backend finished with status %q", res.Status)
 			}
-			if hasHarness && !deliveredHarness {
-				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, usedResume, errText, nil)
+			backendErr = fmt.Errorf("agent execution failed: %s", errText)
+		}
+		execFailure := classifyAttemptError(ctx, attemptCtx, turnCtx, backendErr)
+		cancelTurn(nil)
+		// Receipts accumulate across gate retries. Only publish newly observed reads
+		// once the first turn's delivery outcome has been recorded.
+		if hasHarness && (execFailure == nil || deliveredHarness) {
+			ruleReceipts := ReadRuleReceiptsFile(gateConfig.RulesReceiptPath)
+			skillReceipts := ReadSkillReceiptsFile(gateConfig.SkillsReceiptPath)
+			for _, rule := range req.Harness.Rules {
+				if ruleReceipts[rule.AssetID] && !ruleReads[rule.AssetID] {
+					ruleReads[rule.AssetID] = true
+					if deliveredHarness {
+						EmitRuleReadEvidence(req.OnEvent, rule, harnessChannel)
+					}
+				}
 			}
-			execFailure := fmt.Errorf("agent execution failed: %s", errText)
-			if ctx.Err() != nil {
-				execFailure = fmt.Errorf("agent execution stopped (%s): %w", errText, ctx.Err())
+			for _, sk := range req.Harness.Skills {
+				paths := skillReads[sk.AssetID]
+				for _, path := range skillReceipts[sk.AssetID] {
+					if !slices.Contains(paths, path) {
+						paths = append(paths, path)
+					}
+				}
+				if len(paths) > len(skillReads[sk.AssetID]) {
+					skillReads[sk.AssetID] = paths
+					if deliveredHarness {
+						EmitSkillReadEvidence(req.OnEvent, sk, harnessChannel, paths)
+					}
+				}
+			}
+			if !deliveredHarness {
+				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, true, usedResume, "", skillReads, ruleReads)
+				deliveredHarness = true
+			}
+		}
+		if execFailure != nil {
+			if backendErr != nil && usedResume && !retriedFreshSession && !sawToolUse && !idleFired && attemptCtx.Err() == nil && res.Status != "aborted" {
+				retryFresh()
+				turn--
+				continue
+			}
+			if hasHarness && !deliveredHarness {
+				EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, false, usedResume, execFailure.Error(), nil)
 			}
 			return ExecuteResult{
 				SessionID:      sessionID,
@@ -571,11 +783,6 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 				Usage:          totalUsage,
 				RawOutput:      lastOutput,
 			}, execFailure
-		}
-		if hasHarness && !deliveredHarness {
-			mergedReads := mergeSkillReadMaps(liveSkillReads, ReadSkillReceiptsFile(skillsReceiptPath))
-			EmitHarnessDeliveryOutcome(req.OnEvent, req.Harness, harnessChannel, true, usedResume, "", mergedReads)
-			deliveredHarness = true
 		}
 
 		if trimmed := strings.TrimSpace(res.Output); trimmed != "" {
@@ -595,7 +802,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			}, nil
 		}
 
-		sub, err := ReadGateSubmission(gateOutPath)
+		sub, err := ReadGateSubmission(gateConfig.OutputPath)
 		if err != nil {
 			return ExecuteResult{
 				SessionID:      sessionID,
@@ -636,14 +843,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 	}
 
-	if ctx.Err() != nil {
+	if err := classifyAttemptError(ctx, attemptCtx, attemptCtx, nil); err != nil {
 		return ExecuteResult{
 			SessionID:      sessionID,
 			GateRetryCount: lastTurn,
 			DurationMS:     totalDuration,
 			Usage:          totalUsage,
 			RawOutput:      lastOutput,
-		}, ctx.Err()
+		}, err
 	}
 
 	// Never treat an explicit Gate MCP tool failure (e.g. approval block, schema validation loop)
@@ -820,49 +1027,45 @@ func isNonRetryableGateError(detail string) bool {
 	return false
 }
 
-func buildGateMCPConfig(
-	selfBin, gateTool, outputPath, projectID, planCatalogPath, reviewContextPath, skillsCatalogPath, skillsReceiptPath, knowledgeCatalogPath, knowledgeReceiptPath string,
-	skillsOnly bool,
-) (json.RawMessage, error) {
+type gateMCPConfigOptions struct {
+	Tool, OutputPath, ProjectID                         string
+	PlanCatalogPath, ReviewContextPath, TaskContextPath string
+	RulesCatalogPath, RulesReceiptPath                  string
+	SkillsCatalogPath, SkillsReceiptPath                string
+	KnowledgeCatalogPath, KnowledgeReceiptPath          string
+	SkillsOnly                                          bool
+}
+
+func buildGateMCPConfig(provider, selfBin string, opts gateMCPConfigOptions) (json.RawMessage, error) {
 	args := []string{"gate-mcp"}
-	if gateTool != "" {
-		args = append(args, "--tool", gateTool)
-	}
-	if outputPath != "" {
-		args = append(args, "--output", outputPath)
-	}
-	if skillsOnly {
+	if opts.SkillsOnly {
 		args = append(args, "--skills-only")
 	}
-	if projectID != "" {
-		args = append(args, "--project", projectID)
+	for _, opt := range []struct{ flag, value string }{
+		{"--task-context", opts.TaskContextPath},
+		{"--tool", opts.Tool},
+		{"--output", opts.OutputPath},
+		{"--project", opts.ProjectID},
+		{"--plan-catalog", opts.PlanCatalogPath},
+		{"--review-context", opts.ReviewContextPath},
+		{"--rules-catalog", opts.RulesCatalogPath},
+		{"--rules-receipt", opts.RulesReceiptPath},
+		{"--skills-catalog", opts.SkillsCatalogPath},
+		{"--skills-receipt", opts.SkillsReceiptPath},
+		{"--knowledge-catalog", opts.KnowledgeCatalogPath},
+		{"--knowledge-receipt", opts.KnowledgeReceiptPath},
+	} {
+		if opt.value != "" {
+			args = append(args, opt.flag, opt.value)
+		}
 	}
-	if planCatalogPath != "" {
-		args = append(args, "--plan-catalog", planCatalogPath)
+	server := map[string]any{"command": selfBin, "args": args}
+	if provider == "codebuddy" && opts.Tool == "submit_plan_result" {
+		// Start the built-in server before the first prompt and expose the plan gate directly.
+		server["alwaysLoad"] = true
+		server["tools"] = map[string]any{opts.Tool: map[string]any{"defer_loading": false}}
 	}
-	if reviewContextPath != "" {
-		args = append(args, "--review-context", reviewContextPath)
-	}
-	if skillsCatalogPath != "" {
-		args = append(args, "--skills-catalog", skillsCatalogPath)
-	}
-	if skillsReceiptPath != "" {
-		args = append(args, "--skills-receipt", skillsReceiptPath)
-	}
-	if knowledgeCatalogPath != "" {
-		args = append(args, "--knowledge-catalog", knowledgeCatalogPath)
-	}
-	if knowledgeReceiptPath != "" {
-		args = append(args, "--knowledge-receipt", knowledgeReceiptPath)
-	}
-	cfg := map[string]any{
-		"mcpServers": map[string]any{
-			"agentplatform-gate": map[string]any{
-				"command": selfBin,
-				"args":    args,
-			},
-		},
-	}
+	cfg := map[string]any{"mcpServers": map[string]any{"agentplatform-gate": server}}
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return nil, err
@@ -870,13 +1073,15 @@ func buildGateMCPConfig(
 	return json.RawMessage(raw), nil
 }
 
-func extractReadSkillArgs(input map[string]any) (slug, path string) {
+func extractHarnessReadArgs(input map[string]any) (slug, path string) {
 	if input == nil {
 		return "", ""
 	}
 	src := input
 	if params, ok := input["params"].(map[string]any); ok && params != nil {
 		src = params
+	} else if args, ok := input["arguments"].(map[string]any); ok && args != nil {
+		src = args
 	}
 	if s, ok := src["slug"].(string); ok {
 		slug = strings.TrimSpace(s)
@@ -885,27 +1090,6 @@ func extractReadSkillArgs(input map[string]any) (slug, path string) {
 		path = strings.TrimSpace(p)
 	}
 	return slug, path
-}
-
-func mergeSkillReadMaps(a, b map[string][]string) map[string][]string {
-	out := make(map[string][]string)
-	seen := make(map[string]map[string]bool)
-	addMap := func(m map[string][]string) {
-		for aid, paths := range m {
-			if seen[aid] == nil {
-				seen[aid] = make(map[string]bool)
-			}
-			for _, p := range paths {
-				if !seen[aid][p] {
-					seen[aid][p] = true
-					out[aid] = append(out[aid], p)
-				}
-			}
-		}
-	}
-	addMap(a)
-	addMap(b)
-	return out
 }
 
 func buildCopilotMCPConfig(selfBin string, c *CopilotMCPConfig) (json.RawMessage, error) {
@@ -957,6 +1141,31 @@ func prepareIsolatedCodexHome(tmpDir string) (string, error) {
 		}
 	}
 	return codexHome, nil
+}
+
+// Keep only rollout history across review attempts. Config, MCP paths, and runtime
+// databases stay in the per-attempt home so the next process loads its own tools.
+func attachCodexReviewSessions(codexHome string, req ExecuteRequest) error {
+	if req.Model.Provider != "codex" || req.GateTool != "submit_review_result" || req.SandboxKey == "" || req.InjectionMeta == nil || req.InjectionMeta.StageKey != "implement" {
+		return nil
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return err
+	}
+	identity, err := json.Marshal([]string{
+		req.ProjectID, req.SandboxKey, req.WorkspacePath,
+		req.InjectionMeta.AgentID, req.Model.Provider, req.Model.Model,
+	})
+	if err != nil {
+		return err
+	}
+	scope := fmt.Sprintf("%x", sha256.Sum256(identity))
+	sessions := filepath.Join(cacheDir, "agentplatform", "codex-review-sessions", scope, "sessions")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		return err
+	}
+	return os.Symlink(sessions, filepath.Join(codexHome, "sessions"))
 }
 
 func mergeUsage(dst, src map[string]domain.TokenUsage) map[string]domain.TokenUsage {

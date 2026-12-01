@@ -60,7 +60,7 @@ export function RetryModal({
 
         <div className="drawer-body">
           <div className="field-group">
-            <label className="field-label">临时切换模型别名</label>
+            <label className="field-label">临时切换模型</label>
             <PopoverSelect value={modelAlias} options={options} onChange={setModelAlias} />
           </div>
 

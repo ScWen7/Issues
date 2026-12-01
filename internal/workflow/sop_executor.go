@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -571,6 +572,26 @@ func findReusableCodingSession(allAttempts []domain.NodeAttempt, activationID, p
 	return "", "", 0
 }
 
+// Only the immediately preceding review can supply the thread for its blocker checklist.
+func (s *DefaultSOPExecutor) previousReviewSession(ctx context.Context, attempts []domain.NodeAttempt, inv StageInvocation, stepKey string, priorNum int, model domain.ModelSpec, agentID string) *domain.NodeAttempt {
+	for i := len(attempts) - 1; i >= 0; i-- {
+		prev := &attempts[i]
+		if prev.ActivationID != inv.Activation.ID || prev.PlanNodeID != inv.PlanNodeID || prev.EffectiveStepKey() != stepKey || prev.StepKind != domain.StepKindReview {
+			continue
+		}
+		if prev.AgreementVersion != inv.Task.AgreementVersion || prev.AttemptNumber != priorNum || strings.TrimSpace(prev.SessionID) == "" ||
+			!strings.EqualFold(prev.ResolvedProvider, model.Provider) || prev.ResolvedModel != model.Model {
+			return nil
+		}
+		previousAgentID, err := s.engine.store.GetAttemptExecutionAgentID(ctx, prev.ID)
+		if err != nil || previousAgentID != agentID {
+			return nil
+		}
+		return prev
+	}
+	return nil
+}
+
 func countEffectiveReviewReworksForStep(allAttempts []domain.NodeAttempt, activationID, planNodeID, reviewStepKey string, agreementVersion int) int {
 	var matching []domain.NodeAttempt
 	for _, a := range allAttempts {
@@ -818,6 +839,16 @@ type stepExecOpts struct {
 	KeepDraftWaiting       bool
 }
 
+func resolveStepAttemptTimeout(stageKey domain.StageKey, step domain.StepSpec) time.Duration {
+	if step.TimeoutMinutes > 0 {
+		return time.Duration(step.TimeoutMinutes) * time.Minute
+	}
+	if stageKey == domain.StageImplement && step.Kind == domain.StepKindAgent {
+		return 45 * time.Minute
+	}
+	return 20 * time.Minute
+}
+
 func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 	ctx context.Context,
 	inv StageInvocation,
@@ -936,16 +967,21 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 		CheckerReport:          opts.CheckerReport,
 	}
 	isReReview := promptKind == "review" && len(opts.PriorReviewIssues) > 0
+	if act.ExecutionPlan != nil {
+		nodeIn.PlanNodeCount = len(act.ExecutionPlan.Nodes)
+	}
 	if isReReview {
 		promptSpec.PromptTemplate = ""
 	}
-	prompt := buildNodePrompt(task, promptSpec, "", nodeIn)
+	prompt, breakdown := buildNodePromptWithBreakdown(task, promptSpec, "", nodeIn)
 	effectiveSystemPrompt := agentSystemPrompt
 	if isReReview {
 		effectiveSystemPrompt = "你是严格只读的复审验证员：仅核销上轮阻塞清单与本轮轮间修复代码直接引入的 P0/P1 严重回归，严禁借复审重扫全仓、跨工作区翻查宿主机外部历史文档，严禁编写或运行临时内存探针脚本。"
 	}
 	if effectiveSystemPrompt != "" {
-		prompt = "## 执行 Agent 角色设定\n" + effectiveSystemPrompt + "\n\n" + prompt
+		roleBlock := "## 执行 Agent 角色设定\n" + effectiveSystemPrompt + "\n\n"
+		breakdown.AgentPromptChars = utf8.RuneCountInString(roleBlock)
+		prompt = roleBlock + prompt
 	}
 
 	sandboxKey := act.ID + ":" + step.Key
@@ -1004,6 +1040,21 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 	}
 
 	var resumePrompt string
+	var resumeBreakdown runtime.PromptBreakdown
+	if isReReview && inv.StageKey == domain.StageImplement {
+		if prev := s.previousReviewSession(ctx, allAttempts, inv, step.Key, opts.PriorReviewAttemptNum, resolved.Spec, injMeta.AgentID); prev != nil {
+			resumeSession = strings.TrimSpace(prev.SessionID)
+			resumePrompt, resumeBreakdown = buildReviewResumePromptWithBreakdown(task, promptSpec, nodeIn)
+			injMeta.ResumedFromAttemptID = prev.ID
+			injMeta.ResumedFromAttemptNum = prev.AttemptNumber
+		}
+	}
+	if inv.StageKey == domain.StagePlan && inv.Action == StageActionResumeReply && resumeSession != "" {
+		resumePrompt = opts.Prompt
+		if strings.TrimSpace(resumePrompt) != "" {
+			resumeBreakdown = runtime.PromptBreakdown{StageDisciplineChars: utf8.RuneCountInString(resumePrompt)}
+		}
+	}
 	if inv.StageKey == domain.StageImplement && step.Kind == domain.StepKindAgent {
 		effectiveReworks := maxEffectiveReviewReworksForPlanNode(allAttempts, act.ID, inv.PlanNodeID, task.AgreementVersion)
 		if resumeSession == "" && effectiveReworks <= 1 {
@@ -1012,10 +1063,27 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 			resumeSession = ""
 		}
 		if resumeSession != "" {
-			resumePrompt = buildImplementResumePrompt(task, promptSpec, nodeIn, injMeta.ResumedFromAttemptNum)
+			resumePrompt, resumeBreakdown = buildImplementResumePrompt(task, promptSpec, nodeIn, injMeta.ResumedFromAttemptNum)
 		}
 	}
-	execRes, execErr := e.executor.Execute(ctx, runtime.ExecuteRequest{
+	var snapshot *runtime.TaskContextSnapshot
+	if inv.StageKey == domain.StageImplement {
+		snapshot = &runtime.TaskContextSnapshot{
+			TaskID: task.ID, Title: task.Title, AgreementVersion: task.AgreementVersion,
+			Summary: task.Agreement.Summary, BusinessSymptom: task.BusinessSymptom,
+			SpecMarkdown: task.Agreement.SpecMarkdown, PlanMarkdown: opts.PlanSummary,
+			UserStories: task.Agreement.UserStories, Scope: task.Agreement.Scope, OutOfScope: task.Agreement.OutOfScope,
+			PlanNodeKey: inv.PlanNodeKey, ACs: task.Agreement.ACs, Decisions: task.Agreement.Decisions,
+		}
+		if inv.PlanNodeSpec != nil {
+			snapshot.AssignedACIDs = inv.PlanNodeSpec.ACIDs
+		}
+	}
+	req := runtime.ExecuteRequest{
+		TaskContext:       snapshot,
+		AttemptTimeout:    resolveStepAttemptTimeout(inv.StageKey, step),
+		PromptBreakdown:   &breakdown,
+		ResumeBreakdown:   &resumeBreakdown,
 		Knowledge:         knowledgeInput,
 		AttemptID:         attempt.ID,
 		ProjectID:         proj.ID,
@@ -1036,7 +1104,29 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 		OnEvent: func(se runtime.StreamEvent) {
 			e.emitAttemptEvent(ctx, run.ID, attempt.ID, se.Type, se.Payload)
 		},
-	})
+	}
+	var before runtime.WorkspaceSnapshot
+	var execRes runtime.ExecuteResult
+	var execErr error
+	checkWorkspace := opts.ReadOnly && !opts.NoCodeAccess && req.WorkspacePath != ""
+	if checkWorkspace {
+		before, execErr = runtime.SnapshotWorkspace(ctx, req.WorkspacePath)
+	}
+	if execErr == nil {
+		execRes, execErr = e.executor.Execute(ctx, req)
+		if checkWorkspace {
+			after, err := runtime.SnapshotWorkspace(ctx, req.WorkspacePath)
+			if err != nil {
+				execErr = errors.Join(execErr, fmt.Errorf("读取只读步骤结束快照失败: %w", err))
+			} else if after != before {
+				reason := fmt.Sprintf("只读步骤 %s 执行期间工作区发生变更，请核查后重新执行", step.Key)
+				execErr = errors.Join(execErr, errors.New(reason))
+				if inv.PlanNodeSpec != nil {
+					execErr = errors.Join(execErr, e.invalidateChangedReviewWorkspace(ctx, inv, reason))
+				}
+			}
+		}
+	}
 
 	if receiptErr := e.recordKnowledgeAccess(ctx, task, run, attempt, execRes, knowledgeInput); receiptErr != nil {
 		execErr = errors.Join(execErr, fmt.Errorf("persist knowledge access: %w", receiptErr))

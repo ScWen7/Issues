@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,9 +87,10 @@ func buildACPMcpServers(raw json.RawMessage) ([]map[string]any, error) {
 	return out, nil
 }
 
-func selectACPPermissionOption(paramsRaw json.RawMessage) (string, bool) {
+func selectACPPermissionOption(paramsRaw json.RawMessage, readOnly, noCodeAccess bool) (string, bool) {
 	var payload struct {
-		Options []struct {
+		ToolCall map[string]any `json:"toolCall"`
+		Options  []struct {
 			OptionID string `json:"optionId"`
 			Kind     string `json:"kind"`
 			Name     string `json:"name"`
@@ -98,12 +100,20 @@ func selectACPPermissionOption(paramsRaw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	// Prefer allow_once then allow_always, then any allow* option.
-	for _, wantKind := range []string{"allow_once", "allow_always"} {
+	allow := (!readOnly && !noCodeAccess) || permittedACPTool(payload.ToolCall, noCodeAccess)
+	kinds := []string{"allow_once", "allow_always"}
+	if !allow {
+		kinds = []string{"reject_once", "reject_always"}
+	}
+	for _, wantKind := range kinds {
 		for _, opt := range payload.Options {
 			if opt.OptionID != "" && strings.EqualFold(opt.Kind, wantKind) {
 				return opt.OptionID, true
 			}
 		}
+	}
+	if !allow {
+		return "", false
 	}
 	for _, opt := range payload.Options {
 		if opt.OptionID != "" && strings.Contains(strings.ToLower(opt.Kind), "allow") {
@@ -111,6 +121,84 @@ func selectACPPermissionOption(paramsRaw json.RawMessage) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func permittedACPTool(call map[string]any, noCodeAccess bool) bool {
+	input, _ := call["rawInput"].(map[string]any)
+	name := strings.ToLower(strings.TrimSpace(resolveACPToolName(call, input)))
+	server := extractStringField(call, "serverName", "server")
+	if server == "agentplatform-gate" || server == "agentplatform-copilot" || strings.HasPrefix(name, "mcp__agentplatform-gate__") || strings.HasPrefix(name, "mcp__agentplatform-copilot__") {
+		return true
+	}
+	switch name {
+	case "submit_clarify_result", "submit_plan_result", "submit_implement_result", "submit_review_result", "submit_distill_result",
+		"list_skills", "read_skill", "read_rule", "read_task_context", "search_knowledge", "read_knowledge", "flag_knowledge":
+		return true
+	}
+	if noCodeAccess {
+		return false
+	}
+	kind := strings.ToLower(extractStringField(call, "kind"))
+	switch kind {
+	case "edit", "delete", "move", "execute":
+		return false
+	}
+	switch name {
+	case "write", "write_file", "writefile", "edit", "edit_file", "multiedit", "notebookedit", "apply_patch", "delete", "delete_file", "move", "move_file", "bash", "shell", "execute", "execute_command", "run_command", "terminal":
+		return false
+	}
+	switch kind {
+	case "read", "search", "think", "fetch":
+		return true
+	}
+	switch name {
+	case "read", "glob", "grep", "ls", "search", "think", "fetch", "webfetch", "websearch", "read_file", "list_directory":
+		return true
+	}
+	return false
+}
+
+func acpBypassMode(mode string) bool {
+	return mode == "bypassPermissions" || mode == "yolo" || mode == "bypass"
+}
+
+func acpSessionMode(available []string, restricted bool) string {
+	if !restricted {
+		return selectACPAutoApproveMode(available)
+	}
+	for _, mode := range []string{"plan", "read-only", "readOnly"} {
+		if slices.Contains(available, mode) {
+			return mode
+		}
+	}
+	return ""
+}
+
+func acpLaunchArgs(spec cliProviderSpec, opts BackendExecOptions) []string {
+	args := append(append([]string(nil), spec.acpArgs...), filterACPExtraArgs(opts.ExtraArgs, spec.acpArgs)...)
+	if !opts.ReadOnly && !opts.NoCodeAccess {
+		return args
+	}
+	filtered := args[:0]
+	for i := 0; i < len(args); i++ {
+		flag, value, inline := strings.Cut(args[i], "=")
+		switch flag {
+		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--allow-all-tools", "--allow-all":
+			continue
+		case "--permission-mode", "--approval-mode":
+			if !inline && i+1 < len(args) {
+				value = args[i+1]
+			}
+			if acpBypassMode(value) {
+				if !inline {
+					i++
+				}
+				continue
+			}
+		}
+		filtered = append(filtered, args[i])
+	}
+	return filtered
 }
 
 // selectACPAutoApproveMode picks a non-interactive auto-approve mode when advertised.
@@ -206,7 +294,7 @@ func executeACP(
 		return nil, fmt.Errorf("%s: %w", spec.id, err)
 	}
 
-	args := append(append([]string(nil), spec.acpArgs...), filterACPExtraArgs(opts.ExtraArgs, spec.acpArgs)...)
+	args := acpLaunchArgs(spec, opts)
 
 	var (
 		runCtx context.Context
@@ -270,7 +358,7 @@ func executeACP(
 	var conn *jsonRPCConn
 	onRequest := func(id json.RawMessage, method string, params json.RawMessage) {
 		if method == "session/request_permission" {
-			if optID, ok := selectACPPermissionOption(params); ok {
+			if optID, ok := selectACPPermissionOption(params, opts.ReadOnly, opts.NoCodeAccess); ok {
 				_ = conn.Respond(id, map[string]any{
 					"outcome": map[string]any{
 						"outcome":  "selected",
@@ -335,6 +423,7 @@ func executeACP(
 				toolNamesMu.Unlock()
 			}
 			if callID != "" && status == "in_progress" && len(input) == 0 {
+				emitMsg(BackendMessage{Type: "status", Status: "tool_in_progress", CallID: callID, Tool: name})
 				return
 			}
 			if callID != "" {
@@ -361,22 +450,23 @@ func executeACP(
 			if ri, ok := upd["rawInput"].(map[string]any); ok {
 				input = ri
 			}
-			if callID != "" {
-				if innerName := resolveACPToolName(upd, input); innerName != "" && !strings.EqualFold(innerName, "DeferExecuteTool") {
-					toolNamesMu.Lock()
-					toolNames[callID] = innerName
-					toolNamesMu.Unlock()
-				}
+			name := resolveACPToolName(upd, input)
+			if callID != "" && name != "" && !strings.EqualFold(name, "DeferExecuteTool") {
+				toolNamesMu.Lock()
+				toolNames[callID] = name
+				toolNamesMu.Unlock()
 			}
 			status := strings.ToLower(strings.TrimSpace(extractStringField(upd, "status")))
 			if status != "completed" && status != "failed" && status != "error" {
+				if callID != "" && (status == "in_progress" || status == "running" || status == "pending") {
+					emitMsg(BackendMessage{Type: "status", Status: "tool_in_progress", CallID: callID, Tool: name})
+				}
 				return
 			}
 			normStatus := status
 			if status == "error" {
 				normStatus = "failed"
 			}
-			name := resolveACPToolName(upd, input)
 			if callID != "" {
 				toolNamesMu.Lock()
 				stored := toolNames[callID]
@@ -462,9 +552,7 @@ func executeACP(
 				}
 			}
 			_ = cmd.Wait()
-			if killTimer != nil {
-				killTimer.Stop()
-			}
+			finishProcessGroupKill(cmd, killTimer)
 		}
 
 		failResult := func(status, errMsg string) {
@@ -597,21 +685,34 @@ func executeACP(
 		if curMode == "" {
 			curMode = curModeCfgVal
 		}
-		if targetMode := selectACPAutoApproveMode(availModes); targetMode != "" && targetMode != curMode {
+		restricted := opts.ReadOnly || opts.NoCodeAccess
+		targetMode := acpSessionMode(availModes, restricted)
+		if restricted && acpBypassMode(curMode) && targetMode == "" {
+			if !slices.Contains(availModes, "default") {
+				failResult("failed", "ACP session has no interactive or read-only permission mode")
+				return
+			}
+			targetMode = "default"
+		}
+		if targetMode != "" && targetMode != curMode {
 			cfgCtx, cfgCancel := context.WithTimeout(runCtx, 15*time.Second)
 			if modeConfigID != "" {
-				_, _ = conn.Request(cfgCtx, "session/set_config_option", map[string]any{
+				_, err = conn.Request(cfgCtx, "session/set_config_option", map[string]any{
 					"sessionId": sessionID,
 					"configId":  modeConfigID,
 					"value":     targetMode,
 				})
 			} else {
-				_, _ = conn.Request(cfgCtx, "session/set_mode", map[string]any{
+				_, err = conn.Request(cfgCtx, "session/set_mode", map[string]any{
 					"sessionId": sessionID,
 					"modeId":    targetMode,
 				})
 			}
 			cfgCancel()
+			if restricted && acpBypassMode(curMode) && err != nil {
+				failResult("failed", fmt.Sprintf("leave ACP bypass mode: %v", err))
+				return
+			}
 		}
 
 		if model := strings.TrimSpace(opts.Model); model != "" {
@@ -666,7 +767,7 @@ func executeACP(
 		switch {
 		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			status = "timeout"
-			errMsg = fmt.Sprintf("%s timed out after %s", spec.id, opts.Timeout)
+			errMsg = formatCLITimeoutMessage(spec.id, opts.Timeout)
 		case errors.Is(runCtx.Err(), context.Canceled):
 			status = "aborted"
 			errMsg = "execution cancelled"

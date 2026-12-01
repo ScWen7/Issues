@@ -8,10 +8,9 @@ interface Props {
   effectiveSOPKey: string
   creatingSubSOP: boolean
   isDirty: boolean
-  savingMaxParallel: boolean
   onSelectTemplate: (sopKey: string) => void
   onStartCreateTemplate: () => void
-  onMaxParallelChange: (value: number) => void
+  onOpenProjectParallel?: () => void
 }
 
 export function TemplateStrip({
@@ -20,10 +19,9 @@ export function TemplateStrip({
   effectiveSOPKey,
   creatingSubSOP,
   isDirty,
-  savingMaxParallel,
   onSelectTemplate,
   onStartCreateTemplate,
-  onMaxParallelChange,
+  onOpenProjectParallel,
 }: Props) {
   const activeTabRef = useRef<HTMLButtonElement | null>(null)
 
@@ -142,33 +140,17 @@ export function TemplateStrip({
           <span>新建</span>
         </button>
 
-        {showMaxParallel && (
+        {showMaxParallel && onOpenProjectParallel && (
           <>
             <span className="wf-tpl-divider" aria-hidden="true" />
-            <div
-              className="wf-parallel-control"
-              title="项目级设置：多仓并行开发最大并发数，修改后立即生效，不随模板保存"
+            <button
+              type="button"
+              className="btn ghost xs wf-parallel-link"
+              title="在项目设置中调整多仓并行开发上限"
+              onClick={onOpenProjectParallel}
             >
-              <span className="wf-parallel-label">跨仓并发</span>
-              <div className="wf-parallel-seg" role="group" aria-label="跨仓最大并发数">
-                {[1, 2, 3, 4].map((num) => (
-                  <button
-                    key={num}
-                    type="button"
-                    disabled={savingMaxParallel}
-                    aria-pressed={currentMaxParallel === num}
-                    className={`wf-parallel-btn tabular-nums ${
-                      currentMaxParallel === num ? 'active' : ''
-                    }`}
-                    onClick={() => {
-                      if (currentMaxParallel !== num) onMaxParallelChange(num)
-                    }}
-                  >
-                    {num}
-                  </button>
-                ))}
-              </div>
-            </div>
+              <span className="tabular-nums">跨仓并发: {currentMaxParallel}</span>
+            </button>
           </>
         )}
       </div>

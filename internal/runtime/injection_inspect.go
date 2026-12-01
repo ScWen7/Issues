@@ -178,6 +178,12 @@ func summarizeInjectedMCPServers(
 			hasKnowledgeCatalog := false
 			hasSkillsCatalog := false
 			for _, a := range srv.Args {
+				if a == "--rules-catalog" {
+					tools = append(tools, "read_rule")
+				}
+				if a == "--task-context" {
+					tools = append(tools, "read_task_context")
+				}
 				if a == "--knowledge-catalog" {
 					hasKnowledgeCatalog = true
 				}

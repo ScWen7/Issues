@@ -467,3 +467,173 @@ func TestMultiRepoDAGTakeoverHandbackReverifiesOnlyEditedRepo(t *testing.T) {
 	}
 }
 
+func TestSteerDuringReviewRedirectsToPrecedingCodingAgent(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Verify StageSOP.SteerAgentStepKey on _final_gate (check/review only) and multi-agent SOPs.
+	finalGateSOP := domain.StageSOP{
+		SOPKey: domain.SOPKeyFinalGate,
+		Steps: []domain.StepSpec{
+			{Key: "check", Name: "集成校验", Kind: domain.StepKindCheck, Commands: []string{"true"}},
+			{Key: "review", Name: "终审", Kind: domain.StepKindReview, ModelAlias: "reviewer"},
+		},
+	}
+	if got := finalGateSOP.SteerAgentStepKey("review"); got != "" {
+		t.Fatalf("expected empty steer target on final_gate SOP, got %q", got)
+	}
+	multiAgentSOP := domain.StageSOP{
+		Steps: []domain.StepSpec{
+			{Key: "design", Name: "模块设计", Kind: domain.StepKindAgent},
+			{Key: "code", Name: "编码实现", Kind: domain.StepKindAgent},
+			{Key: "check", Name: "构建检查", Kind: domain.StepKindCheck},
+			{Key: "review", Name: "独立审查", Kind: domain.StepKindReview},
+		},
+	}
+	if got := multiAgentSOP.SteerAgentStepKey("review"); got != "code" {
+		t.Fatalf("expected review to redirect to nearest preceding agent 'code', got %q", got)
+	}
+	if got := multiAgentSOP.SteerAgentStepKey("check"); got != "code" {
+		t.Fatalf("expected check to redirect to nearest preceding agent 'code', got %q", got)
+	}
+	if got := multiAgentSOP.SteerAgentStepKey("design"); got != "design" {
+		t.Fatalf("expected design agent step to stay 'design', got %q", got)
+	}
+
+	// 2. Full workflow integration: design -> code -> check -> review; block while review #2 runs, then SteerRun!
+	reviewStartedCh := make(chan struct{}, 1)
+	var mu sync.Mutex
+	reviewCount := 0
+	type steerCall struct {
+		attemptID string
+		gateTool  string
+		prompt    string
+	}
+	var callsAfterSteer []steerCall
+	steered := false
+
+	implSteps := []domain.StepSpec{
+		{Key: "design", Name: "模块设计", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+		{Key: "code", Name: "编码实现", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+		{Key: "check", Name: "构建检查", Kind: domain.StepKindCheck, Commands: []string{"test -f app.txt"}},
+		{Key: "review", Name: "独立审查", Kind: domain.StepKindReview, ModelAlias: "reviewer", GateTool: "submit_review_result"},
+	}
+
+	eng, store, _, run, _, _ := setupTakeoverSingleSOPFixture(t, implSteps, func(callCtx context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		switch req.GateTool {
+		case "submit_implement_result":
+			mu.Lock()
+			if steered {
+				callsAfterSteer = append(callsAfterSteer, steerCall{attemptID: req.AttemptID, gateTool: req.GateTool, prompt: req.Prompt})
+			}
+			mu.Unlock()
+			_ = os.WriteFile(filepath.Join(req.WorkspacePath, "app.txt"), []byte("code-ok\n"), 0o644)
+			return runtime.ExecuteResult{
+				SessionID:      "sess-" + req.AttemptID,
+				GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: json.RawMessage(`{"verdict":"pass","summary":"implemented","changed_files":["app.txt"]}`)},
+			}, nil
+		case "submit_review_result":
+			mu.Lock()
+			reviewCount++
+			n := reviewCount
+			if steered {
+				callsAfterSteer = append(callsAfterSteer, steerCall{attemptID: req.AttemptID, gateTool: req.GateTool, prompt: req.Prompt})
+			}
+			mu.Unlock()
+			if n == 2 {
+				select {
+				case reviewStartedCh <- struct{}{}:
+				default:
+				}
+				<-callCtx.Done()
+				return runtime.ExecuteResult{}, callCtx.Err()
+			}
+			return runtime.ExecuteResult{
+				SessionID:      "sess-rev",
+				GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: json.RawMessage(`{"verdict":"pass","review_summary":"ok"}`)},
+			}, nil
+		default:
+			return (&runtime.MockExecutor{}).Execute(callCtx, req)
+		}
+	})
+
+	// Start async retry directly at review so review call #2 blocks waiting for mid-flight steer.
+	if err := eng.StartRetryStageStepAsync(ctx, workflow.RetryStageStepInput{
+		RunID:    run.ID,
+		StageKey: domain.StageImplement,
+		StepKey:  "review",
+		Cascade:  true,
+		Async:    true,
+	}); err != nil {
+		t.Fatalf("StartRetryStageStepAsync review failed: %v", err)
+	}
+	select {
+	case <-reviewStartedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for running review step")
+	}
+
+	mu.Lock()
+	steered = true
+	mu.Unlock()
+
+	// Steer mid-flight while review is running (StepKey omitted, as older clients might omit it).
+	steerRes, err := eng.SteerRun(ctx, workflow.SteerRunInput{
+		RunID:       run.ID,
+		Instruction: "补上越权错误提示文案",
+	})
+	if err != nil {
+		t.Fatalf("SteerRun while review running failed: %v", err)
+	}
+	if !steerRes.WasRunning {
+		t.Fatalf("expected WasRunning=true")
+	}
+	if steerRes.TargetStep != "code" {
+		t.Fatalf("expected steer TargetStep='code' (not 'review' or 'design'), got %q", steerRes.TargetStep)
+	}
+
+	attempts, err := store.ListNodeAttempts(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepByAttemptID := make(map[string]string, len(attempts))
+	for _, a := range attempts {
+		stepByAttemptID[a.ID] = a.EffectiveStepKey()
+	}
+
+	mu.Lock()
+	recorded := append([]steerCall(nil), callsAfterSteer...)
+	mu.Unlock()
+
+	var seq []string
+	var codePrompts []string
+	for _, c := range recorded {
+		sk := stepByAttemptID[c.attemptID]
+		seq = append(seq, sk)
+		if c.gateTool == "submit_implement_result" {
+			codePrompts = append(codePrompts, c.prompt)
+		} else if strings.Contains(c.prompt, "[人工中途纠偏]") {
+			t.Fatalf("steer instruction must NOT be sent directly to %s prompt, got:\n%s", sk, c.prompt)
+		}
+	}
+
+	if len(codePrompts) != 1 || !strings.Contains(codePrompts[0], "[人工中途纠偏] 补上越权错误提示文案") {
+		t.Fatalf("expected exactly 1 steered code prompt containing instruction, got %+v", codePrompts)
+	}
+	if len(seq) != 2 || seq[0] != "code" || seq[1] != "review" {
+		t.Fatalf("expected cascade AI sequence [code, review], got %v", seq)
+	}
+
+	// Explicit StepKey: "review" must also redirect cleanly to "code".
+	resExplicit, err := eng.SteerRun(ctx, workflow.SteerRunInput{
+		RunID:       run.ID,
+		StepKey:     "review",
+		Instruction: "确认日志脱敏",
+	})
+	if err != nil {
+		t.Fatalf("SteerRun with explicit review stepKey failed: %v", err)
+	}
+	if resExplicit.TargetStep != "code" {
+		t.Fatalf("expected explicit review stepKey to redirect to 'code', got %q", resExplicit.TargetStep)
+	}
+}
+

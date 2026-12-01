@@ -27,6 +27,7 @@ export interface ProviderModelOption {
 }
 
 export interface ProviderHealth {
+  readOnlySupported?: boolean
   provider: string
   label: string
   binary: string
@@ -102,6 +103,57 @@ export interface ProjectGitInfo {
   repos?: RepoGitStatus[]
 }
 
+export type UserRole = 'admin' | 'member'
+
+export interface User {
+  id: string
+  username: string
+  displayName: string
+  email?: string
+  role: UserRole
+  title?: string
+  disabled?: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface AuthStatusResponse {
+  setupRequired: boolean
+  authenticated: boolean
+  user: User | null
+}
+
+export type StageOwners = Partial<Record<StageKey, string>>
+export type AssignmentReason = 'task_created' | 'manual' | 'clarify_freeze' | 'plan_approve' | 'ready_for_accept' | 'acceptance_reject' | 'stage_rework'
+
+export interface TaskAssignmentEvent {
+  id: string
+  taskId: string
+  projectId: string
+  stageKey?: StageKey
+  fromAssigneeId?: string
+  toAssigneeId?: string
+  assignedById?: string
+  reason: AssignmentReason
+  note?: string
+  createdAt: string
+}
+
+export type NotificationKind = 'task_assigned' | 'stage_handoff' | 'ready_for_accept' | 'acceptance_rejected'
+
+export interface Notification {
+  id: string
+  userId: string
+  taskId?: string
+  projectId?: string
+  kind: NotificationKind
+  title: string
+  body?: string
+  actorId?: string
+  readAt?: string
+  createdAt: string
+}
+
 export interface Project {
   id: string
   name: string
@@ -113,6 +165,7 @@ export interface Project {
   modelAliases?: Record<string, ModelSpec>
   previewUrlTemplate?: string
   implementMaxParallel?: number
+  defaultStageOwners?: StageOwners
   createdAt: string
   updatedAt?: string
 }
@@ -162,6 +215,10 @@ export interface Task {
   agreementVersion: number
   agreement: WorkAgreement
   status: string
+  createdBy: string
+  currentAssigneeId: string
+  stageOwners?: StageOwners
+  handoffNote: string
   externalRef?: ExternalRef
   createdAt: string
   readyForAcceptAt?: string
@@ -271,6 +328,7 @@ export interface StepSpec {
   modelAlias?: string
   gateTool?: string
   promptTemplate?: string
+  timeoutMinutes?: number
   commands?: string[]
   onFail?: StepOnFail
 }
@@ -336,6 +394,7 @@ export interface NodePassRecord {
 }
 
 export interface StagePlanNode {
+  sourcePlanNodeId?: string
   id: string
   activationId: string
   runId: string
@@ -566,6 +625,7 @@ export interface Run {
   repoWorkspaces?: Record<string, { repoKey: string; repoPath: string; workspacePath: string; branch?: string; baseCommit?: string; headCommit?: string }>
   humanTakeover?: HumanTakeoverState
   status: string
+  updatedAt?: string
   createdAt: string
 }
 
@@ -579,6 +639,7 @@ export interface NodeActivation {
   status: string
   triggeredBy: string
   sopSnapshot?: StageSOP
+  subSopSnapshots?: Record<string, StageSOP>
 }
 
 export interface TokenUsage {
@@ -767,6 +828,9 @@ export interface AcceptanceDecision {
   reason?: string
   targetReworkNode?: string
   decidedBy?: string
+  decidedByUserId?: string
+  confirmedAcIds?: string[]
+  confirmedManualItems?: string[]
   createdAt: string
 }
 
@@ -791,6 +855,7 @@ export interface DecisionQuestion {
 }
 
 export interface HumanGate {
+  attemptId?: string
   id: string
   taskId: string
   runId: string
@@ -988,6 +1053,7 @@ export interface RunDetailResponse {
   contextReceipts: ContextReceipt[]
   events: AttemptEvent[]
   workspaceState?: WorkspaceState
+  eventCursor?: string
   workspaceWait?: WorkspaceWaitState | null
 }
 

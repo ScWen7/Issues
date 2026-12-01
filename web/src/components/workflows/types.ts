@@ -101,6 +101,7 @@ export function normalizeStepForCompare(step: StepSpec) {
     modelAlias: step.modelAlias || '',
     gateTool: step.gateTool || '',
     promptTemplate: step.promptTemplate || '',
+    timeoutMinutes: step.timeoutMinutes ?? 0,
     onFail: step.onFail || '',
     commands: step.commands ?? [],
   }
@@ -136,6 +137,9 @@ export function sanitizeStepsForSave(steps: DraftStep[]): StepSpec[] {
       ...(modelAlias ? { modelAlias } : {}),
       ...(gateTool ? { gateTool } : {}),
       ...(promptTemplate ? { promptTemplate } : {}),
+      ...(step.timeoutMinutes !== undefined && Number.isInteger(step.timeoutMinutes) && step.timeoutMinutes > 0
+        ? { timeoutMinutes: Math.trunc(step.timeoutMinutes) }
+        : {}),
       ...(step.onFail ? { onFail: step.onFail } : {}),
     }
   })
@@ -167,6 +171,7 @@ export function convertStepKind(
       agentId: undefined,
       modelAlias: undefined,
       promptTemplate: undefined,
+      timeoutMinutes: undefined,
       commands: existingCmds.length > 0 ? [...(step.commands ?? [])] : ['go test ./...'],
     }
   }
@@ -276,9 +281,9 @@ export function resolveStepBinding(
         : ''
       return {
         subtitle: compactSpec
-          ? `${agent.name} · 槽位 ${eff.alias} → ${compactSpec}`
-          : `${agent.name} · 槽位 ${eff.alias} · ${eff.statusLabel}`,
-        detail: `${agent.role ? `${agent.role} · ` : ''}槽位 ${eff.alias}（本机：${eff.specLabel}）`,
+          ? `${agent.name} · 模型 ${eff.alias} → ${compactSpec}`
+          : `${agent.name} · 模型 ${eff.alias} · ${eff.statusLabel}`,
+        detail: `${agent.role ? `${agent.role} · ` : ''}模型 ${eff.alias}（本机：${eff.specLabel}）`,
         ready: eff.ready,
         readyLabel: eff.statusLabel,
       }
@@ -297,17 +302,17 @@ export function resolveStepBinding(
   const defaultAlias = project.defaultModelAlias || globalAliases?.defaultAlias || 'implementer'
   const explicitAlias = (step.modelAlias || '').trim()
   const effectiveAlias = explicitAlias || defaultAlias
-  const prefix = explicitAlias ? `槽位 ${effectiveAlias}` : `默认槽位 ${effectiveAlias}`
+  const prefix = explicitAlias ? `模型 ${effectiveAlias}` : `默认模型 ${effectiveAlias}`
   const projSpec = project.modelAliases?.[effectiveAlias]
   const globSpec = globalAliases?.aliases?.[effectiveAlias]
   const effSpec = projSpec?.provider ? projSpec : globSpec
 
   if (!effSpec?.provider) {
     return {
-      subtitle: `${prefix} · 待映射`,
-      detail: '尚未在项目或全局绑定模型 CLI',
+      subtitle: `${prefix} · 待配置模型`,
+      detail: '尚未在项目或全局配置对应的本机模型',
       ready: false,
-      readyLabel: '待映射',
+      readyLabel: '待配置模型',
     }
   }
 
@@ -317,7 +322,7 @@ export function resolveStepBinding(
     subtitle: `${prefix} · ${compactSpec}`,
     detail: formatSpecLabel(effSpec, providers),
     ready,
-    readyLabel: ready ? '已映射' : 'CLI 未就绪',
+    readyLabel: ready ? '已就绪' : 'CLI 未就绪',
   }
 }
 
@@ -363,6 +368,13 @@ export function validateSOPDraft(
       const validCmds = (st.commands ?? []).map((c) => c.trim()).filter(Boolean)
       if (validCmds.length === 0) {
         err = '检查步骤至少需要 1 条非空命令'
+      }
+    }
+
+    const timeout = st.timeoutMinutes
+    if (!err && st.kind !== 'check' && timeout !== undefined && timeout !== 0) {
+      if (!Number.isInteger(timeout) || timeout < 1 || timeout > 240) {
+        err = '单次尝试超时上限须为 1–240 的整数分钟'
       }
     }
 

@@ -47,7 +47,7 @@ func configureManagedCmd(cmd *exec.Cmd) {
 }
 
 // killProcessGroup terminates the child process and its descendants. When grace > 0,
-// it sends SIGTERM first and schedules a SIGKILL timer that callers should Stop once Wait returns.
+// it sends SIGTERM first and schedules SIGKILL. Call finishProcessGroupKill after Wait.
 func killProcessGroup(cmd *exec.Cmd, grace time.Duration) *time.Timer {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return nil
@@ -61,6 +61,16 @@ func killProcessGroup(cmd *exec.Cmd, grace time.Duration) *time.Timer {
 	return time.AfterFunc(grace, func() {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	})
+}
+
+func finishProcessGroupKill(cmd *exec.Cmd, killTimer *time.Timer) {
+	if killTimer == nil {
+		return
+	}
+	killTimer.Stop()
+	if cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 }
 
 func isBlockedInheritedEnvKey(k string) bool {

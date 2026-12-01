@@ -759,7 +759,6 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 			}
 			startedMsg = fmt.Sprintf("，已自动启动首节点「%s」", entry.Name)
 		}
-		s.emitEntityChanged("task", created.Task.ID, created.Task.ProjectID, "created")
 		return copilotToolResp{
 			Text: fmt.Sprintf("已创建需求任务「%s」（Task: `%s`，Run: `%s`，SOP: %s）%s。", created.Task.Title, created.Task.ID, created.Run.ID, created.Run.TemplateSnapshot.Name, startedMsg),
 			Action: &domain.PlatformAction{

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -17,13 +18,19 @@ type receiptVerifiedSnapshots struct {
 
 // verifyReceiptSnapshots preserves the snapshots taken when validation completed.
 func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project, task domain.Task, run domain.Run, act domain.NodeActivation, planNodes []domain.StagePlanNode, attempts []domain.NodeAttempt, workDir func(domain.NodeAttempt) string) (*receiptVerifiedSnapshots, error) {
-	verifiedByWorkDir := make(map[string]domain.NodeAttempt)
+	// Check carried evidence independently even when a rerun shares its workspace.
+	type verificationGroup struct{ dir, sourceNode string }
+	verifiedGroups := make(map[verificationGroup]domain.NodeAttempt)
 	for _, a := range attempts {
 		if a.Status != domain.NodeStatusSucceeded {
 			continue
 		}
 		wd := workDir(a)
-		prev, exists := verifiedByWorkDir[wd]
+		group := verificationGroup{dir: wd}
+		if a.ActivationID != act.ID {
+			group.sourceNode = a.PlanNodeID
+		}
+		prev, exists := verifiedGroups[group]
 		validation := a.StepKind == domain.StepKindCheck || a.StepKind == domain.StepKindReview
 		prevValidation := prev.StepKind == domain.StepKindCheck || prev.StepKind == domain.StepKindReview
 		completed, prevCompleted := a.StartedAt, prev.StartedAt
@@ -34,13 +41,14 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 			prevCompleted = *prev.FinishedAt
 		}
 		if !exists || (validation && !prevValidation) || (validation == prevValidation && !completed.Before(prevCompleted)) {
-			verifiedByWorkDir[wd] = a
+			verifiedGroups[group] = a
 		}
 	}
 	snaps := make(map[string]string)
 	headCommit := ""
 	var driftReasons []string
-	for wd, verified := range verifiedByWorkDir {
+	for group, verified := range verifiedGroups {
+		wd := group.dir
 		var live runtime.WorkspaceSnapshot
 		var snapErr error
 		if strings.TrimSpace(wd) != "" {
@@ -73,16 +81,17 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 			driftReasons = append(driftReasons, reason)
 			now := time.Now().UTC()
 			for _, pn := range planNodes {
-				if workDir(domain.NodeAttempt{PlanNodeID: pn.ID}) != wd {
+				if workDir(domain.NodeAttempt{PlanNodeID: pn.ID}) != wd || (group.sourceNode != "" && group.sourceNode != pn.ID) {
 					continue
 				}
+				pn.SourcePlanNodeID = ""
 				pn.Status, pn.ErrorMessage, pn.UpdatedAt = domain.PlanNodeStatusFailed, reason, now
 				if err := e.store.UpdateStagePlanNode(ctx, pn); err != nil {
 					return nil, err
 				}
 			}
 			for _, a := range attempts {
-				if workDir(a) != wd {
+				if a.ActivationID != act.ID || group.sourceNode != "" || workDir(a) != wd {
 					continue
 				}
 				a.Stale, a.StaleReason = true, reason
@@ -118,4 +127,34 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 		snaps = nil
 	}
 	return &receiptVerifiedSnapshots{HeadCommit: headCommit, RepoSnapshots: snaps}, nil
+}
+
+// A read-only review can discover drift before receipt publication. Invalidate
+// prior checks and waivers for this repo so a final-gate retry cannot reuse them.
+func (e *Engine) invalidateChangedReviewWorkspace(ctx context.Context, inv StageInvocation, reason string) error {
+	repoKey := effectivePlanNodeRepoKey(inv.Project, inv.Activation, *inv.PlanNodeSpec)
+	return e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		nodes, err := tx.ListStagePlanNodes(ctx, inv.Activation.ID)
+		if err != nil {
+			return err
+		}
+		for _, pn := range nodes {
+			if effectivePlanNodeRepoKey(inv.Project, inv.Activation, pn.Spec) != repoKey {
+				continue
+			}
+			if pn.Status != domain.PlanNodeStatusSucceeded && pn.ID != inv.PlanNodeID {
+				continue
+			}
+			if err := tx.MarkAttemptsStaleByPlanNode(ctx, inv.Activation.ID, pn.ID, reason); err != nil {
+				return err
+			}
+			if pn.ID != inv.PlanNodeID && pn.Spec.EffectiveKind() == domain.PlanNodeKindSubSOP {
+				pn.Status, pn.SourcePlanNodeID, pn.ErrorMessage, pn.UpdatedAt = domain.PlanNodeStatusFailed, "", reason, time.Now().UTC()
+				if err := tx.UpdateStagePlanNode(ctx, pn); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }

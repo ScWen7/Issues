@@ -18,6 +18,7 @@ import {
   History,
   Link2,
   MessageSquare,
+  MoreHorizontal,
   PanelRight,
   Play,
   RotateCcw,
@@ -43,10 +44,12 @@ import type {
   StageProgress,
   StageSOP,
   StepProgress,
+  Task,
+  TaskAssignmentEvent,
+  User,
 } from '../types'
 import {
   buildTaskUrl,
-  buildTimelineFromAttemptEvents,
   compactDecisionTopic,
   copyTextToClipboard,
   deriveMacroStatus,
@@ -61,18 +64,25 @@ import {
   parseImplementPayload,
   parseReviewPayload,
   resolvePlanNodeSopName,
+  resolveSteerTargetStep,
 } from '../utils'
 import { AcceptanceReceiptCard } from './AcceptanceReceiptCard'
 import { AlignmentStageView } from './AlignmentStageView'
+import { AssignmentPopover } from './AssignmentPopover'
 import { DiffViewer } from './DiffViewer'
 import { MarkdownRenderer } from './MarkdownRenderer'
-import { PlanNodeTrack, summarizePlanNodes } from './PlanNodeTrack'
+import { PlanNodeTrack } from './PlanNodeTrack'
 import { StageBar } from './StageBar'
 import { StepDetailCard, type StepUpstreamHint } from './StepDetailCard'
+import { useAttemptTimeline } from './useAttemptTimeline'
 import { StepFlow } from './StepFlow'
+import { usePopoverDismiss } from './usePopoverDismiss'
 
 interface TaskWorkspaceProps {
   detail: RunDetailResponse
+  users: User[]
+  assignmentEvents: TaskAssignmentEvent[]
+  onAssigned: (result: { task: Task; assignmentEvents: TaskAssignmentEvent[] }) => void
   project?: Project
   implementTemplates?: StageSOP[]
   aliases: string[]
@@ -89,6 +99,8 @@ interface TaskWorkspaceProps {
   onConfirmStage: (input: {
     nodeKey: 'clarify' | 'plan'
     expectedAttemptId: string
+    nextAssigneeId?: string
+    handoffNote?: string
     confirmedAcIds?: string[]
     addAcs?: { text: string; source?: string; confirmed?: boolean }[]
     addDecisions?: { questionId?: string; prompt: string; answer: string }[]
@@ -128,6 +140,7 @@ interface TaskWorkspaceProps {
     cascade: boolean
     modelAlias?: string
     promptOverride?: string
+    latestCheckCommands?: string[]
   }) => Promise<void>
   onWaiveStageStep?: (input: {
     stageKey: StageKey
@@ -158,6 +171,8 @@ interface TaskWorkspaceProps {
     reworkNodeKeys?: string[]
     confirmedAcIds?: string[]
     confirmAllAcs?: boolean
+    confirmedManualItems?: string[]
+    confirmAllManualItems?: boolean
     autoStartRework?: boolean
   }) => Promise<void>
   onOpenRetry: (stageKey: StageKey, planNodeKey?: string) => void
@@ -173,11 +188,31 @@ interface TaskWorkspaceProps {
 type WorkspaceTab = 'flow' | 'diff' | 'verify'
 
 const CTX_ASIDE_STORAGE_KEY = 'ap.ws.ctxAside'
-const PKG_TRACK_STORAGE_KEY = 'ap.ws.pkgTrack'
+const PKG_TRACK_PREF_KEY = 'ap.exec.pkg_dag_pref.v2'
 const INSP_TAB_STORAGE_KEY = 'ap.ws.insp.tab'
 const INSP_WIDTH_STORAGE_KEY = 'ap.ws.insp.width'
 const OPEN_TOOL_STORAGE_KEY = 'ap.ws.openTool'
 const DEFAULT_INSP_WIDTH = 400
+
+type PkgTrackPref = 'expanded' | 'collapsed' | null
+
+function readStoredPkgTrackPref(): PkgTrackPref {
+  try {
+    const raw = window.localStorage.getItem(PKG_TRACK_PREF_KEY)
+    if (raw === 'expanded' || raw === 'collapsed') return raw
+  } catch {
+    // Ignore storage errors
+  }
+  return null
+}
+
+function writeStoredPkgTrackPref(pref: 'expanded' | 'collapsed') {
+  try {
+    window.localStorage.setItem(PKG_TRACK_PREF_KEY, pref)
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 type LocalOpenTool = 'finder' | 'vscode' | 'cursor' | 'terminal'
 
@@ -198,24 +233,6 @@ function readStoredOpenTool(): LocalOpenTool {
     // Ignore storage errors
   }
   return 'vscode'
-}
-
-function readStoredBool(key: string, defaultValue: boolean): boolean {
-  try {
-    const raw = window.localStorage.getItem(key)
-    if (raw === null) return defaultValue
-    return raw === '1' || raw === 'true' || raw === 'open'
-  } catch {
-    return defaultValue
-  }
-}
-
-function writeStoredBool(key: string, value: boolean) {
-  try {
-    window.localStorage.setItem(key, value ? '1' : '0')
-  } catch {
-    // Ignore storage errors
-  }
 }
 
 type InspectorTab = 'overview' | 'spec' | 'workspace'
@@ -319,6 +336,9 @@ function pickActiveStepKey(steps: StepProgress[], preferredKey?: string): string
 
 export function TaskWorkspace({
   detail,
+  users,
+  assignmentEvents,
+  onAssigned,
   project,
   implementTemplates = [],
   aliases,
@@ -360,7 +380,6 @@ export function TaskWorkspace({
     deliveryReceipts,
     acceptanceDecisions = [],
     contextReceipts,
-    workspaceState,
     workspaceWait,
   } = detail
 
@@ -403,9 +422,7 @@ export function TaskWorkspace({
     }
   })
   const [ctxDrawerOpen, setCtxDrawerOpen] = useState(false)
-  const [pkgTrackCollapsed, setPkgTrackCollapsed] = useState<boolean>(() =>
-    readStoredBool(PKG_TRACK_STORAGE_KEY, false),
-  )
+  const [pkgTrackPref, setPkgTrackPref] = useState<PkgTrackPref>(() => readStoredPkgTrackPref())
   const [inspTab, setInspTab] = useState<InspectorTab>(() => readStoredInspectorTab())
   const [inspectorWidth, setInspectorWidth] = useState(() => readStoredInspectorWidth())
   const [inspectorResizing, setInspectorResizing] = useState(false)
@@ -427,9 +444,10 @@ export function TaskWorkspace({
   const [handbackExpanded, setHandbackExpanded] = useState(false)
   const [handbackNote, setHandbackNote] = useState('')
   const [handbackPlanNodeKey, setHandbackPlanNodeKey] = useState('')
-  const [steerOpen, setSteerOpen] = useState(false)
   const [steerText, setSteerText] = useState('')
   const [steering, setSteering] = useState(false)
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false)
+  const moreMenuRef = usePopoverDismiss(moreMenuOpen, setMoreMenuOpen)
   const [preferredOpenTool, setPreferredOpenTool] = useState<LocalOpenTool>(() => readStoredOpenTool())
   const [openToolMenuOpen, setOpenToolMenuOpen] = useState(false)
   const [openingWorkspace, setOpeningWorkspace] = useState(false)
@@ -523,14 +541,6 @@ export function TaskWorkspace({
       progress.activeStepKey || activeStageObj?.activeStepKey,
     )
   }, [livePlanNode, activeStageObj, progress.activeStepKey])
-
-  const activeStepObj = useMemo(() => {
-    if (livePlanNode) {
-      return livePlanNode.steps?.find((st) => st.key === liveStepKey) ?? livePlanNode.steps?.[0]
-    }
-    if (!activeStageObj) return undefined
-    return activeStageObj.steps.find((st) => st.key === liveStepKey) ?? activeStageObj.steps[0]
-  }, [livePlanNode, activeStageObj, liveStepKey])
 
   const viewingStageKey: StageKey = selection?.stageKey ?? activeStageKey
   const viewingStage = useMemo(
@@ -844,12 +854,12 @@ export function TaskWorkspace({
     })
   }, [showPlanNodeRail, activePlanNode, viewingPlanNodes])
 
-  // Header status derived cleanly via unified macro status logic + active step detail.
+  // Header status derived cleanly via unified macro status logic.
   let headerStatus = deriveMacroStatus(task, progress)
-  if (isRunning && activeStageObj && activeStageObj.steps.length > 1 && activeStepObj) {
+  if (isRunning && activeStageObj) {
     headerStatus = {
       ...headerStatus,
-      label: `${activeStageObj.name} · ${activeStepObj.name}中`,
+      label: `${activeStageObj.name}中`,
       tone: 'running',
     }
   } else if (task.status === 'accepted') {
@@ -931,16 +941,9 @@ export function TaskWorkspace({
     }
   }, [alignmentReviewStep, attempts])
 
-  const stageEvents = useMemo(
-    () =>
-      displayedAttempt
-        ? liveEvents.filter((ev) => ev.attemptId === displayedAttempt.id)
-        : [],
-    [liveEvents, displayedAttempt?.id],
-  )
-  const stageTimelineSteps = useMemo(
-    () => buildTimelineFromAttemptEvents(stageEvents, isDisplayedStepRunning),
-    [stageEvents, isDisplayedStepRunning],
+  const stageTimelineSteps = useAttemptTimeline(
+    activeTab === 'flow' && !showAlignmentChat && viewingStep ? displayedAttempt?.id : undefined,
+    liveEvents, isDisplayedStepRunning, onNotify,
   )
 
   // File change badge from diff, latest check/implement attempt, or receipt.
@@ -995,13 +998,66 @@ export function TaskWorkspace({
       run.status === 'ready_for_accept' ||
       activeStageKey === 'implement' ||
       activeStageKey === 'accept')
-  const canSteer =
+
+  const focusedNodeLiveStep = useMemo(() => {
+    const steps = effectiveViewingStage?.steps ?? []
+    return (
+      steps.find((st) => !st.stale && st.status === 'running') ??
+      steps.find((st) => st.key === effectiveViewingStage?.activeStepKey) ??
+      viewingStep
+    )
+  }, [effectiveViewingStage, viewingStep])
+
+  const steerTargetStep = useMemo(
+    () =>
+      effectiveViewingStage
+        ? resolveSteerTargetStep(effectiveViewingStage.steps, focusedNodeLiveStep?.key)
+        : undefined,
+    [effectiveViewingStage, focusedNodeLiveStep?.key],
+  )
+
+  const steerCascadeStepNames = useMemo(() => {
+    if (!effectiveViewingStage || !steerTargetStep) return []
+    const idx = effectiveViewingStage.steps.findIndex((st) => st.key === steerTargetStep.key)
+    if (idx < 0) return []
+    return effectiveViewingStage.steps.slice(idx + 1).map((st) => st.name)
+  }, [effectiveViewingStage, steerTargetStep])
+
+  const isFocusedPackageRunning = showPlanNodeRail
+    ? Boolean(
+        activePlanNode &&
+          activePlanNode.status === 'running' &&
+          activePlanNode.kind === 'sub_sop' &&
+          !activePlanNode.isFinalGate &&
+          !activePlanNode.isForEachParent,
+      )
+    : viewingStage?.status === 'running'
+
+  const showSteerDock = Boolean(
     !isTakeover &&
-    Boolean(onSteerRun) &&
-    !isViewingOther &&
-    task.status !== 'accepted' &&
-    viewingStage?.key === 'implement' &&
-    Boolean(implementStage?.activationId)
+      onSteerRun &&
+      task.status !== 'accepted' &&
+      viewingStage?.key === 'implement' &&
+      viewingStage.activationId === activeStageObj?.activationId &&
+      isRunning &&
+      isFocusedPackageRunning &&
+      steerTargetStep,
+  )
+
+  const steerChangedCount = useMemo(() => {
+    if (activePlanNode?.repoKey && diffData?.repos && diffData.repos.length > 0) {
+      const repoDiff = diffData.repos.find((r) => r.repoKey === activePlanNode.repoKey)
+      if (repoDiff) return repoDiff.files?.length ?? 0
+    }
+    return changedFileCount
+  }, [activePlanNode?.repoKey, diffData?.repos, changedFileCount])
+
+  const otherRunningCount = useMemo(() => {
+    if (!showPlanNodeRail) return 0
+    return viewingPlanNodes.filter(
+      (n) => !n.parentNodeKey && n.nodeKey !== activePlanNode?.nodeKey && n.status === 'running',
+    ).length
+  }, [showPlanNodeRail, viewingPlanNodes, activePlanNode?.nodeKey])
 
   async function handleTakeoverClick() {
     if (!onTakeoverRun || takingOver) return
@@ -1012,7 +1068,6 @@ export function TaskWorkspace({
     setTakingOver(true)
     try {
       await onTakeoverRun()
-      setSteerOpen(false)
       setReworkOpen(false)
     } finally {
       setTakingOver(false)
@@ -1042,25 +1097,27 @@ export function TaskWorkspace({
 
   async function handleSteerSubmit() {
     const instruction = steerText.trim()
-    if (!onSteerRun || !instruction || steering) return
+    if (!onSteerRun || !instruction || steering || !steerTargetStep || !viewingStage) return
     const targetPlanNodeKey =
       activePlanNode && !activePlanNode.isFinalGate && !activePlanNode.isForEachParent
         ? activePlanNode.nodeKey
         : implementPlanNodes.length === 1
           ? implementPlanNodes[0].nodeKey
           : undefined
-    if (implementPlanNodes.length > 1 && !targetPlanNodeKey) {
-      onNotify?.('当前有多个并行工作包，请先点击选中要纠偏的具体工作包卡片', true)
-      return
-    }
     setSteering(true)
     try {
       await onSteerRun({
         instruction,
         planNodeKey: targetPlanNodeKey,
+        stepKey: steerTargetStep.key,
       })
       setSteerText('')
-      setSteerOpen(false)
+      setSelectedAttemptId(null)
+      if (!showPlanNodeRail || !livePlanNode || activePlanNode?.nodeKey === livePlanNode.nodeKey) {
+        setSelection(null)
+      } else {
+        setSelection({ stageKey: viewingStage.key, stepKey: steerTargetStep.key })
+      }
     } finally {
       setSteering(false)
     }
@@ -1109,7 +1166,8 @@ export function TaskWorkspace({
 
   const [copyLinkState, setCopyLinkState] = useState<'idle' | 'copied' | 'failed'>('idle')
   const [copyAnnouncement, setCopyAnnouncement] = useState('')
-  const [justFinalizedRunId, setJustFinalizedRunId] = useState('')
+  const [assignmentOpen, setAssignmentOpen] = useState(false)
+  const currentOwner = users.find((u) => u.id === task.currentAssigneeId)
   const copyLinkTimerRef = useRef<number | null>(null)
   const lastAnnouncementRef = useRef('')
 
@@ -1130,13 +1188,6 @@ export function TaskWorkspace({
 
   const copyLinkLabel =
     copyLinkState === 'copied' ? '已复制链接' : copyLinkState === 'failed' ? '复制失败' : '复制链接'
-
-  async function handleConfirmStageWrapped(input: Parameters<typeof onConfirmStage>[0]) {
-    await onConfirmStage(input)
-    if (input.nodeKey === 'clarify' && !input.autoAdvance) {
-      setJustFinalizedRunId(run.id)
-    }
-  }
 
   async function handleAddFrozenAC() {
     if (!frozenExtraAC.trim() || addingAC) return
@@ -1226,6 +1277,7 @@ export function TaskWorkspace({
     cascade: boolean
     modelAlias?: string
     promptOverride?: string
+    latestCheckCommands?: string[]
   }) {
     await onRetryStageStep(input)
     setSelectedAttemptId(null)
@@ -1343,12 +1395,54 @@ export function TaskWorkspace({
     return parts[parts.length - 1] || run.workspacePath
   }, [run.worktreeBranch, run.workspacePath])
 
-  function togglePkgTrack() {
-    setPkgTrackCollapsed((prev) => {
-      const next = !prev
-      writeStoredBool(PKG_TRACK_STORAGE_KEY, next)
-      return next
+  const topViewingPlanNodes = useMemo(
+    () => viewingPlanNodes.filter((pn) => !pn.parentNodeKey),
+    [viewingPlanNodes],
+  )
+  const hasAttentionPlanNode = useMemo(
+    () =>
+      topViewingPlanNodes.some(
+        (pn) =>
+          pn.status === 'failed' ||
+          pn.status === 'loop_exhausted' ||
+          pn.status === 'waiting_human',
+      ),
+    [topViewingPlanNodes],
+  )
+  const autoPkgTrackCollapsed = !(topViewingPlanNodes.length <= 6 || hasAttentionPlanNode)
+  const effectivePkgTrackCollapsed =
+    pkgTrackPref === null ? autoPkgTrackCollapsed : pkgTrackPref === 'collapsed'
+
+  const activePlanNodeTooltip = useMemo(() => {
+    if (!showPlanNodeRail || !activePlanNode) return undefined
+    const title = activePlanNode.title || activePlanNode.nodeKey
+    const repo = activePlanNode.repoKey ? `@${activePlanNode.repoKey}` : undefined
+    const sop =
+      activePlanNode.kind === 'sub_sop'
+        ? resolvePlanNodeSopName(activePlanNode, implementTemplates)
+        : undefined
+    const upstream = (activePlanNode.needs ?? []).map((k) => {
+      const dep = viewingPlanNodes.find((p) => p.nodeKey === k)
+      return dep?.title || k
     })
+    const downstream = viewingPlanNodes
+      .filter((p) => !p.parentNodeKey && (p.needs ?? []).includes(activePlanNode.nodeKey))
+      .map((p) => p.title || p.nodeKey)
+    return [
+      title,
+      repo,
+      sop,
+      upstream.length > 0 ? `依赖：${upstream.join('、')}` : '',
+      downstream.length > 0 ? `完成后解锁：${downstream.join('、')}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }, [showPlanNodeRail, activePlanNode, implementTemplates, viewingPlanNodes])
+
+  function togglePkgTrack() {
+    const nextPref = effectivePkgTrackCollapsed ? 'expanded' : 'collapsed'
+    setPkgTrackPref(nextPref)
+    writeStoredPkgTrackPref(nextPref)
   }
 
   function closeOrCollapseInspector() {
@@ -1373,6 +1467,31 @@ export function TaskWorkspace({
       viewingStage &&
       viewingStage.key !== 'accept' &&
       (!isAlignmentStage || (!showAlignmentChat && Boolean(viewingStep))),
+  )
+
+  const needsSnapshot = (activeTab === 'verify' && !!latestReceipt) ||
+    (isExecBody && inspTab === 'workspace' && (!ctxCollapsed || ctxDrawerOpen))
+  const [workspaceState, setWorkspaceState] = useState<RunDetailResponse['workspaceState']>()
+  const [snapshotError, setSnapshotError] = useState('')
+  const [snapshotRetry, setSnapshotRetry] = useState(0)
+  useEffect(() => {
+    setWorkspaceState(undefined)
+    setSnapshotError('')
+    if (!needsSnapshot) return
+    const controller = new AbortController()
+    void api.getWorkspaceState(run.id, controller.signal).then((state) => {
+      if (!controller.signal.aborted) setWorkspaceState(state)
+    }).catch(() => {
+      if (!controller.signal.aborted) setSnapshotError('读取工作区快照失败')
+    })
+    return () => controller.abort()
+  }, [run.id, run.updatedAt, latestReceipt?.id, needsSnapshot, snapshotRetry])
+
+  const snapshotStatus = needsSnapshot && !workspaceState && (
+    <div className="muted" role="status">
+      {snapshotError || '正在核对工作区快照…'}
+      {snapshotError && <button type="button" className="link-btn" onClick={() => setSnapshotRetry((n) => n + 1)}>重试</button>}
+    </div>
   )
 
   function handleSelectDistill() {
@@ -1765,6 +1884,7 @@ export function TaskWorkspace({
                     <span className="insp-card-kicker">工作区状态</span>
                     <span className="pill">{changedFileCount} 个文件</span>
                   </div>
+                  {snapshotStatus}
                   {workspaceState?.repoStates && workspaceState.repoStates.length > 1 ? (
                     <div className="insp-file-list">
                       {workspaceState.repoStates.map((rs) => (
@@ -1878,6 +1998,15 @@ export function TaskWorkspace({
     )
   }
 
+  const reworkAvailable = Boolean(
+    !isRunning &&
+      !isTakeover &&
+      task.status !== 'accepted' &&
+      viewingStage?.activationId &&
+      !isAlignmentStage &&
+      viewingStage.key !== 'accept',
+  )
+
   const workspaceShellStyle = {
     '--exec-inspector-width': `${inspectorWidth}px`,
   } as CSSProperties
@@ -1904,57 +2033,11 @@ export function TaskWorkspace({
           </div>
 
           <div className="workspace-actions">
-            {progress.flowName && (
-              <button
-                type="button"
-                className="ws-meta-chip ws-sop-chip"
-                onClick={() => onInspectStageSOP(progress.flowId, viewingStage?.key)}
-                title={`查看研发流程与阶段 SOP：${progress.flowName}`}
-              >
-                <Workflow size={12} />
-                <span>{progress.flowName}</span>
-              </button>
-            )}
-            {sourceChatId && onOpenSourceChat && (
-              <button
-                type="button"
-                className="ws-meta-chip"
-                onClick={() => onOpenSourceChat(sourceChatId)}
-                title="返回来源对话会话"
-              >
-                <MessageSquare size={12} />
-                <span>来源会话</span>
-              </button>
-            )}
-            <button
-              type="button"
-              className="ws-meta-chip"
-              onClick={() => void copyTaskLink()}
-              title={`复制可直达本任务的链接：${buildTaskUrl(task.id)}`}
-            >
-              {copyLinkState === 'copied' ? (
-                <Check size={12} />
-              ) : copyLinkState === 'failed' ? (
-                <AlertCircle size={12} />
-              ) : (
-                <Link2 size={12} />
-              )}
-              <span>{copyLinkLabel}</span>
-            </button>
+            <AssignmentPopover open={assignmentOpen} setOpen={setAssignmentOpen} task={task} users={users}
+              events={assignmentEvents} onAssigned={onAssigned} />
             <span className="sr-only" role="status">
               {copyAnnouncement}
             </span>
-            {run.workspacePath && (
-              <button
-                type="button"
-                className="path-chip"
-                onClick={() => void handleCopyPath()}
-                title={`点击复制工作目录：${run.workspacePath}`}
-              >
-                {copiedPath ? <Check size={12} /> : <Copy size={12} />}
-                <span>{copiedPath ? '已复制' : shortWorkspaceLabel}</span>
-              </button>
-            )}
             {canTakeover && (
               <button
                 type="button"
@@ -1986,23 +2069,126 @@ export function TaskWorkspace({
                 <span>{stopping ? '停止中…' : '停止'}</span>
               </button>
             )}
-            {attempts.length > 0 && (
+
+            <div className="ws-more-wrap" ref={moreMenuRef}>
               <button
                 type="button"
-                className={`btn secondary sm ${historyOpen ? 'active' : ''}`}
-                onClick={() => {
-                  setHistoryOpen((v) => !v)
-                  onOpenHistory?.()
-                }}
+                className={`icon-btn ws-more-btn ${moreMenuOpen ? 'active' : ''}`}
+                aria-label="更多操作"
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                title="更多操作（流程 SOP、链接、目录、历史与重开轮次）"
+                onClick={() => setMoreMenuOpen((v) => !v)}
               >
-                <History size={13} />
-                <span className="tabular-nums">历史 ({attempts.length})</span>
+                <MoreHorizontal size={15} />
               </button>
-            )}
+
+              {moreMenuOpen && (
+                <div className="ws-more-menu" role="menu" aria-label="任务更多操作">
+                  {progress.flowName && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ws-more-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        onInspectStageSOP(progress.flowId, viewingStage?.key)
+                      }}
+                    >
+                      <Workflow size={13} />
+                      <span>查看研发流程 SOP</span>
+                      <span className="ws-more-sub">{progress.flowName}</span>
+                    </button>
+                  )}
+                  {sourceChatId && onOpenSourceChat && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ws-more-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        onOpenSourceChat(sourceChatId)
+                      }}
+                    >
+                      <MessageSquare size={13} />
+                      <span>返回来源会话</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="ws-more-item"
+                    onClick={() => {
+                      setMoreMenuOpen(false)
+                      void copyTaskLink()
+                    }}
+                  >
+                    {copyLinkState === 'copied' ? (
+                      <Check size={13} />
+                    ) : copyLinkState === 'failed' ? (
+                      <AlertCircle size={13} />
+                    ) : (
+                      <Link2 size={13} />
+                    )}
+                    <span>{copyLinkLabel}</span>
+                  </button>
+                  {run.workspacePath && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ws-more-item"
+                      title={run.workspacePath}
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        void handleCopyPath()
+                        onNotify?.(`已复制工作目录：${run.workspacePath}`)
+                      }}
+                    >
+                      {copiedPath ? <Check size={13} /> : <Copy size={13} />}
+                      <span>复制工作目录</span>
+                      <span className="ws-more-sub mono">{shortWorkspaceLabel}</span>
+                    </button>
+                  )}
+                  {attempts.length > 0 && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="ws-more-item"
+                      onClick={() => {
+                        setMoreMenuOpen(false)
+                        setHistoryOpen(true)
+                        onOpenHistory?.()
+                      }}
+                    >
+                      <History size={13} />
+                      <span>执行历史</span>
+                      <span className="ws-more-sub tabular-nums">{attempts.length}</span>
+                    </button>
+                  )}
+                  {reworkAvailable && viewingStage && (
+                    <>
+                      <div className="ws-more-divider" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="ws-more-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false)
+                          setReworkOpen(true)
+                        }}
+                      >
+                        <RotateCcw size={13} />
+                        <span>重新进入「{viewingStage.name}」…</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Row 2: L1 Macro Stage Bar (left) + 3 View Tabs (right) */}
+        {/* Row 2: L1 Macro Stage Bar (left) + Live Return + 3 View Tabs + Context Toggle (right) */}
         <div className="run-header-bar">
           <StageBar
             progress={progress}
@@ -2014,38 +2200,64 @@ export function TaskWorkspace({
             onSelectDistill={handleSelectDistill}
           />
 
-          <div className="run-view-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'flow'}
-              className={`run-view-tab ${activeTab === 'flow' ? 'active' : ''}`}
-              onClick={() => setActiveTab('flow')}
-            >
-              <Terminal size={13} />
-              <span>执行与对齐</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'diff'}
-              className={`run-view-tab ${activeTab === 'diff' ? 'active' : ''}`}
-              onClick={() => setActiveTab('diff')}
-            >
-              <FileDiff size={13} />
-              <span>代码变更</span>
-              {changedFileCount > 0 && <span className="count-pill tabular-nums">{changedFileCount}</span>}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'verify'}
-              className={`run-view-tab ${activeTab === 'verify' ? 'active' : ''}`}
-              onClick={() => setActiveTab('verify')}
-            >
-              <ShieldCheck size={13} />
-              <span>交付验收</span>
-            </button>
+          <div className="run-header-bar-right">
+            {isViewingOther && activeTab === 'flow' && !isFlushAlignmentBody && (
+              <button
+                type="button"
+                className="btn secondary xs ws-return-live-btn"
+                onClick={handleReturnToCurrent}
+              >
+                <span className="status-dot inline running" />
+                <span>回到当前</span>
+              </button>
+            )}
+
+            <div className="run-view-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'flow'}
+                className={`run-view-tab ${activeTab === 'flow' ? 'active' : ''}`}
+                onClick={() => setActiveTab('flow')}
+              >
+                <Terminal size={13} />
+                <span>执行与对齐</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'diff'}
+                className={`run-view-tab ${activeTab === 'diff' ? 'active' : ''}`}
+                onClick={() => setActiveTab('diff')}
+              >
+                <FileDiff size={13} />
+                <span>代码变更</span>
+                {changedFileCount > 0 && <span className="count-pill tabular-nums">{changedFileCount}</span>}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'verify'}
+                className={`run-view-tab ${activeTab === 'verify' ? 'active' : ''}`}
+                onClick={() => setActiveTab('verify')}
+              >
+                <ShieldCheck size={13} />
+                <span>交付验收</span>
+              </button>
+            </div>
+
+            {isExecBody && (
+              <button
+                type="button"
+                className={`icon-btn ws-ctx-toggle ${!ctxCollapsed ? 'active' : ''}`}
+                aria-pressed={!ctxCollapsed}
+                aria-label={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
+                title={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
+                onClick={toggleContextAside}
+              >
+                <PanelRight size={14} />
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -2291,25 +2503,14 @@ export function TaskWorkspace({
                 )
               })}
             </div>
-            <div className="align-step-strip-right">
-              {isViewingOther && (
+            {showAlignmentChat && isViewingOther && (
+              <div className="align-step-strip-right">
                 <button type="button" className="btn secondary xs" onClick={handleReturnToCurrent}>
                   <span className="status-dot inline running" />
                   <span>回到当前进度</span>
                 </button>
-              )}
-              {!showAlignmentChat && viewingStep && (
-                <button
-                  type="button"
-                  className={`btn secondary xs ${!ctxCollapsed ? 'active-ring' : ''}`}
-                  title={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
-                  onClick={toggleContextAside}
-                >
-                  <PanelRight size={12} />
-                  <span>上下文</span>
-                </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -2366,16 +2567,20 @@ export function TaskWorkspace({
               )
               return (
                 <section className="surface-card prestart-card">
-                  {justFinalizedRunId === run.id && task.agreementVersion > 0 && (
+                  {task.agreementVersion > 0 && (
                     <div className="handoff-link-banner">
-                      <div>
-                        需求已定稿（口径 v{task.agreementVersion}），把这条直达链接发给研发同事即可接手
-                        <code className="mono handoff-link-url">{buildTaskUrl(task.id)}</code>
+                      <div className="handoff-owner-copy">
+                        <strong>{currentOwner ? `已派发给 ${currentOwner.displayName}` : '待指派技术负责人'}</strong>
+                        {task.handoffNote && <p>{task.handoffNote}</p>}
+                        {copyLinkState === 'failed' && <code className="mono handoff-link-url">{buildTaskUrl(task.id)}</code>}
                       </div>
+                      <div className="collab-actions">
+                      <button type="button" className="btn ghost sm" onClick={() => setAssignmentOpen(true)}>改派</button>
                       <button type="button" className="btn secondary sm" onClick={() => void copyTaskLink()}>
                         {copyLinkState === 'copied' ? <Check size={13} /> : <Link2 size={13} />}
                         <span>{copyLinkState === 'copied' ? '已复制' : copyLinkState === 'failed' ? '复制失败' : '复制直达链接'}</span>
                       </button>
+                      </div>
                     </div>
                   )}
                   <div className="prestart-eyebrow">
@@ -2387,7 +2592,7 @@ export function TaskWorkspace({
 
                   {frozenSpec && (
                     <div className="prestart-spec-wrap" style={{ marginTop: 8 }}>
-                      <div className="prestart-spec-preview" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                      <div className="prestart-spec-preview">
                         <MarkdownRenderer content={frozenSpec} />
                       </div>
                     </div>
@@ -2727,6 +2932,8 @@ export function TaskWorkspace({
           showAlignmentChat && (
             <>
               <AlignmentStageView
+                key={viewingStage!.key}
+                users={users}
                 stage={viewingStage!.key as 'clarify' | 'plan'}
                 stageName={viewingStage!.name}
                 clarifySkipped={
@@ -2737,8 +2944,10 @@ export function TaskWorkspace({
                 run={run}
                 project={project}
                 implementTemplates={implementTemplates}
+                pendingGate={pendingGate}
                 attempts={attempts}
                 liveEvents={liveEvents}
+                onNotify={onNotify}
                 elapsedSec={effectiveElapsedSec}
                 isRunning={isRunning}
                 readOnly={isViewingHistoryStage}
@@ -2754,7 +2963,7 @@ export function TaskWorkspace({
                     : undefined
                 }
                 onSendReply={onReplyStage}
-                onConfirmDraft={handleConfirmStageWrapped}
+                onConfirmDraft={onConfirmStage}
                 onRegenerate={() =>
                   handleRetryStageStep({
                     stageKey: viewingStage!.key,
@@ -2818,12 +3027,6 @@ export function TaskWorkspace({
           !isAlignmentStage &&
           viewingStage &&
           viewingStage.key !== 'accept' && (() => {
-            const activeSopLabel =
-              showPlanNodeRail && activePlanNode
-                ? activePlanNode.kind === 'sub_sop'
-                  ? resolvePlanNodeSopName(activePlanNode, implementTemplates)
-                  : undefined
-                : viewingStage.sopName
             const showStepFlowStrip = Boolean(
               effectiveViewingStage &&
                 effectiveViewingStage.steps.length > 1 &&
@@ -2835,174 +3038,14 @@ export function TaskWorkspace({
               showPlanNodeRail && activePlanNode?.isForEachParent
                 ? viewingPlanNodes.filter((pn) => pn.parentNodeKey === activePlanNode.nodeKey)
                 : []
-            const pkgSummary = showPlanNodeRail ? summarizePlanNodes(viewingPlanNodes) : null
 
             return (
               <div className="exec-shell">
-                {/* Compact 40px Stage Context Band */}
-                <div className="exec-band">
-                  <div className="exec-band-left">
-                    <h2 className="exec-band-title">
-                      {viewingStage.name}
-                      {(viewingStage.round ?? 0) > 1 && (
-                        <span className="stage-exec-round tabular-nums">
-                          {' '}
-                          · 第 {viewingStage.round} 轮
-                        </span>
-                      )}
-                    </h2>
-                    {activeSopLabel && (
-                      <span className="tag" title="当前执行节点的子 SOP 快照">
-                        {activeSopLabel}
-                      </span>
-                    )}
-                    {showPlanNodeRail && activePlanNode?.repoKey && (
-                      <span className="tag mono">@{activePlanNode.repoKey}</span>
-                    )}
-                    {isViewingOther && (
-                      <button
-                        type="button"
-                        className="btn secondary xs"
-                        onClick={handleReturnToCurrent}
-                      >
-                        <span className="status-dot inline running" />
-                        <span>回到当前进度</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="exec-band-spacer" />
-
-                  <div className="exec-band-actions">
-                    {pkgSummary && (
-                      <>
-                        <span className="exec-band-meta tabular-nums">
-                          {pkgSummary.total} 个工作包 · {pkgSummary.waveCount} 波次 · 已完成{' '}
-                          {pkgSummary.done}/{pkgSummary.total}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn ghost xs"
-                          aria-expanded={!pkgTrackCollapsed}
-                          onClick={togglePkgTrack}
-                        >
-                          {pkgTrackCollapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-                          <span>{pkgTrackCollapsed ? '展开轨道' : '收起轨道'}</span>
-                        </button>
-                      </>
-                    )}
-                    {canSteer && (
-                      <button
-                        type="button"
-                        className={`btn ghost xs ${steerOpen ? 'active-ring' : ''}`}
-                        onClick={() => {
-                          setSteerOpen((v) => !v)
-                          setReworkOpen(false)
-                        }}
-                      >
-                        <Send size={12} />
-                        <span>纠偏</span>
-                      </button>
-                    )}
-                    {!isRunning && !isTakeover && task.status !== 'accepted' && viewingStage.activationId && (
-                      <button
-                        type="button"
-                        className="btn ghost xs"
-                        onClick={() => {
-                          setReworkOpen((v) => !v)
-                          setSteerOpen(false)
-                        }}
-                      >
-                        <RotateCcw size={12} />
-                        <span>重新进入本阶段</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className={`btn secondary xs ${!ctxCollapsed ? 'active-ring' : ''}`}
-                      title={ctxCollapsed ? '展开任务上下文栏' : '收起任务上下文栏'}
-                      onClick={toggleContextAside}
-                    >
-                      <PanelRight size={12} />
-                      <span>上下文</span>
-                    </button>
-                  </div>
-                </div>
-
-                {steerOpen && canSteer && (
-                  <div className="rework-inline-bar in-band">
-                    <input
-                      className="field-input"
-                      value={steerText}
-                      onChange={(e) => setSteerText(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey && steerText.trim() && !steering) {
-                          e.preventDefault()
-                          void handleSteerSubmit()
-                        }
-                      }}
-                      placeholder={
-                        isRunning
-                          ? '输入中途纠偏要求（将立即暂停当前 AI 并按此要求继续编码）…'
-                          : '输入纠偏要求（将带着当前工作区改动按此要求继续编码并重跑验证）…'
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => {
-                        setSteerOpen(false)
-                        setSteerText('')
-                      }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      disabled={!steerText.trim() || steering}
-                      onClick={() => void handleSteerSubmit()}
-                    >
-                      <Send size={12} />
-                      <span>{steering ? '发送中…' : '发送纠偏'}</span>
-                    </button>
-                  </div>
-                )}
-
-                {reworkOpen && !isRunning && !isTakeover && (
-                  <div className="rework-inline-bar in-band">
-                    <input
-                      className="field-input"
-                      value={reworkReason}
-                      onChange={(e) => setReworkReason(e.target.value)}
-                      placeholder={`说明重新进入「${viewingStage.name}」的原因（将开启第 ${(viewingStage.round ?? 1) + 1} 轮并固化最新阶段 SOP）…`}
-                    />
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      onClick={() => {
-                        setReworkOpen(false)
-                        setReworkReason('')
-                      }}
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      disabled={!reworkReason.trim() || reworking}
-                      onClick={() => void handleConfirmRework()}
-                    >
-                      <span>{reworking ? '开启中…' : '确认开启新一轮'}</span>
-                    </button>
-                  </div>
-                )}
-
-                {/* Compact Controlled Work Package Track Band */}
+                {/* Controlled Work Package DAG */}
                 {showPlanNodeRail && (
                   <PlanNodeTrack
                     variant="band"
-                    collapsed={pkgTrackCollapsed}
+                    collapsed={effectivePkgTrackCollapsed}
                     onToggleCollapsed={togglePkgTrack}
                     planNodes={viewingPlanNodes}
                     selectedKey={activePlanNode?.nodeKey || ''}
@@ -3056,6 +3099,12 @@ export function TaskWorkspace({
                         stage={effectiveViewingStage}
                         attempts={attempts}
                         planNodeId={activePlanNode?.id}
+                        planNodeTitle={
+                          showPlanNodeRail && activePlanNode
+                            ? activePlanNode.title || activePlanNode.nodeKey
+                            : undefined
+                        }
+                        planNodeTooltip={activePlanNodeTooltip}
                         planNodeStatus={activePlanNode?.status}
                         hasWaitingUpstreamPackage={hasWaitingUpstreamPackage}
                         selectedStepKey={viewingStep.key}
@@ -3168,6 +3217,28 @@ export function TaskWorkspace({
                         latestIsRunning={latestIsRunning}
                         upstreamHint={upstreamHint}
                         planNode={activePlanNode}
+                        canRetryWhileRunning={
+                          viewingStage.key === 'implement' &&
+                          viewingStage.activationId === activeStageObj?.activationId &&
+                          activePlanNode?.status === 'failed' &&
+                          activePlanNode.kind === 'sub_sop' &&
+                          !activePlanNode.parentNodeKey &&
+                          !activePlanNode.isForEachParent &&
+                          !activePlanNode.isFinalGate &&
+                          !activePlanNode.maxIterations &&
+                          viewingPlanNodes.some((node) => node.nodeKey !== activePlanNode.nodeKey && node.status === 'running')
+                        }
+                        frozenCheckCommands={
+                          detail.activations.find((activation) => activation.id === viewingStage.activationId)
+                            ?.subSopSnapshots?.[activePlanNode?.sopKey || 'default']
+                            ?.steps.find((item) => item.key === viewingStep.key && item.kind === 'check')?.commands
+                        }
+                        latestCheckCommands={
+                          viewingStage.activationId === activeStageObj?.activationId
+                            ? implementTemplates.find((template) => template.sopKey === (activePlanNode?.sopKey || 'default'))
+                              ?.steps.find((item) => item.key === viewingStep.key && item.kind === 'check')?.commands
+                            : undefined
+                        }
                         hasWaitingUpstreamPackage={hasWaitingUpstreamPackage}
                         precedingAgentStep={precedingAgentStep}
                         downstreamStepNames={downstreamStepNames}
@@ -3176,6 +3247,7 @@ export function TaskWorkspace({
                         isTakeover={isTakeover}
                         elapsedSec={effectiveElapsedSec}
                         changedFileCount={changedFileCount}
+                        compactHeader={showStepFlowStrip}
                         onOpenDiff={() => setActiveTab('diff')}
                         onStartStage={
                           !isTakeover && viewingStage.status === 'pending' && viewingStage.key === activeStageKey
@@ -3253,6 +3325,72 @@ export function TaskWorkspace({
                           </p>
                         </section>
                       </div>
+                    )}
+
+                    {showSteerDock && steerTargetStep && (
+                      <section className="exec-steer-dock" aria-label="中途纠偏">
+                        <div className="exec-steer-scope">
+                          <span className="exec-steer-target">
+                            {showPlanNodeRail && activePlanNode
+                              ? `纠偏「${activePlanNode.title || activePlanNode.nodeKey}」`
+                              : '中途纠偏'}
+                          </span>
+                          <span className="meta-dot">·</span>
+                          <span>
+                            {focusedNodeLiveStep && focusedNodeLiveStep.key !== steerTargetStep.key
+                              ? `将中断「${focusedNodeLiveStep.name}」并回到「${steerTargetStep.name}」继续`
+                              : `回到「${steerTargetStep.name}」继续`}
+                          </span>
+                          <span className="meta-dot">·</span>
+                          <span>
+                            {steerChangedCount > 0
+                              ? `保留 ${steerChangedCount} 个文件改动`
+                              : '保留当前工作区改动'}
+                          </span>
+                          {steerCascadeStepNames.length > 0 && (
+                            <>
+                              <span className="meta-dot">·</span>
+                              <span>随后重跑 {steerCascadeStepNames.join(' → ')}</span>
+                            </>
+                          )}
+                          {otherRunningCount > 0 && (
+                            <>
+                              <span className="meta-dot">·</span>
+                              <span className="exec-steer-parallel-note">并行包将短暂暂停后自动续跑</span>
+                            </>
+                          )}
+                        </div>
+
+                        <div className="exec-steer-box">
+                          <textarea
+                            className="exec-steer-input"
+                            rows={1}
+                            value={steerText}
+                            onChange={(e) => setSteerText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'Enter' &&
+                                !e.shiftKey &&
+                                steerText.trim() &&
+                                !steering
+                              ) {
+                                e.preventDefault()
+                                void handleSteerSubmit()
+                              }
+                            }}
+                            placeholder="输入要调整的实现方向、边界约束或修正点…（Enter 发送，Shift+Enter 换行）"
+                          />
+                          <button
+                            type="button"
+                            className="btn primary sm exec-steer-submit"
+                            disabled={!steerText.trim() || steering}
+                            onClick={() => void handleSteerSubmit()}
+                          >
+                            <Send size={12} />
+                            <span>{steering ? '提交中…' : '暂停并按此继续'}</span>
+                          </button>
+                        </div>
+                      </section>
                     )}
                   </main>
                   {renderInspectorSash()}
@@ -3347,6 +3485,7 @@ export function TaskWorkspace({
 
             {latestReceipt ? (
               <>
+                {snapshotStatus}
                 <AcceptanceReceiptCard
                   task={task}
                   run={run}
@@ -3358,12 +3497,14 @@ export function TaskWorkspace({
                   distill={progress.distill}
                   distillAfterAccept={progress.distillAfterAccept}
                   busy={isRunning || advancing || isTakeover}
-                  onAccept={({ receiptId, confirmedAcIds, confirmAllAcs }) =>
+                  onAccept={({ receiptId, confirmedAcIds, confirmAllAcs, confirmedManualItems, confirmAllManualItems }) =>
                     onDecideAcceptance({
                       deliveryReceiptId: receiptId,
                       outcome: 'accepted',
                       confirmedAcIds,
                       confirmAllAcs,
+                      confirmedManualItems,
+                      confirmAllManualItems,
                     })
                   }
                   onReject={({ receiptId, reason, targetReworkNode, reworkNodeKeys, autoStartRework }) =>
@@ -3567,6 +3708,81 @@ export function TaskWorkspace({
               })}
             </div>
           </aside>
+        </div>
+      )}
+
+      {reworkOpen && !isRunning && !isTakeover && viewingStage && (
+        <div
+          className="backdrop center"
+          onClick={() => {
+            if (!reworking) {
+              setReworkOpen(false)
+              setReworkReason('')
+            }
+          }}
+        >
+          <form
+            className="modal-card"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault()
+              void handleConfirmRework()
+            }}
+          >
+            <div className="drawer-head">
+              <h2>重新进入「{viewingStage.name}」</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭弹窗"
+                disabled={reworking}
+                onClick={() => {
+                  setReworkOpen(false)
+                  setReworkReason('')
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="drawer-body">
+              <p className="muted" style={{ margin: '0 0 10px', fontSize: 12.5 }}>
+                将开启第 {(viewingStage.round ?? 1) + 1} 轮并固化最新阶段 SOP。
+              </p>
+              <div className="field-group">
+                <label className="field-label">重开原因</label>
+                <textarea
+                  className="textarea"
+                  rows={3}
+                  autoFocus
+                  value={reworkReason}
+                  onChange={(e) => setReworkReason(e.target.value)}
+                  placeholder={`说明重新进入「${viewingStage.name}」的原因或新的技术要求…`}
+                />
+              </div>
+            </div>
+            <div className="drawer-foot">
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={reworking}
+                onClick={() => {
+                  setReworkOpen(false)
+                  setReworkReason('')
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn primary"
+                disabled={!reworkReason.trim() || reworking}
+              >
+                <RotateCcw size={13} />
+                <span>{reworking ? '开启中…' : '确认开启新一轮'}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

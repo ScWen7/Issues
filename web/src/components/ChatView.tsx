@@ -10,13 +10,11 @@ import {
   Copy,
   Cpu,
   FileCode2,
-  Folder,
   GitBranch,
   Layers,
   Loader2,
   Plus,
   RefreshCw,
-  Server,
   Square,
   Terminal,
   Trash2,
@@ -45,27 +43,25 @@ import { PopoverSelect, type PopoverOption } from './PopoverSelect'
 
 interface Props {
   project: Project | null
-  projects: Project[]
   knowledgeItems?: KnowledgeItem[]
-  onSelectProject: (id: string) => void
   workflows: WorkflowTemplate[]
   runtimeProviders: RuntimeProvidersResponse | null
   defaultProvider: string
   defaultModel: string
   defaultThinkingLevel: string
-  onChangeDefaultCli: (provider: string, model: string, thinkingLevel?: string) => void
   selectedSessionId: string
   onSelectSession: (id: string) => void
   onSessionMutated: () => Promise<void>
   onOpenTask: (taskId: string) => void
   onOpenPlatformSettings: () => void
+  onOpenPersonalSettings?: () => void
   onNavigateLink: (linkTarget: string) => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
 const SLASH_COMMANDS = [
   { cmd: '/sop', label: '定制开发子 SOP / 阶段模板', insert: '请先查看当前项目仓库结构和已有阶段子 SOP（stage_sop_list），然后通过 stage_sop_upsert 为我创建或更新开发子 SOP（例如 backend-dev / frontend-dev）：' },
-  { cmd: '/agent', label: '创建专职 Agent 角色', insert: '请帮我创建一个项目专属 Agent 角色（绑定合适的抽象模型类型/别名槽位，如 fast / strong / implementer / reviewer）：' },
+  { cmd: '/agent', label: '创建专职 Agent', insert: '请帮我为当前项目创建一个专职 Agent，并选择合适的模型别名（如 fast 或 reviewer）。这个 Agent 的职责是' },
   { cmd: '/task', label: '创建 SOP 需求并启动', insert: '请结合以下诉求为当前项目创建一条 SOP 需求任务并启动首节点：\n' },
   { cmd: '/status', label: '查看项目与运行态', insert: '请帮我查询当前项目的 Git 状态、可用 SOP 模板、Agent 列表以及当前所有任务和 Run 状态。' },
   { cmd: '/knowledge', label: '沉淀经验到知识中心', insert: '请将以下排障经验/架构规范沉淀到当前项目的知识中心中：\n' },
@@ -189,20 +185,18 @@ function PlatformActionCards({
 
 export function ChatView({
   project,
-  projects,
   knowledgeItems = [],
-  onSelectProject,
   workflows,
   runtimeProviders,
   defaultProvider,
   defaultModel,
   defaultThinkingLevel,
-  onChangeDefaultCli,
   selectedSessionId,
   onSelectSession,
   onSessionMutated,
   onOpenTask,
   onOpenPlatformSettings,
+  onOpenPersonalSettings,
   onNavigateLink,
   onNotify,
 }: Props) {
@@ -461,16 +455,6 @@ export function ChatView({
     [providersList, activeProviderId, selectedModel, selectedThinkingLevel],
   )
 
-  const projectOptions = useMemo<PopoverOption[]>(
-    () =>
-      projects.map((p) => ({
-        value: p.id,
-        label: p.name,
-        description: p.repoPath,
-      })),
-    [projects],
-  )
-
   // Reset repo focus when switching projects
   useEffect(() => {
     setSelectedRepoPath('')
@@ -507,7 +491,6 @@ export function ChatView({
     const { levels } = getThinkingCatalog(providersList, nextProv, nextModel)
     const nextThinking = levels.some((l) => l.value === selectedThinkingLevel) ? selectedThinkingLevel : ''
     setSelectedThinkingLevel(nextThinking)
-    onChangeDefaultCli(nextProv, nextModel, nextThinking)
   }
 
   function handleSelectModel(nextModel: string) {
@@ -515,16 +498,10 @@ export function ChatView({
     const { levels } = getThinkingCatalog(providersList, activeProviderId, nextModel)
     const nextThinking = levels.some((l) => l.value === selectedThinkingLevel) ? selectedThinkingLevel : ''
     setSelectedThinkingLevel(nextThinking)
-    if (activeProviderId) {
-      onChangeDefaultCli(activeProviderId, nextModel, nextThinking)
-    }
   }
 
   function handleSelectThinking(nextLevel: string) {
     setSelectedThinkingLevel(nextLevel)
-    if (activeProviderId) {
-      onChangeDefaultCli(activeProviderId, selectedModel, nextLevel)
-    }
   }
 
   function handleScroll() {
@@ -709,13 +686,20 @@ export function ChatView({
     [workflows],
   )
 
+  const selectedCliAvailable = Boolean(currentProviderObj?.available) && cliToolOptions.length > 0
+
   return (
     <div className="copilot-page">
       {/* Minimalist 48px Header */}
       <header className="copilot-header">
         <div className="copilot-header-left">
+          {project && (
+            <>
+              <span className="copilot-project-crumb">{project.name}</span>
+              <span className="copilot-crumb-sep" aria-hidden="true">/</span>
+            </>
+          )}
           <span className="copilot-title">{session?.title || '新对话'}</span>
-          {project && <span className="tag">{project.name}</span>}
         </div>
         <div className="copilot-header-actions">
           {session?.promotedTaskId ? (
@@ -969,36 +953,22 @@ export function ChatView({
             </div>
           )}
 
-          {/* Subtle Context Shelf above Composer (LoopForge style, supports multi-repo!) */}
-          <div className="composer-context-shelf">
-            <span className="shelf-chip">
-              <Server size={12} />
-              <span>本机</span>
-              <span className="status-dot ok" />
-            </span>
-            <span className="shelf-sep">›</span>
-            <PopoverSelect
-              value={project?.id || ''}
-              options={projectOptions}
-              onChange={onSelectProject}
-              variant="ghost"
-              size="sm"
-              placement="top"
-              icon={<Folder size={12} />}
-              placeholder="选择项目"
-            />
-            <span className="shelf-sep">›</span>
-            <PopoverSelect
-              value={selectedRepoPath}
-              options={repoScopeOptions}
-              onChange={setSelectedRepoPath}
-              variant="ghost"
-              size="sm"
-              placement="top"
-              icon={<GitBranch size={12} />}
-              placeholder="仓库范围"
-            />
-          </div>
+          {/* Multi-repo Scope Selector (shown only when project has > 1 repo) */}
+          {(project?.repos?.length ?? 0) > 1 && (
+            <div className="composer-context-shelf">
+              <PopoverSelect
+                ariaLabel="对话仓库范围"
+                value={selectedRepoPath}
+                options={repoScopeOptions}
+                onChange={setSelectedRepoPath}
+                variant="ghost"
+                size="sm"
+                placement="top"
+                icon={<GitBranch size={12} />}
+                placeholder="仓库范围"
+              />
+            </div>
+          )}
 
           <div className="copilot-composer">
             <textarea
@@ -1064,6 +1034,7 @@ export function ChatView({
 
                 {/* 1. Scanned Local CLI Tool */}
                 <PopoverSelect
+                  ariaLabel="选择当前对话 CLI"
                   value={currentProviderObj?.provider || selectedProvider}
                   options={cliToolOptions}
                   onChange={handleSelectProvider}
@@ -1071,8 +1042,14 @@ export function ChatView({
                   placement="top"
                   size="sm"
                   icon={<Terminal size={13} />}
+                  triggerDot={providersList.length > 0 && !selectedCliAvailable ? 'warn' : undefined}
                   placeholder="选择本机 CLI"
-                  footerAction={{ label: '管理本机 CLI（平台设置）', onClick: onOpenPlatformSettings }}
+                  footerActions={[
+                    ...(onOpenPersonalSettings
+                      ? [{ label: '设置默认对话模型（个人设置）', onClick: onOpenPersonalSettings }]
+                      : []),
+                    { label: '检查本机 CLI（平台管理）', onClick: onOpenPlatformSettings },
+                  ]}
                 />
 
                 {/* 2. Real Scanned Model for that Local CLI Tool */}

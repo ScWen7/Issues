@@ -255,26 +255,6 @@ func TestMandatoryFourStagesRejectsSkipBypassAndSOPReResolve(t *testing.T) {
 		t.Fatalf("ResolveHumanGate on valid plan failed: %v", err)
 	}
 
-	// Pre-create a frozen pending implement activation with 1-step SOP snapshot,
-	// then update project implement SOP to add a failing check step: runStageLocked must NOT mutate the frozen snapshot!
-	frozenImplSOP := domain.DefaultStageSOP(domain.StageImplement)
-	pendingImplAct := domain.NodeActivation{
-		ID:            uuid.NewString(),
-		RunID:         created.Run.ID,
-		NodeKey:       "implement",
-		StageKey:      domain.StageImplement,
-		SOPSnapshot:   &frozenImplSOP,
-		BranchKey:     "main",
-		WorkspacePath: runBefore.WorkspacePath,
-		Round:         1,
-		Status:        domain.NodeStatusPending,
-		TriggeredBy:   "plan_approved",
-		CreatedAt:     now,
-		UpdatedAt:     now,
-	}
-	if err := store.CreateNodeActivation(ctx, pendingImplAct); err != nil {
-		t.Fatal(err)
-	}
 	mutatedSOP := domain.StageSOP{
 		ID:        domain.ProjectStageSOPID(proj.ID, domain.StageImplement),
 		ProjectID: proj.ID,

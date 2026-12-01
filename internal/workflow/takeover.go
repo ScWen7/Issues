@@ -516,7 +516,7 @@ func (e *Engine) StartHandbackRunAsync(ctx context.Context, in HandbackRunInput)
 		return plan.res, nil
 	}
 
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	stageIn := *plan.runStage
 	go func() {
@@ -1124,7 +1124,7 @@ func (e *Engine) StartSteerRunAsync(ctx context.Context, in SteerRunInput) (Stee
 		return SteerRunResult{}, err
 	}
 
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -1189,18 +1189,13 @@ func (e *Engine) prepareSteerLocked(
 		return SteerRunResult{}, RunStageInput{}, err
 	}
 
-	// Ensure steering targets an AI step (check steps ignore prompt overrides):
-	// if currently stopped at a check step or unset, redirect to the primary agent step so the instruction takes effect.
-	if targetStepKey == "" {
-		targetStepKey = sop.PrimaryAgentStepKey()
-	} else if st, ok := sop.StepByKey(targetStepKey); !ok || st.Kind == domain.StepKindCheck {
-		if pk := sop.PrimaryAgentStepKey(); pk != "" {
-			targetStepKey = pk
-		}
+	// Ensure steering targets an executable coding agent step (never check or read-only review):
+	// if currently at check/review or unset, resolve the nearest preceding agent step.
+	resolvedStepKey := sop.SteerAgentStepKey(targetStepKey)
+	if resolvedStepKey == "" {
+		return SteerRunResult{}, RunStageInput{}, fmt.Errorf("%w: 当前冻结 SOP 中没有可接收纠偏指令的 AI 编码步骤", ErrInvalidAdvance)
 	}
-	if targetStepKey == "" {
-		return SteerRunResult{}, RunStageInput{}, fmt.Errorf("%w: 当前冻结 SOP 中没有可接收纠偏指令的 AI 步骤", ErrInvalidAdvance)
-	}
+	targetStepKey = resolvedStepKey
 
 	instruction := strings.TrimSpace(in.Instruction)
 	retryIn := RetryStageStepInput{

@@ -33,7 +33,13 @@ type continuityRun struct {
 	coding, reviews []runtime.ExecuteRequest
 }
 
-func startContinuityRun(t *testing.T, onCode func(context.Context, runtime.ExecuteRequest, int) (runtime.ExecuteResult, error)) *continuityRun {
+type continuityReviewOptions struct {
+	agent       *domain.Agent
+	omitContext bool
+	onReview    func(context.Context, runtime.ExecuteRequest, int) (runtime.ExecuteResult, error)
+}
+
+func startContinuityRun(t *testing.T, onCode func(context.Context, runtime.ExecuteRequest, int) (runtime.ExecuteResult, error), reviewOptions ...continuityReviewOptions) *continuityRun {
 	t.Helper()
 	ctx := t.Context()
 	store := pgtest.Open(t)
@@ -43,6 +49,16 @@ func startContinuityRun(t *testing.T, onCode func(context.Context, runtime.Execu
 		t.Fatal(err)
 	}
 	sop.Steps = slices.Insert(sop.Steps, 1, domain.StepSpec{Key: "check", Name: "自检", Kind: domain.StepKindCheck, Commands: []string{"true"}})
+	var reviewOption continuityReviewOptions
+	if len(reviewOptions) > 0 {
+		reviewOption = reviewOptions[0]
+	}
+	if reviewOption.agent != nil {
+		if err := store.CreateAgent(ctx, *reviewOption.agent); err != nil {
+			t.Fatal(err)
+		}
+		sop.Steps[2].AgentID = reviewOption.agent.ID
+	}
 	if err := store.UpsertStageSOP(ctx, sop); err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +78,15 @@ func startContinuityRun(t *testing.T, onCode func(context.Context, runtime.Execu
 			payload = `{"summary":"完成编码","verdict":"pass"}`
 		case "submit_review_result":
 			r.reviews = append(r.reviews, req)
+			if req.OnEvent != nil && !reviewOption.omitContext {
+				req.OnEvent(runtime.StreamEvent{Type: domain.EventTypeSystem, Payload: map[string]any{
+					"event": "execution_context", "provider": req.Model.Provider, "model": req.Model.Model,
+					"agent": map[string]any{"id": req.InjectionMeta.AgentID},
+				}})
+			}
+			if reviewOption.onReview != nil {
+				return reviewOption.onReview(ctx, req, len(r.reviews))
+			}
 			session = "sess-review"
 			if len(r.reviews) == 1 {
 				verdict = "rework"
@@ -169,8 +194,12 @@ func TestInterruptedReworkContinuesThroughIndependentReview(t *testing.T) {
 	}
 	rev := r.reviews[1]
 	checkIssueCounts(t, rev.Prompt, 1)
-	if rev.ResumeSession != "" || rev.ResumePrompt != "" || !strings.Contains(rev.Prompt, "上轮审查阻塞项复核清单（来自第 1 次审查") || !strings.Contains(rev.Prompt, "prior_issues_check") {
-		t.Fatal(rev)
+	if rev.ResumeSession != "sess-review" || rev.ResumePrompt == "" || !strings.Contains(rev.Prompt, "上轮审查阻塞项复核清单（来自第 1 次审查") || !strings.Contains(rev.Prompt, "prior_issues_check") {
+		t.Fatalf("review continuity missing: session=%q resumePrompt=%t", rev.ResumeSession, rev.ResumePrompt != "")
+	}
+	checkIssueCounts(t, rev.ResumePrompt, 1)
+	if strings.Contains(rev.ResumePrompt, approvedPlan) || !strings.Contains(rev.ResumePrompt, "prior_issues_check") {
+		t.Fatal("review resume must carry incremental evidence and preserve the full prompt for fallback")
 	}
 	result, err := r.store.GetNodeAttempt(ctx, rev.AttemptID)
 	if err != nil || result.Status != domain.NodeStatusSucceeded || !strings.Contains(result.GatePayloadJSON, "prior_issues_check") {
@@ -245,6 +274,7 @@ func TestDirectReworkRetries(t *testing.T) {
 type missingCodingSession struct {
 	prompts  []string
 	sessions []string
+	gateTool string
 }
 
 func (b *missingCodingSession) Execute(_ context.Context, _ string, prompt string, opts runtime.BackendExecOptions) (*runtime.BackendSession, error) {
@@ -264,7 +294,19 @@ func (b *missingCodingSession) Execute(_ context.Context, _ string, prompt strin
 	if i < 0 || i+1 >= len(args) {
 		return nil, errors.New("missing Gate output")
 	}
-	if err := os.WriteFile(args[i+1], []byte(`{"toolName":"submit_implement_result","verdict":"pass","payload":{"verdict":"pass"}}`), 0600); err != nil {
+	toolName := b.gateTool
+	if toolName == "" {
+		toolName = "submit_implement_result"
+	}
+	submission := runtime.GateSubmission{
+		ToolName: toolName, Verdict: "pass",
+		Payload: json.RawMessage(fmt.Sprintf(`{"verdict":"pass","review_summary":"复审通过","ac_coverage":[],"prior_issues_check":[{"issue":%q,"status":"resolved","evidence":"已核对"},{"issue":%q,"status":"resolved","evidence":"已核对"}]}`, firstIssue, secondIssue)),
+	}
+	raw, err := json.Marshal(submission)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(args[i+1], raw, 0600); err != nil {
 		return nil, err
 	}
 	msgs := make(chan runtime.BackendMessage)
@@ -695,5 +737,124 @@ func TestReReviewStripsAgentPromptTemplateAndResetsSessionAfterCircuitBreak(t *t
 	}
 	if !strings.Contains(implReqs[2].Prompt, "## 本轮人工裁决与补充指令") {
 		t.Fatalf("expected human directive in reset retry prompt, got:\n%s", implReqs[2].Prompt)
+	}
+}
+
+func TestReReviewSessionSelection(t *testing.T) {
+	for _, mode := range []string{"same-reviewer", "same-model-override", "provider-switch", "model-switch", "agent-switch", "missing-session", "missing-identity-evidence"} {
+		t.Run(mode, func(t *testing.T) {
+			var options []continuityReviewOptions
+			if mode == "same-reviewer" || mode == "agent-switch" {
+				options = append(options, continuityReviewOptions{agent: &domain.Agent{
+					ID: "review-agent-original", Name: "原审查员", ModelAlias: "reviewer",
+					SandboxMode: "read-only", CreatedAt: time.Now(), UpdatedAt: time.Now(),
+				}})
+			}
+			if mode == "missing-identity-evidence" {
+				options = append(options, continuityReviewOptions{omitContext: true})
+			}
+			r := startContinuityRun(t, nil, options...)
+			ctx := t.Context()
+			first := r.reviews[0]
+			initial, err := r.store.GetNodeAttempt(ctx, first.AttemptID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := r.retryInput()
+			input.StepKey = "review"
+			input.PromptOverride = "按新证据复核原判定"
+			switch mode {
+			case "same-model-override":
+				input.ModelOverride = &first.Model
+			case "provider-switch":
+				input.ModelOverride = &domain.ModelSpec{Provider: "claude", Model: first.Model.Model}
+			case "model-switch":
+				input.ModelOverride = &domain.ModelSpec{Provider: first.Model.Provider, Model: first.Model.Model + "-other"}
+			case "missing-session":
+				initial.SessionID = ""
+				if err := r.store.UpdateNodeAttempt(ctx, initial); err != nil {
+					t.Fatal(err)
+				}
+			case "agent-switch":
+				agent := *options[0].agent
+				agent.ID, agent.Name = "review-agent-replacement", "新审查员"
+				if err := r.store.CreateAgent(ctx, agent); err != nil {
+					t.Fatal(err)
+				}
+				activation, err := r.store.GetNodeActivation(ctx, initial.ActivationID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sop := activation.SubSOPSnapshots["backend"]
+				sop.Steps = slices.Clone(sop.Steps)
+				sop.Steps[2].AgentID = agent.ID
+				activation.SubSOPSnapshots["backend"] = sop
+				if err := r.store.UpdateNodeActivation(ctx, activation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := r.engine.RetryStageStep(ctx, input); err != nil {
+				t.Fatal(err)
+			}
+			if len(r.reviews) != 2 {
+				t.Fatalf("review calls=%d", len(r.reviews))
+			}
+			next := r.reviews[1]
+			resume := mode == "same-reviewer" || mode == "same-model-override"
+			if resume {
+				if next.ResumeSession != initial.SessionID || next.ResumeSession == "sess-code-1" || next.ResumePrompt == "" ||
+					next.InjectionMeta.ResumedFromAttemptID != initial.ID || next.InjectionMeta.ResumedFromAttemptNum != initial.AttemptNumber {
+					t.Fatalf("expected prior reviewer session, got %q", next.ResumeSession)
+				}
+				for _, want := range []string{firstIssue, secondIssue, input.PromptOverride, "prior_issues_check"} {
+					if !strings.Contains(next.ResumePrompt, want) {
+						t.Fatalf("resume prompt missing %q", want)
+					}
+				}
+				if strings.Contains(next.ResumePrompt, approvedPlan) {
+					t.Fatal("review continuation duplicated the approved plan")
+				}
+			} else if next.ResumeSession != "" || next.ResumePrompt != "" {
+				t.Fatalf("changed reviewer or missing session must start fresh: %q", next.ResumeSession)
+			}
+			for _, want := range []string{approvedPlan, firstIssue, secondIssue, input.PromptOverride} {
+				if !strings.Contains(next.Prompt, want) {
+					t.Fatalf("fresh-session prompt missing %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestReReviewResumeFailureReplaysFullContext(t *testing.T) {
+	backend := &missingCodingSession{gateTool: "submit_review_result"}
+	executor := runtime.NewGateEnforcingExecutor(backend, "agentplatform")
+	r := startContinuityRun(t, nil, continuityReviewOptions{onReview: func(ctx context.Context, req runtime.ExecuteRequest, round int) (runtime.ExecuteResult, error) {
+		if round == 1 {
+			return runtime.ExecuteResult{SessionID: "review-original", GateSubmission: &runtime.GateSubmission{
+				ToolName: req.GateTool, Verdict: "rework",
+				Payload: json.RawMessage(fmt.Sprintf(`{"verdict":"rework","blocking_issues":[%q,%q]}`, firstIssue, secondIssue)),
+			}}, nil
+		}
+		return executor.Execute(ctx, req)
+	}})
+	input := r.retryInput()
+	input.StepKey = "review"
+	input.PromptOverride = "本轮只核对原先两项"
+	if _, err := r.engine.RetryStageStep(t.Context(), input); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(backend.sessions, []string{"review-original", ""}) || len(backend.prompts) != 2 {
+		t.Fatalf("unexpected resume/fallback calls: %v", backend.sessions)
+	}
+	if strings.Contains(backend.prompts[0], approvedPlan) || !strings.Contains(backend.prompts[1], approvedPlan) {
+		t.Fatal("expected incremental continuation followed by full-context fallback")
+	}
+	for _, prompt := range backend.prompts {
+		for _, want := range []string{firstIssue, secondIssue, input.PromptOverride, "prior_issues_check"} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("review prompt missing %q", want)
+			}
+		}
 	}
 }

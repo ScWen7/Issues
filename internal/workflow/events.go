@@ -8,7 +8,7 @@ import (
 
 // EventHub fans out live AttemptEvents per RunID to SSE subscribers.
 type EventHub struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	subs map[string]map[chan domain.AttemptEvent]struct{}
 }
 
@@ -44,12 +44,15 @@ func (h *EventHub) Subscribe(runID string) (<-chan domain.AttemptEvent, func()) 
 
 // Publish broadcasts an event to all subscribers of ev.RunID without blocking slow readers.
 func (h *EventHub) Publish(ev domain.AttemptEvent) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for ch := range h.subs[ev.RunID] {
 		select {
 		case ch <- ev:
 		default:
+			// Disconnect rather than silently skipping a persisted event.
+			delete(h.subs[ev.RunID], ch)
+			close(ch)
 		}
 	}
 }

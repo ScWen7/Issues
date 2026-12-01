@@ -24,6 +24,8 @@ import type {
   ProjectStageSOPItem,
   RuntimeProvidersResponse,
   StageKey,
+  StageOwners,
+  User,
   WorkflowTemplate,
 } from '../types'
 import {
@@ -35,12 +37,14 @@ import {
   formatSpecLabel,
   getThinkingCatalog,
 } from '../utils'
+import { StageOwnerFields, ownerStages } from './MemberSelect'
 import { PopoverSelect, type PopoverOption } from './PopoverSelect'
 
-export type ProjectTab = 'general' | 'aliases' | 'delivery'
+export type ProjectTab = 'general' | 'delivery' | 'aliases'
 
 interface Props {
   project: Project | null
+  users: User[]
   workflows: WorkflowTemplate[]
   flows: DeliveryFlow[]
   stageSops: ProjectStageSOPItem[]
@@ -49,6 +53,7 @@ interface Props {
   runtimeProviders: RuntimeProvidersResponse | null
   initialTab?: ProjectTab | null
   onClearInitialTab?: () => void
+  onDirtyChange?: (dirty: boolean) => void
   onSaved: () => Promise<void>
   onOpenWorkflow: (wfId: string) => void
   onOpenStageSOP?: (flowId?: string, stageKey?: StageKey) => void
@@ -58,6 +63,7 @@ interface Props {
 
 export function ProjectSettingsView({
   project,
+  users,
   workflows,
   flows,
   stageSops,
@@ -66,6 +72,7 @@ export function ProjectSettingsView({
   runtimeProviders,
   initialTab,
   onClearInitialTab,
+  onDirtyChange,
   onSaved,
   onOpenWorkflow,
   onOpenStageSOP,
@@ -73,18 +80,24 @@ export function ProjectSettingsView({
   onNotify,
 }: Props) {
   const [tab, setTab] = useState<ProjectTab>(initialTab || 'general')
-  const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
-  const [repoPath, setRepoPath] = useState('')
-  const [repos, setRepos] = useState<ProjectRepo[]>([])
+  const [name, setName] = useState(() => project?.name ?? '')
+  const [description, setDescription] = useState(() => project?.description || '')
+  const [repoPath, setRepoPath] = useState(() => project?.repoPath ?? '')
+  const [repos, setRepos] = useState<ProjectRepo[]>(() => structuredClone(project?.repos ?? []))
+  const [implementMaxParallel, setImplementMaxParallel] = useState<number>(
+    () => project?.implementMaxParallel ?? 1,
+  )
   const [addingRepo, setAddingRepo] = useState(false)
   const [newRepoName, setNewRepoName] = useState('')
   const [newRepoPath, setNewRepoPath] = useState('')
   const [newRepoRole, setNewRepoRole] = useState('')
 
-  const [defaultWfId, setDefaultWfId] = useState('')
-  const [previewUrl, setPreviewUrl] = useState('')
-  const [modelAliases, setModelAliases] = useState<Record<string, ModelSpec>>({})
+  const [defaultWfId, setDefaultWfId] = useState(() => project?.defaultWorkflowId ?? '')
+  const [owners, setOwners] = useState<StageOwners>(() => project?.defaultStageOwners || {})
+  const [previewUrl, setPreviewUrl] = useState(() => project?.previewUrlTemplate || '')
+  const [modelAliases, setModelAliases] = useState<Record<string, ModelSpec>>(
+    () => structuredClone(project?.modelAliases ?? {}),
+  )
   const [addingOverride, setAddingOverride] = useState(false)
   const [newOverrideKey, setNewOverrideKey] = useState('')
   const [newOverrideProvider, setNewOverrideProvider] = useState('')
@@ -105,12 +118,16 @@ export function ProjectSettingsView({
   useEffect(() => {
     if (!project) return
     setName(project.name)
+    setOwners(project.defaultStageOwners || {})
     setDescription(project.description || '')
     setRepoPath(project.repoPath)
     setRepos(structuredClone(project.repos ?? []))
+    setImplementMaxParallel(project.implementMaxParallel ?? 1)
     setDefaultWfId(project.defaultWorkflowId)
     setPreviewUrl(project.previewUrlTemplate || '')
     setModelAliases(structuredClone(project.modelAliases ?? {}))
+    setAddingRepo(false)
+    setAddingOverride(false)
     void refreshGit(project.id)
   }, [project?.id, project?.updatedAt])
 
@@ -182,10 +199,40 @@ export function ProjectSettingsView({
     [modelAliases],
   )
 
+  const ownersDirty = useMemo(
+    () => ownerStages.some((stage) => (owners[stage] || '') !== (project?.defaultStageOwners?.[stage] || '')),
+    [owners, project?.defaultStageOwners],
+  )
+
+  const generalDirty = useMemo(() => {
+    if (!project) return false
+    if (name !== project.name) return true
+    if (description !== (project.description || '')) return true
+    if (repoPath !== (project.repoPath || '')) return true
+    if (JSON.stringify(repos) !== JSON.stringify(project.repos ?? [])) return true
+    if (repos.length > 1 && implementMaxParallel !== (project.implementMaxParallel ?? 1)) return true
+    return false
+  }, [project, name, description, repoPath, repos, implementMaxParallel])
+
+  const deliveryDirty = useMemo(() => {
+    if (!project) return false
+    if (defaultWfId !== (project.defaultWorkflowId || '')) return true
+    if (previewUrl !== (project.previewUrlTemplate || '')) return true
+    if (ownersDirty) return true
+    return false
+  }, [project, defaultWfId, previewUrl, ownersDirty])
+
   const aliasesDirty = useMemo(() => {
     if (!project) return false
     return JSON.stringify(project.modelAliases ?? {}) !== JSON.stringify(modelAliases)
   }, [project, modelAliases])
+
+  const isDirty = Boolean(project) && (generalDirty || deliveryDirty || aliasesDirty)
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+    return () => onDirtyChange?.(false)
+  }, [isDirty, onDirtyChange])
 
   if (!project) {
     return (
@@ -197,6 +244,21 @@ export function ProjectSettingsView({
         </div>
       </div>
     )
+  }
+
+  function handleDiscard() {
+    if (!project) return
+    setName(project.name)
+    setOwners(project.defaultStageOwners || {})
+    setDescription(project.description || '')
+    setRepoPath(project.repoPath)
+    setRepos(structuredClone(project.repos ?? []))
+    setImplementMaxParallel(project.implementMaxParallel ?? 1)
+    setDefaultWfId(project.defaultWorkflowId)
+    setPreviewUrl(project.previewUrlTemplate || '')
+    setModelAliases(structuredClone(project.modelAliases ?? {}))
+    setAddingRepo(false)
+    setAddingOverride(false)
   }
 
   function handleAddRepoRow() {
@@ -249,7 +311,7 @@ export function ProjectSettingsView({
   function handleAddCustomOverride() {
     const key = newOverrideKey.trim()
     if (!key) {
-      onNotify('请输入别名槽位名称', true)
+      onNotify('请输入模型别名', true)
       return
     }
     const prov = newOverrideProvider || installedProviders[0]?.provider || ''
@@ -275,7 +337,7 @@ export function ProjectSettingsView({
 
   async function handleSave() {
     if (!project) return
-    if (!name.trim() || !repoPath.trim()) {
+    if (!name.trim() || (project.repoPath && !repoPath.trim())) {
       onNotify('项目名称和工作区路径不能为空', true)
       return
     }
@@ -293,10 +355,12 @@ export function ProjectSettingsView({
     setSaving(true)
     try {
       await api.updateProject(project.id, {
+        defaultStageOwners: ownersDirty ? Object.fromEntries(Object.entries(owners).filter(([, id]) => id)) : undefined,
         name: name.trim(),
         description: description.trim(),
         repoPath: repoPath.trim(),
         repos,
+        implementMaxParallel: repos.length > 1 ? implementMaxParallel : undefined,
         defaultWorkflowId: defaultWfId || undefined,
         previewUrlTemplate: previewUrl.trim(),
         modelAliases: cleanedOverrides,
@@ -316,44 +380,57 @@ export function ProjectSettingsView({
       <header className="page-header">
         <div className="page-header-title">
           <h1>项目设置</h1>
-          <span className="tag">{project.name}</span>
           <span className="page-header-sub">
-            管理当前项目的多仓绑定、SOP 模型别名覆写、默认流程与自动检查规则
+            {project.name} · 管理仓库绑定、交付流程与默认分工、项目级模型覆写
           </span>
         </div>
         <div className="page-header-actions">
-          <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>
+          {isDirty && (
+            <button type="button" className="btn ghost" disabled={saving} onClick={handleDiscard}>
+              放弃更改
+            </button>
+          )}
+          <button type="button" className="btn primary" disabled={!isDirty || saving} onClick={() => void handleSave()}>
             <Check size={14} />
-            <span>{saving ? '保存中…' : aliasesDirty ? '保存项目设置 *' : '保存项目设置'}</span>
+            <span>{saving ? '保存中…' : '保存项目设置'}</span>
           </button>
         </div>
       </header>
 
-      <div className="settings-tabs-bar">
-        <div className="underline-tabs">
+      <div className="page-tabs-bar">
+        <div className="underline-tabs" role="tablist" aria-label="项目设置分区">
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === 'general'}
             className={`underline-tab ${tab === 'general' ? 'active' : ''}`}
             onClick={() => setTab('general')}
           >
             <FolderCog size={14} />
-            <span>项目与多仓管理 ({repos.length || 1})</span>
+            <span>基本与多仓 ({repos.length || 1})</span>
+            {generalDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
           </button>
           <button
             type="button"
-            className={`underline-tab ${tab === 'aliases' ? 'active' : ''}`}
-            onClick={() => setTab('aliases')}
-          >
-            <Layers size={14} />
-            <span>项目模型覆写 ({overrideCount})</span>
-          </button>
-          <button
-            type="button"
+            role="tab"
+            aria-selected={tab === 'delivery'}
             className={`underline-tab ${tab === 'delivery' ? 'active' : ''}`}
             onClick={() => setTab('delivery')}
           >
             <ShieldCheck size={14} />
-            <span>默认 SOP 与自动检查</span>
+            <span>交付与分工</span>
+            {deliveryDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'aliases'}
+            className={`underline-tab ${tab === 'aliases' ? 'active' : ''}`}
+            onClick={() => setTab('aliases')}
+          >
+            <Layers size={14} />
+            <span>模型覆写 ({overrideCount})</span>
+            {aliasesDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
           </button>
         </div>
       </div>
@@ -444,7 +521,7 @@ export function ProjectSettingsView({
                         className="input mono"
                         value={newRepoPath}
                         onChange={(e) => setNewRepoPath(e.target.value)}
-                        placeholder="/Users/scwen/ReportExcel/reportHub-manage"
+                        placeholder="/Users/.../your-subrepo"
                       />
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -463,11 +540,11 @@ export function ProjectSettingsView({
                     <div className="list-row" style={{ cursor: 'default' }}>
                       <span className={`status-dot ${gitInfo?.isGitRepo ? (gitInfo.dirty ? 'warn' : 'ok') : ''}`} />
                       <div className="list-row-main">
-                        <div className="list-row-title">{repoPath.split('/').pop() || repoPath}</div>
-                        <div className="mono muted-3" style={{ fontSize: 11.5 }}>{repoPath}</div>
+                        <div className="list-row-title">{repoPath ? repoPath.split('/').pop() || repoPath : '未绑定本地代码目录'}</div>
+                        {repoPath && <div className="mono muted-3" style={{ fontSize: 11.5 }}>{repoPath}</div>}
                       </div>
                       <div className="list-row-meta">
-                        <span className="mono">{gitInfo?.branch || '非 Git 仓'}</span>
+                        <span className="mono">{repoPath ? (gitInfo?.branch || '非 Git 仓') : '待绑定'}</span>
                       </div>
                     </div>
                   ) : (
@@ -480,7 +557,7 @@ export function ProjectSettingsView({
                             <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                               <span className="list-row-title">{r.name}</span>
                               {r.primary && <span className="tag accent">主交付仓</span>}
-                              {r.role && <span className="tag">{r.role}</span>}
+                              {r.role && <span className="muted-3" style={{ fontSize: 12 }}>· {r.role}</span>}
                             </div>
                             <div className="mono muted-3" style={{ fontSize: 11.5 }}>{r.path}</div>
                           </div>
@@ -520,26 +597,106 @@ export function ProjectSettingsView({
                   )}
                 </div>
               </section>
+
+              {repos.length > 1 && (
+                <section className="surface-card">
+                  <div className="section-heading">多仓并行开发上限</div>
+                  <p className="muted" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 12 }}>
+                    当需求在「技术方案」阶段拆分为多个独立工作包时，允许同时并发开发的仓库数量上限。
+                  </p>
+                  <div className="seg-tabs" role="radiogroup" aria-label="跨仓最大并发数">
+                    {[1, 2, 3, 4].map((num) => (
+                      <button
+                        key={num}
+                        type="button"
+                        role="radio"
+                        aria-checked={implementMaxParallel === num}
+                        className={`seg-tab tabular-nums ${implementMaxParallel === num ? 'active' : ''}`}
+                        onClick={() => setImplementMaxParallel(num)}
+                      >
+                        {num} 仓并发
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {tab === 'delivery' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <section className="surface-card">
+                <div className="section-heading">默认研发流程与预览</div>
+                <div className="field-group">
+                  <label className="field-label">新建需求时默认选用的交付流程（各阶段具体步骤由「阶段 SOP」定义）</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <div style={{ flex: 1 }}>
+                      <PopoverSelect value={defaultWfId} options={flowOptions} onChange={setDefaultWfId} />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn secondary sm"
+                      onClick={() =>
+                        onOpenStageSOP
+                          ? onOpenStageSOP(defaultWfId, 'implement')
+                          : onOpenWorkflow(defaultWfId)
+                      }
+                    >
+                      定制阶段 SOP →
+                    </button>
+                  </div>
+                </div>
+                <div className="field-group" style={{ marginBottom: 0 }}>
+                  <label className="field-label">验收体验预览 URL 模板（可选）</label>
+                  <input
+                    className="input mono"
+                    value={previewUrl}
+                    onChange={(e) => setPreviewUrl(e.target.value)}
+                    placeholder="例如 http://127.0.0.1:3000"
+                  />
+                </div>
+                <p className="muted" style={{ margin: '12px 0 0', fontSize: 12 }}>
+                  项目的自动检查与异构审查步骤直接配置在「阶段 SOP」中，按需添加，无需额外配置文件。
+                </p>
+              </section>
+
+              <section className="surface-card">
+                <div className="section-heading">默认阶段负责人</div>
+                <p className="muted" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 12 }}>
+                  新建任务或推进阶段未单独指定负责人时，自动指派给这里配置的默认成员。
+                </p>
+                <StageOwnerFields
+                  users={users}
+                  owners={owners}
+                  emptyLabel="不指定"
+                  onChange={(stage, id) => setOwners((prev) => ({ ...prev, [stage]: id }))}
+                />
+              </section>
             </div>
           )}
 
           {tab === 'aliases' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               <section className="surface-card">
-                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <div className="section-heading" style={{ marginBottom: 4 }}>
-                      项目级 SOP 模型别名覆写（优先于全局映射）
+                      项目级模型别名覆写
                     </div>
                     <p className="muted" style={{ fontSize: 12.5, margin: 0, lineHeight: 1.55 }}>
-                      未覆写的槽位默认继承「平台设置 → 全局模型别名」；当「{project.name}」的 SOP 阶段需要针对性使用特定本机 CLI 或模型时，在此开启覆写并点击右上角「保存项目设置」即可。
+                      未覆写的别名自动继承团队默认映射。
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ marginLeft: 6, fontSize: 12.5 }}
+                        onClick={onOpenPlatformAliases}
+                      >
+                        <span>管理平台全局模型</span>
+                        <ArrowUpRight size={12} />
+                      </button>
                     </p>
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                    <button type="button" className="btn ghost sm" onClick={onOpenPlatformAliases}>
-                      <span>全局映射</span>
-                      <ArrowUpRight size={13} />
-                    </button>
                     {overrideCount > 0 && (
                       <button
                         type="button"
@@ -547,7 +704,7 @@ export function ProjectSettingsView({
                         onClick={() => setModelAliases({})}
                       >
                         <RotateCcw size={13} />
-                        <span>全部恢复继承全局</span>
+                        <span>全部恢复全局</span>
                       </button>
                     )}
                     <button
@@ -562,7 +719,7 @@ export function ProjectSettingsView({
                       }}
                     >
                       <Plus size={13} />
-                      <span>新增覆写</span>
+                      <span>新增项目覆写</span>
                     </button>
                   </div>
                 </div>
@@ -576,81 +733,81 @@ export function ProjectSettingsView({
                   newOverrideThinking,
                 )
                 return (
-                <section className="surface-card">
-                  <div className="section-heading">新增项目级槽位覆写</div>
-                  <div
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: newOverThinkOpts.length > 0 ? '1fr 1fr 1fr 1fr' : '1fr 1fr 1fr',
-                      gap: 10,
-                      marginBottom: 12,
-                    }}
-                  >
-                    <div>
-                      <label className="field-label">别名槽位名</label>
-                      <input
-                        className="input mono"
-                        value={newOverrideKey}
-                        onChange={(e) => setNewOverrideKey(e.target.value)}
-                        placeholder="例如 implementer / custom-slot"
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">本机 CLI 工具</label>
-                      <PopoverSelect
-                        value={newOverrideProvider}
-                        options={buildProviderOptions(providers, newOverrideProvider)}
-                        placeholder="选择本机 CLI"
-                        onChange={(prov) => {
-                          const p = providers.find((x) => x.provider === prov)
-                          setNewOverrideProvider(prov)
-                          setNewOverrideModel(p?.defaultModel || '')
-                          setNewOverrideThinking('')
-                        }}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">真实模型</label>
-                      <PopoverSelect
-                        value={newOverrideModel}
-                        disabled={!newOverrideProvider}
-                        options={buildModelOptions(providers, newOverrideProvider, newOverrideModel)}
-                        searchable={(providers.find((x) => x.provider === newOverrideProvider)?.models?.length ?? 0) > 6}
-                        onChange={(mod) => {
-                          setNewOverrideModel(mod)
-                          setNewOverrideThinking('')
-                        }}
-                      />
-                    </div>
-                    {newOverThinkOpts.length > 0 && (
+                  <section className="surface-card">
+                    <div className="section-heading">新增项目模型覆写</div>
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+                        gap: 10,
+                        marginBottom: 12,
+                      }}
+                    >
                       <div>
-                        <label className="field-label">思考等级</label>
-                        <PopoverSelect
-                          value={newOverrideThinking}
-                          options={newOverThinkOpts}
-                          onChange={setNewOverrideThinking}
+                        <label className="field-label">模型别名</label>
+                        <input
+                          className="input mono"
+                          value={newOverrideKey}
+                          onChange={(e) => setNewOverrideKey(e.target.value)}
+                          placeholder="例如 implementer / qa-review"
                         />
                       </div>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button type="button" className="btn primary sm" onClick={handleAddCustomOverride}>
-                      <Check size={13} />
-                      <span>加入覆写</span>
-                    </button>
-                    <button type="button" className="btn ghost sm" onClick={() => setAddingOverride(false)}>
-                      取消
-                    </button>
-                  </div>
-                </section>
+                      <div>
+                        <label className="field-label">本机 CLI 工具</label>
+                        <PopoverSelect
+                          value={newOverrideProvider}
+                          options={buildProviderOptions(providers, newOverrideProvider)}
+                          placeholder="选择本机 CLI"
+                          onChange={(prov) => {
+                            const p = providers.find((x) => x.provider === prov)
+                            setNewOverrideProvider(prov)
+                            setNewOverrideModel(p?.defaultModel || '')
+                            setNewOverrideThinking('')
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <label className="field-label">实际模型</label>
+                        <PopoverSelect
+                          value={newOverrideModel}
+                          disabled={!newOverrideProvider}
+                          options={buildModelOptions(providers, newOverrideProvider, newOverrideModel)}
+                          searchable={(providers.find((x) => x.provider === newOverrideProvider)?.models?.length ?? 0) > 6}
+                          onChange={(mod) => {
+                            setNewOverrideModel(mod)
+                            setNewOverrideThinking('')
+                          }}
+                        />
+                      </div>
+                      {newOverThinkOpts.length > 0 && (
+                        <div>
+                          <label className="field-label">思考等级</label>
+                          <PopoverSelect
+                            value={newOverrideThinking}
+                            options={newOverThinkOpts}
+                            onChange={setNewOverrideThinking}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button type="button" className="btn primary sm" onClick={handleAddCustomOverride}>
+                        <Check size={13} />
+                        <span>添加到项目配置</span>
+                      </button>
+                      <button type="button" className="btn ghost sm" onClick={() => setAddingOverride(false)}>
+                        取消
+                      </button>
+                    </div>
+                  </section>
                 )
               })()}
 
               <section>
                 <div className="list-group-head">
-                  <span>本项目 SOP 槽位映射状态</span>
+                  <span>本项目模型配置状态</span>
                   <span className="tabular-nums">
-                    已覆写 {overrideCount} / 共 {allAliasKeys.length} 个槽位
+                    已覆写 {overrideCount} / 共 {allAliasKeys.length} 个别名
                   </span>
                 </div>
 
@@ -690,17 +847,17 @@ export function ProjectSettingsView({
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
                             <span className={`status-dot ${cliReady ? 'ok' : 'warn'}`} />
                             <span className="list-row-title mono">{aliasKey}</span>
-                            {isOverridden ? (
-                              <span className="tag accent">本项目覆写</span>
+                            {!effectiveSpec?.provider ? (
+                              <span className="tag warn">待配置模型</span>
+                            ) : isOverridden ? (
+                              <span className="muted" style={{ fontSize: 12 }}>
+                                本项目覆写 · 全局为 {formatSpecLabel(globalSpec, providers)}
+                              </span>
                             ) : (
-                              <span className="tag">继承全局</span>
+                              <span className="muted-3" style={{ fontSize: 12 }}>
+                                继承全局 · {formatSpecLabel(globalSpec, providers)}
+                              </span>
                             )}
-                            {!effectiveSpec?.provider && <span className="tag warn">尚未映射</span>}
-                            <span className="muted-3" style={{ fontSize: 12 }}>
-                              {isOverridden
-                                ? `全局原值：${formatSpecLabel(globalSpec, providers)}`
-                                : `当前生效：${formatSpecLabel(globalSpec, providers)}`}
-                            </span>
                           </div>
 
                           <div style={{ flexShrink: 0 }}>
@@ -711,7 +868,7 @@ export function ProjectSettingsView({
                                 onClick={() => clearOverride(aliasKey)}
                               >
                                 <RotateCcw size={12} />
-                                <span>恢复继承全局</span>
+                                <span>恢复全局</span>
                               </button>
                             ) : (
                               <button
@@ -719,16 +876,16 @@ export function ProjectSettingsView({
                                 className="btn secondary xs"
                                 onClick={() => enableOverride(aliasKey)}
                               >
-                                <span>覆写此槽位</span>
+                                <span>覆写此别名</span>
                               </button>
                             )}
                           </div>
                         </div>
 
                         {(usages.length > 0 || agentUsages.length > 0) && (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                             {agentUsages.map((ag) => (
-                              <span key={`ag-${ag.id}`} className="tag accent">
+                              <span key={`ag-${ag.id}`} className="muted-3" style={{ fontSize: 12 }}>
                                 Agent · {ag.name}
                               </span>
                             ))}
@@ -736,8 +893,7 @@ export function ProjectSettingsView({
                               <button
                                 key={`${u.stageKey}-${u.stepKey}-${idx}`}
                                 type="button"
-                                className="tag"
-                                style={{ cursor: 'pointer', border: 'none' }}
+                                className="btn ghost xs"
                                 onClick={() =>
                                   onOpenStageSOP
                                     ? onOpenStageSOP(undefined, u.stageKey)
@@ -754,12 +910,12 @@ export function ProjectSettingsView({
                           <div
                             style={{
                               display: 'grid',
-                              gridTemplateColumns: thinkOpts.length > 0 ? '1fr 1fr 1fr' : '1fr 1fr',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
                               gap: 10,
                             }}
                           >
                             <div>
-                              <label className="field-label">本项目本机 CLI 工具</label>
+                              <label className="field-label">本机 CLI 工具</label>
                               <PopoverSelect
                                 value={overrideSpec?.provider || ''}
                                 options={provOpts}
@@ -780,7 +936,7 @@ export function ProjectSettingsView({
                               />
                             </div>
                             <div>
-                              <label className="field-label">本项目真实模型</label>
+                              <label className="field-label">实际模型</label>
                               <PopoverSelect
                                 value={overrideSpec?.model || ''}
                                 disabled={!overrideSpec?.provider}
@@ -818,45 +974,6 @@ export function ProjectSettingsView({
                     )
                   })}
                 </div>
-              </section>
-            </div>
-          )}
-
-          {tab === 'delivery' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <section className="surface-card">
-                <div className="section-heading">默认研发流程</div>
-                <div className="field-group">
-                  <label className="field-label">新建需求时默认选用的交付流程（各阶段具体步骤由「阶段 SOP」定义）</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <div style={{ flex: 1 }}>
-                      <PopoverSelect value={defaultWfId} options={flowOptions} onChange={setDefaultWfId} />
-                    </div>
-                    <button
-                      type="button"
-                      className="btn secondary sm"
-                      onClick={() =>
-                        onOpenStageSOP
-                          ? onOpenStageSOP(defaultWfId, 'implement')
-                          : onOpenWorkflow(defaultWfId)
-                      }
-                    >
-                      定制阶段 SOP →
-                    </button>
-                  </div>
-                </div>
-                <div className="field-group" style={{ marginBottom: 0 }}>
-                  <label className="field-label">验收体验预览 URL 模板（可选）</label>
-                  <input
-                    className="input mono"
-                    value={previewUrl}
-                    onChange={(e) => setPreviewUrl(e.target.value)}
-                    placeholder="例如 http://127.0.0.1:3000"
-                  />
-                </div>
-                <p className="muted" style={{ margin: '12px 0 0', fontSize: 12 }}>
-                  项目的自动检查与异构审查步骤直接配置在「开发实现」等阶段的 SOP 中，按需添加，无需额外配置文件。
-                </p>
               </section>
             </div>
           )}

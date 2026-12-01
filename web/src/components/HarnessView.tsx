@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ChevronDown,
   Eye,
   FileCode2,
   FilePlus2,
@@ -38,6 +39,7 @@ import type {
 } from '../types'
 import { MarkdownRenderer } from './MarkdownRenderer'
 import { PopoverSelect } from './PopoverSelect'
+import { usePopoverDismiss } from './usePopoverDismiss'
 
 interface Props {
   initialAssetId?: string | null
@@ -48,7 +50,7 @@ interface Props {
   onNotify: (msg: string, isError?: boolean) => void
 }
 
-type ScopeView = 'project' | 'team'
+type ScopeView = 'effective' | 'project' | 'team'
 type KindFilter = 'all' | HarnessKind
 type DetailTab = 'content' | 'scope' | 'versions'
 type ImportMode = 'markdown' | 'zip' | 'dir'
@@ -136,6 +138,73 @@ function bundleSignature(files: HarnessFile[]): string {
 
 function utf8Bytes(text: string): number {
   return new TextEncoder().encode(text).length
+}
+
+// Go's strings.TrimSpace uses the Unicode White_Space property.
+function trimRuleSpace(text: string): string {
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+}
+
+function trimRuleSectionBlankLines(text: string): string {
+  const stripped = text
+    .replace(/^(?:(?:(?![\r\n])\p{White_Space})*\r?\n)+|(?:\r?\n(?:(?![\r\n])\p{White_Space})*)+$/gu, '')
+    .replace(/\r+$/, '')
+  return trimRuleSpace(stripped) ? stripped : ''
+}
+
+function scanRuleSections(content: string) {
+  let mandatory = ''
+  let reference = ''
+  let inReference = false
+  let hasMandatoryHeading = false
+  let hasReferenceHeading = false
+  let fence = ''
+  for (const line of content.split(/(?<=\n)/)) {
+    if (/^(?: {4}| {0,3}\t)/.test(line)) {
+      if (inReference) reference += line
+      else mandatory += line
+      continue
+    }
+    const text = line.replace(/^ +|\p{White_Space}+$/gu, '')
+    if (fence) {
+      if (text.startsWith(fence) && /^(`+|~+)$/.test(text)) fence = ''
+    } else {
+      const marker = /^(`{3,}|~{3,})/.exec(text)?.[0]
+      if (marker) {
+        if (marker[0] === '~' || !text.slice(marker.length).includes('`')) fence = marker
+      } else if (/^##[ \t]/.test(text)) {
+        const title = trimRuleSpace(text.slice(2))
+        if (title === '强制条款' || title === '参考说明') {
+          inReference = title === '参考说明'
+          if (inReference) hasReferenceHeading = true
+          else hasMandatoryHeading = true
+          continue
+        }
+      }
+    }
+    if (inReference) reference += line
+    else mandatory += line
+  }
+  return { mandatory: trimRuleSectionBlankLines(mandatory), reference: trimRuleSectionBlankLines(reference), hasMandatoryHeading, hasReferenceHeading }
+}
+
+export function splitRulePreviewBytes(content: string): { hasSplit: boolean; mandatoryBytes: number; refBytes: number } {
+  if (content.includes('参考说明')) {
+    const { mandatory, reference, hasReferenceHeading } = scanRuleSections(content)
+    if (hasReferenceHeading && mandatory && reference) {
+      return { hasSplit: true, mandatoryBytes: utf8Bytes(mandatory), refBytes: utf8Bytes(reference) }
+    }
+  }
+  return { hasSplit: false, mandatoryBytes: utf8Bytes(content), refBytes: 0 }
+}
+
+export function buildRuleSplitScaffold(existing: string): string {
+  const { hasMandatoryHeading, hasReferenceHeading } = scanRuleSections(existing)
+  if (hasReferenceHeading) return existing
+  const reference = '\n\n## 参考说明\n\n- 在此补充背景说明、示例或排查建议，Agent 可按需调用 read_rule 查阅。\n'
+  if (hasMandatoryHeading) return existing + reference
+  const mandatory = trimRuleSectionBlankLines(existing) || '- 在此填写 Agent 必须遵守的条款。'
+  return `## 强制条款\n\n${mandatory}${reference}`
 }
 
 function formatByteSize(bytes: number): string {
@@ -294,13 +363,15 @@ function diffBundleFiles(beforeFiles: HarnessFile[], afterFiles: HarnessFile[]):
 }
 
 export function HarnessView({ initialAssetId, project, assets, bindings, onRefresh, onNotify }: Props) {
-  const [scopeView, setScopeView] = useState<ScopeView>('project')
+  const [scopeView, setScopeView] = useState<ScopeView>('effective')
   const [kindFilter, setKindFilter] = useState<KindFilter>('all')
   const [query, setQuery] = useState('')
   const [guideExpanded, setGuideExpanded] = useState<boolean | null>(null)
   const guideVisible = guideExpanded ?? assets.length === 0
 
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(initialAssetId ?? null)
+  const [createMenuOpen, setCreateMenuOpen] = useState(false)
+  const createMenuRoot = usePopoverDismiss(createMenuOpen, setCreateMenuOpen)
   const [createRuleOpen, setCreateRuleOpen] = useState(false)
   const [createSkillOpen, setCreateSkillOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
@@ -315,7 +386,7 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
     return map
   }, [bindings])
 
-  const projectAssets = useMemo(() => {
+  const effectiveAssets = useMemo(() => {
     const pid = project?.id ?? ''
     return assets.filter((a) => {
       if (a.projectId) return a.projectId === pid
@@ -324,12 +395,22 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
     })
   }, [assets, bindingsByAsset, project?.id])
 
+  const projectOwnAssets = useMemo(() => {
+    const pid = project?.id ?? ''
+    return pid ? assets.filter((a) => a.projectId === pid) : []
+  }, [assets, project?.id])
+
   const teamAssets = useMemo(() => assets.filter((a) => !a.projectId), [assets])
 
+  const scopedPool = useMemo(() => {
+    if (scopeView === 'team') return teamAssets
+    if (scopeView === 'project') return projectOwnAssets
+    return effectiveAssets
+  }, [scopeView, teamAssets, projectOwnAssets, effectiveAssets])
+
   const filteredAssets = useMemo(() => {
-    const pool = scopeView === 'team' ? teamAssets : projectAssets
     const q = query.trim().toLowerCase()
-    return pool.filter((a) => {
+    return scopedPool.filter((a) => {
       if (kindFilter !== 'all' && a.kind !== kindFilter) return false
       if (!q) return true
       return (
@@ -338,15 +419,15 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
         (a.description ?? '').toLowerCase().includes(q)
       )
     })
-  }, [scopeView, teamAssets, projectAssets, kindFilter, query])
+  }, [scopedPool, kindFilter, query])
 
   const ruleCount = useMemo(
-    () => (scopeView === 'team' ? teamAssets : projectAssets).filter((a) => a.kind === 'rule').length,
-    [scopeView, teamAssets, projectAssets],
+    () => scopedPool.filter((a) => a.kind === 'rule').length,
+    [scopedPool],
   )
   const skillCount = useMemo(
-    () => (scopeView === 'team' ? teamAssets : projectAssets).filter((a) => a.kind === 'skill').length,
-    [scopeView, teamAssets, projectAssets],
+    () => scopedPool.filter((a) => a.kind === 'skill').length,
+    [scopedPool],
   )
 
   return (
@@ -361,45 +442,92 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
         <div className="page-header-actions">
           <button
             type="button"
-            className="btn ghost"
+            className="btn secondary"
             onClick={() => setImportOpen(true)}
           >
             <Upload size={14} />
             <span>批量导入</span>
           </button>
-          <button
-            type="button"
-            className={`btn ${kindFilter === 'skill' ? 'primary' : 'secondary'}`}
-            onClick={() => setCreateSkillOpen(true)}
-          >
-            <Plus size={14} />
-            <span>新建技能</span>
-          </button>
-          <button
-            type="button"
-            className={`btn ${kindFilter === 'skill' ? 'secondary' : 'primary'}`}
-            onClick={() => setCreateRuleOpen(true)}
-          >
-            <Plus size={14} />
-            <span>新建规范</span>
-          </button>
+          <div className="collab-anchor" ref={createMenuRoot}>
+            <button
+              type="button"
+              className="btn primary"
+              aria-haspopup="menu"
+              aria-expanded={createMenuOpen}
+              onClick={() => setCreateMenuOpen((v) => !v)}
+            >
+              <Plus size={14} />
+              <span>新建</span>
+              <ChevronDown size={13} />
+            </button>
+            {createMenuOpen && (
+              <div className="collab-popover harness-create-menu" role="menu" aria-label="新建规范或技能">
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setCreateMenuOpen(false)
+                    setCreateRuleOpen(true)
+                  }}
+                >
+                  <ScrollText size={14} />
+                  <span>新建规范（Rule）</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setCreateMenuOpen(false)
+                    setCreateSkillOpen(true)
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>新建技能（Skill）</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
+      <div className="page-tabs-bar">
+        <div className="underline-tabs" role="tablist" aria-label="资产作用域筛选">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scopeView === 'effective'}
+            className={`underline-tab ${scopeView === 'effective' ? 'active' : ''}`}
+            onClick={() => setScopeView('effective')}
+          >
+            <span>生效全集</span>
+            <span className="seg-tab-count tabular-nums">{effectiveAssets.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scopeView === 'project'}
+            disabled={!project}
+            className={`underline-tab ${scopeView === 'project' ? 'active' : ''}`}
+            onClick={() => setScopeView('project')}
+          >
+            <span>本项目</span>
+            <span className="seg-tab-count tabular-nums">{projectOwnAssets.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scopeView === 'team'}
+            className={`underline-tab ${scopeView === 'team' ? 'active' : ''}`}
+            onClick={() => setScopeView('team')}
+          >
+            <span>团队共享</span>
+            <span className="seg-tab-count tabular-nums">{teamAssets.length}</span>
+          </button>
+        </div>
+      </div>
+
       <div className="page-body">
         <div className="page-container">
-          <div className="harness-guide-summary">
-            <span>规范、技能、知识与 SOP</span>
-            <button
-              type="button"
-              className="btn ghost xs"
-              aria-controls="harness-concept-guide"
-              aria-expanded={guideVisible}
-              onClick={() => setGuideExpanded(!guideVisible)}
-            >
-              {guideVisible ? '收起概念说明' : '展开概念说明'}
-            </button>
-          </div>
           {guideVisible && (
             <div id="harness-concept-guide" className="harness-guide-grid" role="note" aria-label="概念区分说明">
               <div className="harness-guide-card">
@@ -425,67 +553,63 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
               </div>
               <div className="harness-guide-card">
                 <div className="harness-guide-title">步骤指令 SOP</div>
-                <div className="harness-guide-desc">这一步具体完成什么、交出什么？在研发流程编辑器里维护。</div>
+                <div className="harness-guide-desc">这一步具体完成什么、交出什么？在阶段 SOP 编辑器里维护。</div>
               </div>
             </div>
           )}
 
           <div className="filter-bar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <div className="seg-tabs" role="tablist" aria-label="视图切换">
-                <button
-                  type="button"
-                  className={`seg-tab ${scopeView === 'project' ? 'active' : ''}`}
-                  onClick={() => setScopeView('project')}
-                >
-                  <span>本项目</span>
-                  <span className="seg-tab-count tabular-nums">{projectAssets.length}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-tab ${scopeView === 'team' ? 'active' : ''}`}
-                  onClick={() => setScopeView('team')}
-                >
-                  <span>团队共享</span>
-                  <span className="seg-tab-count tabular-nums">{teamAssets.length}</span>
-                </button>
-              </div>
-
-              <div className="seg-tabs" role="tablist" aria-label="类型筛选">
-                <button
-                  type="button"
-                  className={`seg-tab ${kindFilter === 'all' ? 'active' : ''}`}
-                  onClick={() => setKindFilter('all')}
-                >
-                  <span>全部</span>
-                  <span className="seg-tab-count tabular-nums">{ruleCount + skillCount}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-tab ${kindFilter === 'rule' ? 'active' : ''}`}
-                  onClick={() => setKindFilter('rule')}
-                >
-                  <span>规范 Rule</span>
-                  <span className="seg-tab-count tabular-nums">{ruleCount}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-tab ${kindFilter === 'skill' ? 'active' : ''}`}
-                  onClick={() => setKindFilter('skill')}
-                >
-                  <span>技能 Skill</span>
-                  <span className="seg-tab-count tabular-nums">{skillCount}</span>
-                </button>
-              </div>
+            <div className="seg-tabs" role="tablist" aria-label="类型筛选">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'all'}
+                className={`seg-tab ${kindFilter === 'all' ? 'active' : ''}`}
+                onClick={() => setKindFilter('all')}
+              >
+                <span>全部</span>
+                <span className="seg-tab-count tabular-nums">{ruleCount + skillCount}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'rule'}
+                className={`seg-tab ${kindFilter === 'rule' ? 'active' : ''}`}
+                onClick={() => setKindFilter('rule')}
+              >
+                <span>规范 Rule</span>
+                <span className="seg-tab-count tabular-nums">{ruleCount}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kindFilter === 'skill'}
+                className={`seg-tab ${kindFilter === 'skill' ? 'active' : ''}`}
+                onClick={() => setKindFilter('skill')}
+              >
+                <span>技能 Skill</span>
+                <span className="seg-tab-count tabular-nums">{skillCount}</span>
+              </button>
             </div>
 
-            <div className="search-box">
-              <Search size={13} />
-              <input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="按名称、slug 或说明搜索…"
-              />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="search-box">
+                <Search size={13} />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="按名称、slug 或说明搜索…"
+                />
+              </div>
+              <button
+                type="button"
+                className="btn ghost sm"
+                aria-controls="harness-concept-guide"
+                aria-expanded={guideVisible}
+                onClick={() => setGuideExpanded(!guideVisible)}
+              >
+                {guideVisible ? '收起说明' : '概念说明'}
+              </button>
             </div>
           </div>
 
@@ -497,12 +621,14 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
                   ? '没有匹配的规范或技能'
                   : scopeView === 'team'
                     ? '暂无团队共享规范或技能'
-                    : '本项目暂无自建或采纳的规范与技能'}
+                    : scopeView === 'project'
+                      ? '本项目暂无专属规范或技能'
+                      : '当前项目暂无生效规范或技能'}
               </h3>
               <p>
                 {scopeView === 'team'
-                  ? '可点击右上角「新建规范」「新建技能」或「批量导入」创建跨项目复用的团队资产或导入 Skill ZIP 包。'
-                  : '可点击右上角「新建规范」或「新建技能」（支持直接填写 SKILL.md 或上传 .zip 压缩包），或在「团队共享」设为默认生效。'}
+                  ? '可点击右上角「新建」或「批量导入」创建跨项目复用的团队资产或导入 Skill ZIP 包。'
+                  : '可点击右上角「新建」创建规范或技能（支持 SKILL.md 或 .zip 压缩包），或在「团队共享」设为默认生效。'}
               </p>
             </div>
           ) : (
@@ -529,7 +655,7 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
                       <div className="list-row-sub" style={{ marginTop: 3 }}>
                         {a.kind === 'skill' ? '技能 Skill' : '规范 Rule'}
                         {a.kind === 'skill' && files.length > 0 && ` · ${files.length} 文件`}
-                        {' · '}{a.projectId ? '项目私有' : scopeView === 'project' ? '来自团队' : '团队共享'}
+                        {' · '}{a.projectId ? '项目私有' : scopeView !== 'team' ? '来自团队' : '团队共享'}
                       </div>
                       <div className="list-row-sub">
                         {a.description ? `${a.description} · ` : ''}
@@ -562,7 +688,7 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {createRuleOpen && (
         <CreateRuleModal
           project={project}
-          defaultScope={scopeView}
+          defaultScope={scopeView === 'team' ? 'team' : 'project'}
           onClose={() => setCreateRuleOpen(false)}
           onCreated={async (created) => {
             setCreateRuleOpen(false)
@@ -577,7 +703,7 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {createSkillOpen && (
         <CreateSkillModal
           project={project}
-          defaultScope={scopeView}
+          defaultScope={scopeView === 'team' ? 'team' : 'project'}
           onClose={() => setCreateSkillOpen(false)}
           onCreated={async (createdAssets) => {
             setCreateSkillOpen(false)
@@ -596,7 +722,7 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {importOpen && (
         <HarnessImportModal
           project={project}
-          defaultScope={scopeView}
+          defaultScope={scopeView === 'team' ? 'team' : 'project'}
           onClose={() => setImportOpen(false)}
           onImported={async (count) => {
             setImportOpen(false)
@@ -937,7 +1063,9 @@ function HarnessDetailDrawer({
 
   const totalBundleBytes = bundleByteSize(draftFiles)
   const activeBytes = activeFile ? fileByteSize(activeFile) : 0
-  const overRuleBudget = asset?.kind === 'rule' && activeBytes > MAX_RULE_BYTES
+  const ruleSplit = asset?.kind === 'rule' && activeFile ? splitRulePreviewBytes(activeFile.content ?? '') : null
+  const hasReferenceHeading = ruleSplit?.hasSplit || (ruleSplit && activeFile?.content?.includes('参考说明') && scanRuleSections(activeFile.content).hasReferenceHeading)
+  const overRuleBudget = asset?.kind === 'rule' && (ruleSplit?.hasSplit ? ruleSplit.mandatoryBytes : activeBytes) > MAX_RULE_BYTES
   const overSkillBudget = isSkill && totalBundleBytes > MAX_BUNDLE_BYTES
   const publishedVer = detail?.versions.find((v) => v.id === asset?.publishedVersionId) ?? detail?.versions[0]
 
@@ -1133,10 +1261,18 @@ function HarnessDetailDrawer({
                             className={`tag mono ${overRuleBudget ? 'danger' : ''}`}
                             title="单轮规范投放上限 256 KB"
                           >
-                            {activeBytes.toLocaleString()} B / 262,144 B
+                            {ruleSplit?.hasSplit
+                              ? `首轮强制 ${ruleSplit.mandatoryBytes.toLocaleString()} B · 参考按需 ${ruleSplit.refBytes.toLocaleString()} B`
+                              : `${activeBytes.toLocaleString()} B / 262,144 B`}
                           </span>
                         </div>
-                        <div className="seg-tabs">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          {!previewMode && !hasReferenceHeading && (
+                            <button type="button" className="btn ghost sm" onClick={() => updateActiveFileContent(buildRuleSplitScaffold(activeFile?.content ?? ''))}>
+                              插入分层模板
+                            </button>
+                          )}
+                          <div className="seg-tabs">
                           <button
                             type="button"
                             className={`seg-tab ${!previewMode ? 'active' : ''}`}
@@ -1153,6 +1289,7 @@ function HarnessDetailDrawer({
                             <Eye size={12} />
                             <span>预览</span>
                           </button>
+                          </div>
                         </div>
                       </div>
                       {overRuleBudget && (
@@ -1476,7 +1613,7 @@ function HarnessDetailDrawer({
                         >
                           <div className="radio-card-title">固定展开 (Pinned)</div>
                           <div className="radio-card-desc">
-                            首轮直接展开完整 SKILL.md 正文，附件按需读取
+                            首轮直接展开完整 SKILL.md 正文（固定技能合计上限 24 KB，建议仅用于高频短指令，长手册请用按需读取）
                           </div>
                         </button>
                       </div>

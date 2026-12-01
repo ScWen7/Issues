@@ -307,9 +307,12 @@ func runGateMCP(args []string) error {
 	knowledgeReceiptPath := fs.String("knowledge-receipt", "", "Knowledge access receipt JSONL")
 	planCatalogPath := fs.String("plan-catalog", "", "Optional PlanCatalog JSON file for validating submit_plan_result execution_plan")
 	reviewContextPath := fs.String("review-context", "", "Optional ReviewGateContext JSON file for validating submit_review_result convergence")
+	rulesCatalogPath := fs.String("rules-catalog", "", "Frozen RULE.md catalog JSON for read_rule")
+	rulesReceiptPath := fs.String("rules-receipt", "", "JSONL output recording read_rule accesses")
 	skillsCatalogPath := fs.String("skills-catalog", "", "Optional HarnessSkillCatalogFile JSON file for list_skills/read_skill")
 	skillsReceiptPath := fs.String("skills-receipt", "", "Optional JSONL output file recording read_skill accesses")
-	skillsOnly := fs.Bool("skills-only", false, "Expose only skill/knowledge tools without gate submit tools")
+	taskContextPath := fs.String("task-context", "", "Frozen task context JSON for read_task_context")
+	skillsOnly := fs.Bool("skills-only", false, "Expose only rule, skill, knowledge and task context tools without gate submit tools")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -325,6 +328,17 @@ func runGateMCP(args []string) error {
 	mcp := runtime.NewGateMCPServer(*tool, *output)
 	mcp.DisableGateTools = *skillsOnly
 	mcp.SkillsReceiptPath = *skillsReceiptPath
+	if *taskContextPath != "" {
+		raw, err := os.ReadFile(*taskContextPath)
+		if err != nil {
+			return fmt.Errorf("read --task-context %q: %w", *taskContextPath, err)
+		}
+		var snapshot runtime.TaskContextSnapshot
+		if err := json.Unmarshal(raw, &snapshot); err != nil {
+			return fmt.Errorf("parse --task-context %q: %w", *taskContextPath, err)
+		}
+		mcp.TaskContext = &snapshot
+	}
 	if *planCatalogPath != "" {
 		if raw, err := os.ReadFile(*planCatalogPath); err == nil {
 			var cat domain.PlanCatalog
@@ -343,6 +357,18 @@ func runGateMCP(args []string) error {
 			return fmt.Errorf("parse --review-context %q: %w", *reviewContextPath, jsonErr)
 		}
 		mcp.ReviewContext = &rctx
+	}
+	mcp.RulesReceiptPath = *rulesReceiptPath
+	if *rulesCatalogPath != "" {
+		raw, err := os.ReadFile(*rulesCatalogPath)
+		if err != nil {
+			return fmt.Errorf("read --rules-catalog %q: %w", *rulesCatalogPath, err)
+		}
+		var cat runtime.HarnessRuleCatalogFile
+		if err := json.Unmarshal(raw, &cat); err != nil {
+			return fmt.Errorf("parse --rules-catalog %q: %w", *rulesCatalogPath, err)
+		}
+		mcp.Rules = cat.Rules
 	}
 	if *skillsCatalogPath != "" {
 		if raw, err := os.ReadFile(*skillsCatalogPath); err == nil {

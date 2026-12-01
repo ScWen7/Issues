@@ -91,8 +91,45 @@ func (h *HarnessExecutionInput) IsEmpty() bool {
 	return h == nil || (len(h.Rules) == 0 && len(h.Skills) == 0)
 }
 
+// PromptBreakdown measures the rendered sections of the first turn.
+type PromptBreakdown struct {
+	RulesChars           int `json:"rulesChars,omitempty"`
+	PinnedSkillsChars    int `json:"pinnedSkillsChars,omitempty"`
+	SkillCatalogChars    int `json:"skillCatalogChars,omitempty"`
+	TaskContextChars     int `json:"taskContextChars,omitempty"`
+	AgentPromptChars     int `json:"agentPromptChars,omitempty"`
+	StageDisciplineChars int `json:"stageDisciplineChars,omitempty"`
+	ReviewEvidenceChars  int `json:"reviewEvidenceChars,omitempty"`
+	TotalChars           int `json:"totalChars,omitempty"`
+	TotalBytes           int `json:"totalBytes,omitempty"`
+}
+
+// TaskContextSnapshot freezes the agreement and approved plan for one execution attempt.
+type TaskContextSnapshot struct {
+	TaskID           string                       `json:"taskId"`
+	Title            string                       `json:"title"`
+	AgreementVersion int                          `json:"agreementVersion"`
+	Summary          string                       `json:"summary,omitempty"`
+	BusinessSymptom  string                       `json:"businessSymptom,omitempty"`
+	SpecMarkdown     string                       `json:"specMarkdown,omitempty"`
+	UserStories      []string                     `json:"userStories,omitempty"`
+	Scope            []string                     `json:"scope,omitempty"`
+	OutOfScope       []string                     `json:"outOfScope,omitempty"`
+	PlanMarkdown     string                       `json:"planMarkdown,omitempty"`
+	PlanNodeKey      string                       `json:"planNodeKey,omitempty"`
+	AssignedACIDs    []string                     `json:"assignedAcIds,omitempty"`
+	ACs              []domain.AcceptanceCriterion `json:"acs,omitempty"`
+	Decisions        []domain.DecisionRecord      `json:"decisions,omitempty"`
+}
+
 // ExecuteRequest defines the isolated parameters for running a single node attempt.
 type ExecuteRequest struct {
+	TaskContext       *TaskContextSnapshot
+	AttemptTimeout    time.Duration
+	IdleTimeout       time.Duration
+	ToolIdleTimeout   time.Duration
+	PromptBreakdown   *PromptBreakdown
+	ResumeBreakdown   *PromptBreakdown // Sections of the optional compact ResumePrompt.
 	Knowledge         *KnowledgeExecutionInput
 	AttemptID         string
 	ProjectID         string

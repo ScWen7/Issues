@@ -43,9 +43,11 @@ interface Props {
   focusSopKey?: string | null
   onClearFocus?: () => void
   onRefresh: () => Promise<void>
+  onDirtyChange?: (dirty: boolean) => void
   onOpenAgents: () => void
   onOpenPlatformAliases: () => void
   onOpenProjectAliases: () => void
+  onOpenProjectGeneral?: () => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -61,9 +63,11 @@ export function WorkflowsView({
   focusSopKey,
   onClearFocus,
   onRefresh,
+  onDirtyChange,
   onOpenAgents,
   onOpenPlatformAliases,
   onOpenProjectAliases,
+  onOpenProjectGeneral,
   onNotify,
 }: Props) {
   const [selectedStageKey, setSelectedStageKey] = useState<StageKey>('implement')
@@ -71,7 +75,6 @@ export function WorkflowsView({
   const [creatingSubSOP, setCreatingSubSOP] = useState(false)
   const [newSubSOPKey, setNewSubSOPKey] = useState('')
   const [sopKeyTouched, setSopKeyTouched] = useState(false)
-  const [savingMaxParallel, setSavingMaxParallel] = useState(false)
 
   const [customizing, setCustomizing] = useState(false)
   const [draft, setDraft] = useState<SOPDraft | null>(null)
@@ -328,6 +331,11 @@ export function WorkflowsView({
     activeIsServerSaved,
   ])
 
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+    return () => onDirtyChange?.(false)
+  }, [isDirty, onDirtyChange])
+
   const fullValidation = useMemo(
     () =>
       validateSOPDraft(draft, {
@@ -354,7 +362,7 @@ export function WorkflowsView({
   )
 
   const agentOptions = useMemo<PopoverOption[]>(() => {
-    const opts: PopoverOption[] = [{ value: '', label: '不绑定 Agent（使用模型槽位）' }]
+    const opts: PopoverOption[] = [{ value: '', label: '不绑定 Agent（直接指定模型）' }]
     for (const a of agents) {
       const eff = resolveAgentEffectiveSpec(
         a,
@@ -366,7 +374,7 @@ export function WorkflowsView({
       opts.push({
         value: a.id,
         label: a.name,
-        meta: eff.alias ? `槽位 ${eff.alias}` : eff.specLabel,
+        meta: eff.alias ? `模型 ${eff.alias}` : eff.specLabel,
         description: eff.alias
           ? `本机：${eff.specLabel}${a.role ? ` · ${a.role}` : ''}`
           : a.role,
@@ -397,7 +405,7 @@ export function WorkflowsView({
     const opts: PopoverOption[] = [
       {
         value: '',
-        label: `继承默认槽位（${defaultAlias}）`,
+        label: `继承默认模型（${defaultAlias}）`,
         meta: formatSpecLabel(
           project?.modelAliases?.[defaultAlias] ?? globalAliases?.aliases?.[defaultAlias],
           providers,
@@ -414,12 +422,12 @@ export function WorkflowsView({
       opts.push({
         value: alias,
         label: alias,
-        meta: eff?.provider ? formatSpecLabel(eff, providers) : '待映射',
+        meta: eff?.provider ? formatSpecLabel(eff, providers) : '待配置模型',
         description: projSpec?.provider
-          ? '当前项目已覆写'
+          ? '使用项目配置'
           : globSpec?.provider
-            ? '使用全局映射'
-            : '保存后可在设置中绑定本机 CLI',
+            ? '使用全局配置'
+            : '可在项目或全局模型配置中选择本机 CLI',
         dot: ready ? 'ok' : 'warn',
       })
     }
@@ -671,20 +679,6 @@ export function WorkflowsView({
     }
   }
 
-  async function handleMaxParallelChange(val: number) {
-    if (!project || savingMaxParallel) return
-    setSavingMaxParallel(true)
-    try {
-      await api.updateProject(project.id, { implementMaxParallel: val })
-      await onRefresh()
-      onNotify(`已更新跨仓最大并发数为 ${val}`)
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), true)
-    } finally {
-      setSavingMaxParallel(false)
-    }
-  }
-
   function updateStep(stepUid: string, patch: Partial<DraftStep>) {
     if (!draft) return
     setSaveError('')
@@ -856,7 +850,7 @@ export function WorkflowsView({
       {/* Compact Page Header */}
       <header className="wf-header">
         <div className="wf-header-left">
-          <h1 className="wf-header-title">研发阶段 SOP</h1>
+          <h1 className="wf-header-title">阶段 SOP</h1>
           <span
             className="wf-header-sub"
             title="所有任务固定按「需求澄清 → 技术方案 → 开发实现 → 人工验收」四阶段交付"
@@ -865,13 +859,11 @@ export function WorkflowsView({
           </span>
         </div>
         <div className="wf-header-right">
-          {selectedFlow && (
-            <span className="tag" title="业务验收通过后在独立会话提炼 0-2 条经验候选">
-              验收后自动沉淀：{selectedFlow.distillAfterAccept ? '已开启' : '未开启'}
-            </span>
-          )}
-          <span className="tag">
-            项目：<strong>{project.name}</strong>
+          <span className="wf-header-meta">
+            {project.name}
+            {selectedFlow
+              ? ` · 验收后自动沉淀：${selectedFlow.distillAfterAccept ? '已开启' : '未开启'}`
+              : ''}
           </span>
         </div>
       </header>
@@ -891,10 +883,9 @@ export function WorkflowsView({
           effectiveSOPKey={effectiveSOPKey}
           creatingSubSOP={creatingSubSOP}
           isDirty={isDirty}
-          savingMaxParallel={savingMaxParallel}
           onSelectTemplate={requestSwitchTemplate}
           onStartCreateTemplate={requestCreateTemplate}
-          onMaxParallelChange={(val) => void handleMaxParallelChange(val)}
+          onOpenProjectParallel={onOpenProjectGeneral}
         />
       )}
 

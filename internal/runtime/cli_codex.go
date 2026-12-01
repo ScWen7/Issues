@@ -294,6 +294,11 @@ func executeCodexAppServer(
 
 	args := append([]string{"app-server", "--listen", "stdio://"}, filterCodexExtraArgs(opts.ExtraArgs, managedMCP, logger)...)
 
+	restricted := opts.ReadOnly || opts.NoCodeAccess
+	if restricted && (len(args) < 2 || args[len(args)-2] != "-c" || args[len(args)-1] != `sandbox_mode="read-only"`) {
+		args = append(args, "-c", `sandbox_mode="read-only"`)
+	}
+
 	var (
 		runCtx context.Context
 		cancel context.CancelFunc
@@ -365,8 +370,15 @@ func executeCodexAppServer(
 		switch method {
 		case "item/commandExecution/requestApproval", "execCommandApproval",
 			"item/fileChange/requestApproval", "applyPatchApproval":
-			_ = conn.Respond(id, map[string]any{"decision": "accept"})
+			decision := "accept"
+			if restricted {
+				decision = "decline"
+			}
+			_ = conn.Respond(id, map[string]any{"decision": decision})
 		case "item/permissions/requestApproval":
+			if restricted {
+				params = nil
+			}
 			_ = conn.Respond(id, codexPermissionsGrant(params))
 		case "mcpServer/elicitation/request":
 			_ = conn.Respond(id, map[string]any{"action": "accept", "content": nil, "_meta": nil})
@@ -614,9 +626,7 @@ func executeCodexAppServer(
 				}
 			}
 			_ = cmd.Wait()
-			if killTimer != nil {
-				killTimer.Stop()
-			}
+			finishProcessGroupKill(cmd, killTimer)
 		}
 
 		failResult := func(status, errMsg string) {
@@ -665,6 +675,10 @@ func executeCodexAppServer(
 			if opts.ThinkingLevel != "" {
 				resumeParams["config"] = map[string]any{"model_reasoning_effort": opts.ThinkingLevel}
 			}
+			if restricted {
+				resumeParams["sandbox"] = "read-only"
+				resumeParams["approvalPolicy"] = "never"
+			}
 			threadResRaw, err = conn.Request(setupCtx, "thread/resume", resumeParams)
 		} else {
 			startParams := map[string]any{
@@ -676,6 +690,10 @@ func executeCodexAppServer(
 			}
 			if opts.ThinkingLevel != "" {
 				startParams["config"] = map[string]any{"model_reasoning_effort": opts.ThinkingLevel}
+			}
+			if restricted {
+				startParams["sandbox"] = "read-only"
+				startParams["approvalPolicy"] = "never"
 			}
 			threadResRaw, err = conn.Request(setupCtx, "thread/start", startParams)
 		}
@@ -738,9 +756,7 @@ func executeCodexAppServer(
 			case <-time.After(2 * time.Second):
 				killTimer = killProcessGroup(cmd, time.Second)
 				<-doneWait
-				if killTimer != nil {
-					killTimer.Stop()
-				}
+				finishProcessGroupKill(cmd, killTimer)
 			}
 		}
 
@@ -756,7 +772,7 @@ func executeCodexAppServer(
 		switch {
 		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
 			status = "timeout"
-			errMsg = fmt.Sprintf("codex timed out after %s", opts.Timeout)
+			errMsg = formatCLITimeoutMessage("codex", opts.Timeout)
 		case errors.Is(runCtx.Err(), context.Canceled) || aborted:
 			status = "aborted"
 			if errMsg == "" {

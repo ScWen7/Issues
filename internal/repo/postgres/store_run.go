@@ -595,7 +595,7 @@ func (s *Store) ListRunProgressInputs(ctx context.Context, runIDs []string) (map
 		pnRows, err := s.db.Query(ctx, `
 			SELECT id, activation_id, run_id, stage_key, node_key, parent_node_key, item_index, item_key,
 				item_payload_json, spec_json, batch_index, status, pass_count, pass_history_json,
-				'', human_signal_json, error_message, started_at, finished_at, created_at, updated_at
+				'', human_signal_json, error_message, started_at, finished_at, created_at, updated_at, source_plan_node_id
 			FROM stage_plan_nodes WHERE run_id IN (`+inClause+`)
 			ORDER BY batch_index ASC, item_index ASC, created_at ASC`, args...)
 		if err != nil {
@@ -695,10 +695,23 @@ func (s *Store) AppendAttemptEvent(ctx context.Context, ev domain.AttemptEvent) 
 	return err
 }
 
+// An empty ID identifies an unbound CLI step. ErrNotFound means the identity was never recorded.
+func (s *Store) GetAttemptExecutionAgentID(ctx context.Context, attemptID string) (string, error) {
+	var agentID string
+	err := s.db.QueryRow(ctx, `
+		SELECT COALESCE(payload_json #>> '{agent,id}', '') FROM attempt_events
+		WHERE attempt_id = $1 AND type = 'system' AND payload_json->>'event' = 'execution_context'
+		ORDER BY seq LIMIT 1`, attemptID).Scan(&agentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", repo.ErrNotFound
+	}
+	return agentID, err
+}
+
 func (s *Store) ListAttemptEvents(ctx context.Context, attemptID string, afterSeq int64) ([]domain.AttemptEvent, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, attempt_id, run_id, seq, type, payload_json, created_at
-		FROM attempt_events WHERE attempt_id = $1 AND seq > $2 ORDER BY seq ASC`, attemptID, afterSeq)
+		FROM attempt_events WHERE attempt_id = $1 AND seq > $2 ORDER BY created_at ASC, seq ASC, id ASC`, attemptID, afterSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -706,10 +719,42 @@ func (s *Store) ListAttemptEvents(ctx context.Context, attemptID string, afterSe
 	return scanAttemptEvents(rows)
 }
 
+// LatestRunEventID captures the replay position before the workbench reads run state.
+func (s *Store) LatestRunEventID(ctx context.Context, runID string) (string, error) {
+	var id string
+	err := s.db.QueryRow(ctx, `SELECT id FROM attempt_events WHERE run_id = $1
+		ORDER BY created_at DESC, seq DESC, id DESC LIMIT 1`, runID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 func (s *Store) ListRunEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.AttemptEvent, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, attempt_id, run_id, seq, type, payload_json, created_at
-		FROM attempt_events WHERE run_id = $1 AND seq > $2 ORDER BY created_at ASC, seq ASC`, runID, afterSeq)
+		FROM attempt_events WHERE run_id = $1 AND seq > $2 ORDER BY created_at ASC, seq ASC, id ASC`, runID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAttemptEvents(rows)
+}
+
+// ListRunEventsAfterID uses the persisted event position, including after process restarts.
+// A missing cursor replays the run so the client can recover and deduplicate its known IDs.
+func (s *Store) ListRunEventsAfterID(ctx context.Context, runID, afterID string) ([]domain.AttemptEvent, error) {
+	rows, err := s.db.Query(ctx, `
+		WITH cursor AS (
+			SELECT created_at, seq, id FROM attempt_events WHERE run_id = $1 AND id = $2
+		)
+		SELECT e.id, e.attempt_id, e.run_id, e.seq, e.type, e.payload_json, e.created_at
+		FROM attempt_events e
+		WHERE e.run_id = $1 AND (
+			NOT EXISTS (SELECT 1 FROM cursor) OR
+			(e.created_at, e.seq, e.id) > (SELECT created_at, seq, id FROM cursor)
+		)
+		ORDER BY e.created_at ASC, e.seq ASC, e.id ASC`, runID, afterID)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -168,17 +169,18 @@ func isSameOriginOrNonBrowser(r *http.Request) bool {
 var openWorkspaceCmdFn = execOpenWorkspaceTool
 
 func (s *Server) handleTakeoverRun(w http.ResponseWriter, r *http.Request) {
-	runID := r.PathValue("id")
-	var body struct {
-		Reason string `json:"reason"`
-	}
+	var in workflow.TakeoverRunInput
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 	}
-	res, err := s.engine.TakeoverRun(r.Context(), workflow.TakeoverRunInput{
-		RunID:  runID,
-		Reason: body.Reason,
-	})
+	in.RunID = r.PathValue("id")
+	if u := currentUserFromContext(r.Context()); u != nil && in.TakenOverBy == "" {
+		in.TakenOverBy = u.Label()
+	}
+	res, err := s.engine.TakeoverRun(r.Context(), in)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
 		return

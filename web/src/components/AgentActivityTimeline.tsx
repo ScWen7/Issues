@@ -23,8 +23,8 @@ import {
   Terminal,
   Wrench,
 } from 'lucide-react'
-import type { TimelineStep, ToolCategory } from '../utils'
-import { formatDuration } from '../utils'
+import type { PromptBreakdown, TimelineStep, ToolCategory } from '../utils'
+import { formatDuration, formatElapsedSeconds } from '../utils'
 import { MarkdownRenderer } from './MarkdownRenderer'
 
 interface Props {
@@ -76,6 +76,19 @@ function formatCharCount(n?: number): string {
   return `${n} 字`
 }
 
+export function buildPromptBreakdownChips(promptBreakdown?: PromptBreakdown) {
+  if (!promptBreakdown) return []
+  return [
+    { label: '规范', chars: promptBreakdown.rulesChars },
+    { label: '固定技能', chars: promptBreakdown.pinnedSkillsChars },
+    { label: '技能目录', chars: promptBreakdown.skillCatalogChars },
+    { label: '任务上下文', chars: promptBreakdown.taskContextChars },
+    { label: '角色设定', chars: promptBreakdown.agentPromptChars },
+    { label: '阶段纪律', chars: promptBreakdown.stageDisciplineChars },
+    { label: '审查差异', chars: promptBreakdown.reviewEvidenceChars },
+  ].filter((chip): chip is { label: string; chars: number } => chip.chars !== undefined && chip.chars > 0)
+}
+
 function formatByteSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return ''
   if (bytes < 1024) return `${bytes} B`
@@ -111,7 +124,7 @@ export function summarizeTimeline(
       }
     }
     const metaParts: string[] = []
-    if (elapsedSec !== undefined && elapsedSec >= 0) metaParts.push(`${elapsedSec}s`)
+    if (elapsedSec !== undefined && elapsedSec >= 0) metaParts.push(formatElapsedSeconds(elapsedSec))
     if (toolSteps.length > 0) metaParts.push(`${toolSteps.length} 步工具`)
     return { label: verb, meta: metaParts.join(' · ') }
   }
@@ -284,6 +297,7 @@ export function AgentActivityTimeline({
               if (st.kind === 'context' && st.contextDetail) {
                 const ctx = st.contextDetail
                 const ctxOpen = Boolean(expandedContextIds[st.id])
+                const breakdownChips = ctxOpen ? buildPromptBreakdownChips(ctx.promptBreakdown) : []
                 const cliToolsOpen = Boolean(cliToolsOpenMap[st.id])
                 const promptLen = ctx.promptChars ?? ctx.prompt?.length ?? 0
                 const totalMcpTools = ctx.mcpServers.reduce(
@@ -354,6 +368,20 @@ export function AgentActivityTimeline({
 
                     {ctxOpen && (
                       <div className="activity-ctx-detail">
+                        {breakdownChips.length > 0 && (
+                          <div className="activity-ctx-sec">
+                            <div className="activity-detail-label">
+                              <span>提示词构成占比</span>
+                            </div>
+                            <div className="activity-ctx-chips">
+                              {breakdownChips.map((chip) => (
+                                <span key={chip.label} className="activity-ctx-chip">
+                                  {chip.label} {formatCharCount(chip.chars)}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         <div className="activity-ctx-sec">
                           <div className="activity-detail-label">
                             <Cpu size={10} />
@@ -408,7 +436,7 @@ export function AgentActivityTimeline({
                                 <span className="activity-ctx-v">
                                   <code>{ctx.resumeSession}</code>
                                   {ctx.resumedFromAttemptNum && ctx.resumedFromAttemptNum > 0
-                                    ? `（来自编码 #${ctx.resumedFromAttemptNum}）`
+                                    ? `（来自同一步骤的第 ${ctx.resumedFromAttemptNum} 次执行）`
                                     : ''}
                                 </span>
                               </div>
@@ -539,6 +567,12 @@ export function AgentActivityTimeline({
                                         <span className="activity-ctx-chip">
                                           {hi.mode === 'pinned' ? 'Pinned 固定' : '按需读取'}
                                         </span>
+                                      )}
+                                      {hi.kind === 'rule' && (hi.delivered?.granularity ?? hi.prepared?.granularity) === 'mandatory_body' && (
+                                        <span className="activity-ctx-chip">首轮强制条款</span>
+                                      )}
+                                      {hi.kind === 'rule' && hi.used?.granularity === 'on_demand_rule_read' && (
+                                        <span className="activity-ctx-chip">已查阅参考说明</span>
                                       )}
                                       <span className="activity-ctx-chip">
                                         {hi.scopeProjectId ? '项目私有' : '团队共享'}

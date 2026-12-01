@@ -312,7 +312,7 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeMissingSessionBackend{syncFail: tc.syncFail, toolUse: tc.toolUse}
 			var fallback bool
-			var observed map[string]any
+			var seen []map[string]any
 			exec := runtime.NewGateEnforcingExecutor(fake, "/usr/local/bin/agentplatform")
 
 			res, err := exec.Execute(context.Background(), runtime.ExecuteRequest{
@@ -324,7 +324,7 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 				InjectionMeta: &runtime.ExecutionInjectionMeta{ResumedFromAttemptID: "att-1", ResumedFromAttemptNum: 1, CarriedReworkCount: 2},
 				OnEvent: func(ev runtime.StreamEvent) {
 					if ev.Payload["event"] == "execution_context" {
-						observed = ev.Payload
+						seen = append(seen, ev.Payload)
 					}
 					if ev.Payload["message"] == "原 CLI 会话不可用，已自动开启全新会话并携带完整方案与返工上下文继续执行…" {
 						fallback = true
@@ -337,14 +337,28 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 				ResumeSession:  "01a211d7-075c-7219-8eac-83ac554bebc0",
 				MaxGateRetries: 1,
 			})
-			if observed["prompt"] != "continue clarify" || observed["promptChars"] != len("continue clarify") || observed["resumedFromAttemptId"] != "att-1" || observed["resumedFromAttemptNum"] != 1 || observed["carriedReworkCount"] != 2 {
-				t.Fatalf("unexpected execution context: %v", observed)
+			if len(seen) == 0 {
+				t.Fatalf("expected execution_context event")
+			}
+			first := seen[0]
+			if first["prompt"] != "continue clarify" || first["promptChars"] != len("continue clarify") || first["resumeSession"] != "01a211d7-075c-7219-8eac-83ac554bebc0" || first["resumedFromAttemptId"] != "att-1" || first["resumedFromAttemptNum"] != 1 || first["carriedReworkCount"] != 2 {
+				t.Fatalf("unexpected initial execution context: %v", first)
 			}
 			if tc.toolUse {
+				if len(seen) != 1 {
+					t.Fatalf("expected 1 execution_context event when fallback is suppressed, got %d: %v", len(seen), seen)
+				}
 				if err == nil || fallback || !slices.Equal(fake.prompts, []string{"continue clarify"}) {
 					t.Fatalf("replayed partially executed turn: %v, %v", fake.prompts, err)
 				}
 				return
+			}
+			if len(seen) != 2 {
+				t.Fatalf("expected 2 execution_context events across fallback, got %d: %v", len(seen), seen)
+			}
+			second := seen[1]
+			if second["prompt"] != "full context" || second["promptChars"] != len("full context") || second["resumeSession"] != "" {
+				t.Fatalf("unexpected fallback execution context: %v", second)
 			}
 			if !fallback || !slices.Equal(fake.prompts, []string{"continue clarify", "full context"}) {
 				t.Fatalf("fallback=%t prompts=%v", fallback, fake.prompts)
@@ -369,12 +383,14 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 }
 
 type fakeThinkingCaptureBackend struct {
+	options      runtime.BackendExecOptions
 	gotThinking  string
 	gotExtraArgs []string
 }
 
 func (f *fakeThinkingCaptureBackend) Execute(_ context.Context, _ string, _ string, opts runtime.BackendExecOptions) (*runtime.BackendSession, error) {
 	f.gotThinking = opts.ThinkingLevel
+	f.options = opts
 	f.gotExtraArgs = append([]string(nil), opts.ExtraArgs...)
 	msgCh := make(chan runtime.BackendMessage, 1)
 	resCh := make(chan runtime.BackendResult, 1)
@@ -398,6 +414,12 @@ func TestGateEnforcingExecutorNoCodeAccessDisallowsHostTools(t *testing.T) {
 				t.Fatal(err)
 			}
 			flag := slices.Index(fake.gotExtraArgs, "--disallowedTools")
+			if provider == "codebuddy" {
+				if flag >= 0 || !fake.options.NoCodeAccess || !fake.options.ReadOnly {
+					t.Fatalf("invalid ACP options: %+v", fake.options)
+				}
+				return
+			}
 			if flag < 0 {
 				t.Fatalf("missing --disallowedTools: %v", fake.gotExtraArgs)
 			}
@@ -829,7 +851,7 @@ func TestGateEnforcingExecutorEmitsExecutionContextAndRedactsSecrets(t *testing.
 		Knowledge:     &runtime.KnowledgeExecutionInput{ProjectID: "proj-1"},
 		ProjectID:     "proj-1",
 		WorkspacePath: ws,
-		Model:         domain.ModelSpec{Provider: "codebuddy", Model: "glm-5.3"},
+		Model:         domain.ModelSpec{Provider: "claude"},
 		Prompt:        rawPrompt,
 		GateTool:      "submit_implement_result",
 		ReadOnly:      true,
@@ -1442,6 +1464,30 @@ func TestSnapshotWorkspaceExcludesAgentPlatformRuntimeArtifacts(t *testing.T) {
 	}
 	if !slices.Contains(changedSub, "sub/extra.go") {
 		t.Fatalf("expected sub/extra.go in subdir snapshot, got %v", changedSub)
+	}
+
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".tmp/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "sub/[literal].go"), []byte("literal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForTest(t, repo, "add", "--", ".gitignore")
+	snapIgnored, err := runtime.SnapshotWorkspace(ctx, filepath.Join(repo, "sub"))
+	if err != nil {
+		t.Fatalf("snapshot with ignored .tmp failed: %v", err)
+	}
+	_, changedIgnored, err := runtime.DiffTrees(ctx, repo, baseTree, snapIgnored.TreeOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{".gitignore", "sub/[literal].go", "sub/extra.go", "sub/main.go"}
+	slices.Sort(changedIgnored)
+	if !slices.Equal(changedIgnored, want) {
+		t.Fatalf("snapshot with ignored .tmp: changed %v, want %v", changedIgnored, want)
+	}
+	if staged := runGitForTest(t, repo, "diff", "--cached", "--name-only"); staged != ".gitignore" {
+		t.Fatalf("unexpected changes to the real index: %q", staged)
 	}
 }
 

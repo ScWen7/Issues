@@ -1,4 +1,4 @@
-import { useState, type ComponentPropsWithoutRef } from 'react'
+import { isValidElement, useState, type ComponentPropsWithoutRef } from 'react'
 import ReactMarkdown from 'react-markdown'
 import rehypeHighlight from 'rehype-highlight'
 import remarkGfm from 'remark-gfm'
@@ -23,21 +23,10 @@ function extractText(node: unknown): string {
 function CodeBlock({
   className,
   children,
-  ...rest
-}: ComponentPropsWithoutRef<'code'> & { inline?: boolean }) {
+}: ComponentPropsWithoutRef<'code'>) {
   const [copied, setCopied] = useState(false)
   const match = /language-([\w-]+)/.exec(className || '')
   const rawText = extractText(children).replace(/\n$/, '')
-  const isBlock = Boolean(match) || rawText.includes('\n')
-
-  if (!isBlock) {
-    return (
-      <code className="md-inline-code" {...rest}>
-        {children}
-      </code>
-    )
-  }
-
   const lang = match?.[1] || 'text'
   const lineCount = rawText.split('\n').length
 
@@ -70,7 +59,7 @@ function CodeBlock({
         </button>
       </div>
       <pre>
-        <code className={className} {...rest}>
+        <code className={className}>
           {children}
         </code>
       </pre>
@@ -85,8 +74,11 @@ export function MarkdownRenderer({ content, className }: MarkdownRendererProps) 
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
         components={{
-          code: CodeBlock,
-          pre: ({ children }) => <>{children}</>,
+          code: ({ children }) => <code className="md-inline-code">{children}</code>,
+          pre: ({ children }) =>
+            isValidElement<ComponentPropsWithoutRef<'code'>>(children)
+              ? <CodeBlock className={children.props.className}>{children.props.children}</CodeBlock>
+              : <pre>{children}</pre>,
           a: ({ href, children, ...props }) => (
             <a href={href} target="_blank" rel="noreferrer" {...props}>
               {children}

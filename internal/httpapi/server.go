@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"strconv"
@@ -60,6 +61,7 @@ func NewServer(store repo.Store, engine *workflow.Engine, knowledgeSvc *knowledg
 	}
 	if s.engine != nil {
 		s.engine.OnEntityChanged = s.emitEntityChanged
+		s.engine.OnNotificationCreated = s.emitNotificationCreated
 	}
 	s.registerRoutes()
 	return s
@@ -71,7 +73,7 @@ func (s *Server) SetChatService(chatSvc *chat.Service) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+	s.serveAuthenticated(w, r)
 }
 
 func (s *Server) registerRoutes() {
@@ -79,6 +81,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/events", s.handleAppEventsSSE)
 	s.mux.HandleFunc("POST /api/copilot/tool", s.handleCopilotTool)
 	s.mux.HandleFunc("POST /api/context-mcp/tool", s.handleContextMCPTool)
+	s.registerAuthRoutes()
+	s.mux.HandleFunc("GET /api/notifications", s.handleListNotifications)
+	s.mux.HandleFunc("POST /api/notifications/{id}/read", s.handleReadNotification)
+	s.mux.HandleFunc("POST /api/notifications/read-all", s.handleReadAllNotifications)
 
 	// Layer-1 Delivery Flows & Layer-2 Stage SOPs
 	s.mux.HandleFunc("GET /api/flows", s.handleListFlows)
@@ -103,6 +109,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/projects/{id}/files", s.handleListProjectFiles)
 	s.mux.HandleFunc("GET /api/projects/{id}/git", s.handleGetProjectGit)
 	s.mux.HandleFunc("GET /api/projects/{id}/worktrees", s.handleListProjectWorktrees)
+	s.mux.HandleFunc("GET /api/runtime/availability", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"providers": runtime.LocalCLIAvailability()})
+	})
 	s.mux.HandleFunc("GET /api/runtime/providers", s.handleGetRuntimeProviders)
 	s.mux.HandleFunc("GET /api/analytics", s.handleGetAnalytics)
 	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)
@@ -125,9 +134,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/tasks/{id}", s.handleDeleteTask)
 	s.mux.HandleFunc("POST /api/tasks/{id}/agreement", s.handleUpdateAgreement)
 	s.mux.HandleFunc("POST /api/tasks/{id}/accept", s.handleDecideAcceptance)
+	s.mux.HandleFunc("POST /api/tasks/{id}/assign", s.handleAssignTask)
 
 	// Runs, Multi-turn Alignment (reply/confirm), Advance, Check bounce, Stop, Diff, Retry, SSE Stream & Human Gates
 	s.mux.HandleFunc("GET /api/runs/{id}", s.handleGetRun)
+	s.mux.HandleFunc("GET /api/runs/{id}/workspace-state", s.handleRunWorkspaceState)
+	s.mux.HandleFunc("GET /api/attempts/{id}/events", s.handleAttemptHistory)
 	s.mux.HandleFunc("GET /api/runs/{id}/diff", s.handleGetRunDiff)
 	s.mux.HandleFunc("GET /api/runs/{id}/events", s.handleRunEventsSSE)
 	s.mux.HandleFunc("POST /api/runs/{id}/advance", s.handleAdvanceRun)
@@ -144,6 +156,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/retry", s.handleRetryNode)
 	s.mux.HandleFunc("POST /api/runs/{id}/nodes/{nodeKey}/return-to-implement", s.handleReturnCheckToImplement)
 	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/steps/{stepKey}/retry", s.handleRetryStageStep)
+	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/steps/{stepKey}/retry-latest-check", s.handleRetryStageStep)
 	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/steps/{stepKey}/waive", s.handleWaiveStageStep)
 	s.mux.HandleFunc("POST /api/runs/{id}/stages/{stageKey}/plan-nodes/{nodeKey}/retry", s.handleRetryPlanNode)
 	s.mux.HandleFunc("POST /api/runs/{id}/plan-nodes/{nodeKey}/signal", s.handleSignalPlanNode)
@@ -217,6 +230,10 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("name is required"))
 		return
 	}
+	if err := workflow.ValidateStageOwners(r.Context(), s.store, in.DefaultStageOwners); err != nil {
+		writeAssignmentError(w, err)
+		return
+	}
 	now := time.Now().UTC()
 	if in.ID == "" {
 		in.ID = uuid.NewString()
@@ -260,6 +277,7 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 		PreviewURLTemplate   *string                      `json:"previewUrlTemplate"`
 		ModelAliases         *map[string]domain.ModelSpec `json:"modelAliases"`
 		ImplementMaxParallel *int                         `json:"implementMaxParallel"`
+		DefaultStageOwners   map[domain.StageKey]string   `json:"defaultStageOwners"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -276,6 +294,13 @@ func (s *Server) handleUpdateProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if patch.Repos != nil {
 		proj.Repos = *patch.Repos
+	}
+	if patch.DefaultStageOwners != nil {
+		if err := workflow.ValidateStageOwners(r.Context(), s.store, patch.DefaultStageOwners); err != nil {
+			writeAssignmentError(w, err)
+			return
+		}
+		proj.DefaultStageOwners = patch.DefaultStageOwners
 	}
 	if patch.DefaultWorkflowID != nil && strings.TrimSpace(*patch.DefaultWorkflowID) != "" {
 		wfID := strings.TrimSpace(*patch.DefaultWorkflowID)
@@ -682,6 +707,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if in.CreatedBy == "" {
+		in.CreatedBy = currentUserID(r.Context())
+	}
 	res, err := s.engine.CreateTaskAndRun(r.Context(), in)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -727,12 +755,18 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	receipts, _ := s.store.ListDeliveryReceiptsByTask(r.Context(), id)
 	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), id)
 	breakpoints, _ := s.store.ListBreakpointEvents(r.Context(), id)
+	events, err := s.store.ListTaskAssignmentEvents(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task":                task,
 		"runs":                nonNil(runs),
 		"deliveryReceipts":    nonNil(receipts),
 		"acceptanceDecisions": nonNil(decisions),
 		"breakpoints":         nonNil(breakpoints),
+		"assignmentEvents":    nonNil(events),
 	})
 }
 
@@ -762,6 +796,10 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	in.TaskID = r.PathValue("id")
+	if u := currentUserFromContext(r.Context()); u != nil {
+		in.ActorUserID = u.ID
+		in.DecidedBy = u.Label()
+	}
 	decision, err := s.engine.DecideAcceptance(r.Context(), in)
 	if errors.Is(err, workflow.ErrStaleReceipt) || errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
@@ -783,6 +821,28 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
+	workbench := r.URL.Query().Get("view") == "workbench"
+	includeEvents := !workbench && r.URL.Query().Get("includeEvents") != "false"
+	var eventCursor string
+	if workbench {
+		var err error
+		eventCursor, err = s.store.LatestRunEventID(r.Context(), runID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	var events []domain.AttemptEvent
+	if includeEvents {
+		// Take the replay cursor before reading state: a transition after this point
+		// can then be delivered over SSE even if the state queries straddle it.
+		var err error
+		events, err = s.store.ListRunEvents(r.Context(), runID, 0)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
 	run, err := s.store.GetRun(r.Context(), runID)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
@@ -800,11 +860,9 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), run.TaskID)
 	ctxReceipts, _ := s.store.ListContextReceiptsByRun(r.Context(), runID)
 	planNodes, _ := s.store.ListStagePlanNodesByRun(r.Context(), runID)
-	events, _ := s.store.ListRunEvents(r.Context(), runID, 0)
-	workspaceState := s.engine.InspectWorkspaceState(r.Context(), run, receipts)
 	progress := s.engine.BuildRunProgress(r.Context(), task, run, activations, attempts, gates, receipts)
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"run":                 run,
 		"task":                task,
 		"progress":            progress,
@@ -815,10 +873,44 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		"deliveryReceipts":    nonNil(receipts),
 		"acceptanceDecisions": nonNil(decisions),
 		"contextReceipts":     nonNil(ctxReceipts),
-		"events":              nonNil(events),
-		"workspaceState":      workspaceState,
 		"workspaceWait":       s.engine.WorkspaceWaitState(runID),
-	})
+	}
+	if includeEvents {
+		response["events"] = nonNil(events)
+	}
+	if workbench {
+		response["eventCursor"] = eventCursor
+	} else if includeEvents || run.Status != domain.RunStatusRunning {
+		response["workspaceState"] = s.engine.InspectWorkspaceState(r.Context(), run, receipts)
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleAttemptHistory(w http.ResponseWriter, r *http.Request) {
+	events, err := s.store.ListAttemptEvents(r.Context(), r.PathValue("id"), 0)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": nonNil(events)})
+}
+
+func (s *Server) handleRunWorkspaceState(w http.ResponseWriter, r *http.Request) {
+	run, err := s.store.GetRun(r.Context(), r.PathValue("id"))
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	receipts, err := s.store.ListDeliveryReceiptsByTask(r.Context(), run.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.InspectWorkspaceState(r.Context(), run, receipts))
 }
 
 func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
@@ -1014,10 +1106,14 @@ func (s *Server) handleReplyStage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleConfirmStage(w http.ResponseWriter, r *http.Request) {
 	var in workflow.ConfirmStageInput
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
 	}
 	in.RunID = r.PathValue("id")
 	in.NodeKey = r.PathValue("nodeKey")
+	in.ActorUserID = currentUserID(r.Context())
 	res, err := s.engine.ConfirmStage(r.Context(), in)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
@@ -1092,6 +1188,9 @@ func (s *Server) handleResolveHumanGate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	in.GateID = r.PathValue("id")
+	if u := currentUserFromContext(r.Context()); u != nil {
+		in.ActorUserID = u.ID
+	}
 	gate, err := s.engine.ResolveHumanGate(r.Context(), in)
 	if err != nil {
 		writeStageMutationErr(w, err)
@@ -1602,6 +1701,10 @@ func (s *Server) handleRetryStageStep(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&in)
 	}
+	if strings.HasSuffix(r.Pattern, "/retry-latest-check") && len(in.LatestCheckCommands) == 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("请选择要执行的最新构建命令"))
+		return
+	}
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
 	in.StepKey = r.PathValue("stepKey")
@@ -1633,6 +1736,9 @@ func (s *Server) handleWaiveStageStep(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid waive payload: %w", err))
 			return
 		}
+	}
+	if u := currentUserFromContext(r.Context()); u != nil {
+		in.WaivedBy = u.Label()
 	}
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
@@ -1746,22 +1852,41 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	runID := r.PathValue("id")
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
+	afterID := r.URL.Query().Get("afterEventId")
+	uuidCursor := r.URL.Query().Has("afterEventId")
+	if lastID := r.Header.Get("Last-Event-ID"); uuidCursor && uuid.Validate(lastID) == nil {
+		afterID = lastID
+	}
+	ch, unsub := s.engine.Hub().Subscribe(runID)
+	defer unsub()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	// Replay historical events first.
-	history, err := s.store.ListRunEvents(r.Context(), runID, afterSeq)
-	if err == nil {
-		for _, ev := range history {
+	// Subscribe before reading history so events committed during replay are buffered.
+	var history []domain.AttemptEvent
+	var err error
+	if uuidCursor {
+		history, err = s.store.ListRunEventsAfterID(r.Context(), runID, afterID)
+	} else {
+		history, err = s.store.ListRunEvents(r.Context(), runID, afterSeq)
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	send := func(ev domain.AttemptEvent) {
+		if uuidCursor {
+			writeSSEWithID(w, ev, ev.ID)
+		} else {
 			writeSSE(w, ev)
 		}
-		flusher.Flush()
 	}
-
-	ch, unsub := s.engine.Hub().Subscribe(runID)
-	defer unsub()
+	for _, ev := range history {
+		send(ev)
+	}
+	flusher.Flush()
 
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -1770,8 +1895,14 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case ev := <-ch:
-			writeSSE(w, ev)
+		case ev, ok := <-ch:
+			if !ok {
+				// The subscriber fell behind. EventSource reconnects and replays from its cursor.
+				return
+			}
+			// Replay may overlap buffered events. Clients deduplicate by UUID, since
+			// concurrent workers may commit events in a different creation-time order.
+			send(ev)
 			flusher.Flush()
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
@@ -1781,8 +1912,12 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeSSE(w http.ResponseWriter, ev domain.AttemptEvent) {
+	writeSSEWithID(w, ev, strconv.FormatInt(ev.Seq, 10))
+}
+
+func writeSSEWithID(w http.ResponseWriter, ev domain.AttemptEvent, id string) {
 	b, _ := json.Marshal(ev)
-	_, _ = fmt.Fprintf(w, "id: %d\nevent: attempt_event\ndata: %s\n\n", ev.Seq, b)
+	_, _ = fmt.Fprintf(w, "id: %s\nevent: attempt_event\ndata: %s\n\n", id, b)
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {

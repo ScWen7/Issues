@@ -23,14 +23,14 @@ const (
 )
 
 type streamJSONDialect struct {
-	id                       string
-	baseArgs                 []string
-	strictMCP                bool
-	supportsEffort           bool
-	staticEnv                []string
-	appendAuthHint           bool
-	skipModelUsageOnResume   bool
-	rejectBackgroundTaskSys  bool
+	id                      string
+	baseArgs                []string
+	strictMCP               bool
+	supportsEffort          bool
+	staticEnv               []string
+	appendAuthHint          bool
+	skipModelUsageOnResume  bool
+	rejectBackgroundTaskSys bool
 }
 
 func streamDialectForProvider(provider string) streamJSONDialect {
@@ -200,6 +200,8 @@ func executeStreamJSON(
 		cancel()
 		return nil, fmt.Errorf("%s stdout pipe: %w", provider, err)
 	}
+	var closeStdoutOnce sync.Once
+	closeStdout := func() { closeStdoutOnce.Do(func() { _ = stdout.Close() }) }
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cleanupMcp()
@@ -237,20 +239,21 @@ func executeStreamJSON(
 		defer close(resCh)
 
 		startTime := time.Now()
-		var (
-			killMu    sync.Mutex
-			killTimer *time.Timer
-		)
+		var killTimer *time.Timer
 		stopKill := make(chan struct{})
+		killDone := make(chan struct{})
 		go func() {
+			defer close(killDone)
 			select {
 			case <-runCtx.Done():
+				select {
+				case <-stopKill:
+					return
+				default:
+				}
 				closeStdin()
-				_ = stdout.Close()
-				t := killProcessGroup(cmd, 1*time.Second)
-				killMu.Lock()
-				killTimer = t
-				killMu.Unlock()
+				closeStdout()
+				killTimer = killProcessGroup(cmd, 1*time.Second)
 			case <-stopKill:
 			}
 		}()
@@ -272,18 +275,14 @@ func executeStreamJSON(
 		parser.Flush()
 		scanErr := scanner.Err()
 		if scanErr != nil {
-			_ = stdout.Close()
+			closeStdout()
 		}
-		close(stopKill)
 		closeStdin()
 
 		exitErr := cmd.Wait()
-		killMu.Lock()
-		kt := killTimer
-		killMu.Unlock()
-		if kt != nil {
-			kt.Stop()
-		}
+		close(stopKill)
+		<-killDone
+		finishProcessGroupKill(cmd, killTimer)
 		writeErr := <-writeDone
 		duration := time.Since(startTime)
 
@@ -772,7 +771,7 @@ func (p *streamJSONParser) Finalize(
 		}
 	case errors.Is(runErr, context.DeadlineExceeded):
 		status = "timeout"
-		errMsg = fmt.Sprintf("%s timed out after %s", provider, timeout)
+		errMsg = formatCLITimeoutMessage(provider, timeout)
 	case errors.Is(runErr, context.Canceled):
 		status = "aborted"
 		errMsg = "execution cancelled"
@@ -836,8 +835,8 @@ type streamSDKMessage struct {
 		CacheCreationInputTokens int64 `json:"cacheCreationInputTokens"`
 	} `json:"modelUsage,omitempty"`
 	Log       *struct{ Level, Message string } `json:"log,omitempty"`
-	RequestID string                            `json:"request_id,omitempty"`
-	Request   json.RawMessage                   `json:"request,omitempty"`
+	RequestID string                           `json:"request_id,omitempty"`
+	Request   json.RawMessage                  `json:"request,omitempty"`
 }
 
 type streamMessageContent struct {

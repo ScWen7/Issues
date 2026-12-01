@@ -90,6 +90,13 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
+func stageOwnersJSON(owners map[domain.StageKey]string) string {
+	if owners == nil {
+		return "{}"
+	}
+	return mustJSON(owners)
+}
+
 // --- Projects ---
 
 func (s *Store) CreateProject(ctx context.Context, p domain.Project) error {
@@ -105,11 +112,11 @@ func (s *Store) CreateProject(ctx context.Context, p domain.Project) error {
 		INSERT INTO projects (
 			id, name, description, repo_path, repos_json, git_remote, default_workflow_id,
 			default_model_alias, model_aliases_json, checker_profile_ref,
-			knowledge_dir, preview_url_template, implement_max_parallel, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+			knowledge_dir, preview_url_template, implement_max_parallel, default_stage_owners_json, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16)`,
 		p.ID, p.Name, p.Description, p.RepoPath, mustJSON(repos), p.GitRemote, p.DefaultWorkflowID,
 		p.DefaultModelAlias, mustJSON(aliases), p.CheckerProfileRef,
-		p.KnowledgeDir, p.PreviewURLTemplate, p.ImplementMaxParallel, p.CreatedAt, p.UpdatedAt,
+		p.KnowledgeDir, p.PreviewURLTemplate, p.ImplementMaxParallel, stageOwnersJSON(p.DefaultStageOwners), p.CreatedAt, p.UpdatedAt,
 	)
 	return err
 }
@@ -128,12 +135,12 @@ func (s *Store) UpdateProject(ctx context.Context, p domain.Project) error {
 			name = $1, description = $2, repo_path = $3, repos_json = $4, git_remote = $5,
 			default_workflow_id = $6, default_model_alias = $7, model_aliases_json = $8,
 			checker_profile_ref = $9, knowledge_dir = $10, preview_url_template = $11,
-			implement_max_parallel = $12, updated_at = $13
-		WHERE id = $14`,
+			implement_max_parallel = $12, default_stage_owners_json = $13::jsonb, updated_at = $14
+		WHERE id = $15`,
 		p.Name, p.Description, p.RepoPath, mustJSON(repos), p.GitRemote,
 		p.DefaultWorkflowID, p.DefaultModelAlias, mustJSON(aliases),
 		p.CheckerProfileRef, p.KnowledgeDir, p.PreviewURLTemplate,
-		p.ImplementMaxParallel, p.UpdatedAt,
+		p.ImplementMaxParallel, stageOwnersJSON(p.DefaultStageOwners), p.UpdatedAt,
 		p.ID,
 	)
 	if err != nil {
@@ -150,7 +157,7 @@ func (s *Store) GetProject(ctx context.Context, id string) (domain.Project, erro
 	row := s.db.QueryRow(ctx, `
 		SELECT id, name, description, repo_path, repos_json, git_remote, default_workflow_id,
 			default_model_alias, model_aliases_json, checker_profile_ref,
-			knowledge_dir, preview_url_template, implement_max_parallel, created_at, updated_at
+			knowledge_dir, preview_url_template, implement_max_parallel, default_stage_owners_json::text, created_at, updated_at
 		FROM projects WHERE id = $1`, id)
 	return scanProject(row)
 }
@@ -159,7 +166,7 @@ func (s *Store) ListProjects(ctx context.Context) ([]domain.Project, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, name, description, repo_path, repos_json, git_remote, default_workflow_id,
 			default_model_alias, model_aliases_json, checker_profile_ref,
-			knowledge_dir, preview_url_template, implement_max_parallel, created_at, updated_at
+			knowledge_dir, preview_url_template, implement_max_parallel, default_stage_owners_json::text, created_at, updated_at
 		FROM projects ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
@@ -182,12 +189,12 @@ type scanner interface {
 
 func scanProject(sc scanner) (domain.Project, error) {
 	var p domain.Project
-	var reposJSON, aliasesJSON string
+	var reposJSON, aliasesJSON, stageOwnersJSON string
 	var createdAt, updatedAt time.Time
 	err := sc.Scan(
 		&p.ID, &p.Name, &p.Description, &p.RepoPath, &reposJSON, &p.GitRemote, &p.DefaultWorkflowID,
 		&p.DefaultModelAlias, &aliasesJSON, &p.CheckerProfileRef,
-		&p.KnowledgeDir, &p.PreviewURLTemplate, &p.ImplementMaxParallel, &createdAt, &updatedAt,
+		&p.KnowledgeDir, &p.PreviewURLTemplate, &p.ImplementMaxParallel, &stageOwnersJSON, &createdAt, &updatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, repo.ErrNotFound
@@ -200,6 +207,9 @@ func scanProject(sc scanner) (domain.Project, error) {
 	}
 	if aliasesJSON != "" {
 		_ = json.Unmarshal([]byte(aliasesJSON), &p.ModelAliases)
+	}
+	if stageOwnersJSON != "" && stageOwnersJSON != "{}" && stageOwnersJSON != "null" {
+		_ = json.Unmarshal([]byte(stageOwnersJSON), &p.DefaultStageOwners)
 	}
 	p.CreatedAt = createdAt
 	p.UpdatedAt = updatedAt
@@ -302,11 +312,13 @@ func (s *Store) CreateTask(ctx context.Context, t domain.Task) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO tasks (
 			id, project_id, title, business_symptom, agreement_version, agreement_json,
-			status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+			status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at,
+			created_by, current_assignee_id, stage_owners_json, handoff_note
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16)`,
 		t.ID, t.ProjectID, t.Title, t.BusinessSymptom, t.AgreementVersion, mustJSON(t.Agreement),
 		string(t.Status), extJSON, t.CreatedAt,
 		t.ReadyForAcceptAt, t.AcceptedAt, t.UpdatedAt,
+		t.CreatedBy, t.CurrentAssigneeID, stageOwnersJSON(t.StageOwners), t.HandoffNote,
 	)
 	return err
 }
@@ -319,11 +331,12 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) error {
 	res, err := s.db.Exec(ctx, `
 		UPDATE tasks SET
 			title = $1, business_symptom = $2, agreement_version = $3, agreement_json = $4,
-			status = $5, external_ref_json = $6, ready_for_accept_at = $7, accepted_at = $8, updated_at = $9
-		WHERE id = $10`,
+			status = $5, external_ref_json = $6, ready_for_accept_at = $7, accepted_at = $8, updated_at = $9,
+			created_by = $10, current_assignee_id = $11, stage_owners_json = $12::jsonb, handoff_note = $13
+		WHERE id = $14`,
 		t.Title, t.BusinessSymptom, t.AgreementVersion, mustJSON(t.Agreement),
 		string(t.Status), extJSON, t.ReadyForAcceptAt, t.AcceptedAt,
-		t.UpdatedAt, t.ID,
+		t.UpdatedAt, t.CreatedBy, t.CurrentAssigneeID, stageOwnersJSON(t.StageOwners), t.HandoffNote, t.ID,
 	)
 	if err != nil {
 		return err
@@ -335,12 +348,26 @@ func (s *Store) UpdateTask(ctx context.Context, t domain.Task) error {
 	return nil
 }
 
+// UpdateTaskStatus lets a running stage report progress without overwriting a member's handoff.
+func (s *Store) UpdateTaskStatus(ctx context.Context, id string, status domain.TaskStatus, updatedAt time.Time) error {
+	res, err := s.db.Exec(ctx, `UPDATE tasks SET status = $2, updated_at = $3 WHERE id = $1`, id, status, updatedAt)
+	if err == nil && res.RowsAffected() == 0 {
+		return repo.ErrNotFound
+	}
+	return err
+}
+
+const selectTask = `SELECT id, project_id, title, business_symptom, agreement_version, agreement_json,
+	status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at,
+	created_by, current_assignee_id, stage_owners_json, handoff_note FROM tasks`
+
 func (s *Store) GetTask(ctx context.Context, id string) (domain.Task, error) {
-	row := s.db.QueryRow(ctx, `
-		SELECT id, project_id, title, business_symptom, agreement_version, agreement_json,
-			status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at
-		FROM tasks WHERE id = $1`, id)
-	return scanTask(row)
+	return scanTask(s.db.QueryRow(ctx, selectTask+" WHERE id = $1", id))
+}
+
+// GetTaskForUpdate locks the task until the enclosing transaction commits.
+func (s *Store) GetTaskForUpdate(ctx context.Context, id string) (domain.Task, error) {
+	return scanTask(s.db.QueryRow(ctx, selectTask+" WHERE id = $1 FOR UPDATE", id))
 }
 
 func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task, error) {
@@ -349,15 +376,9 @@ func (s *Store) ListTasks(ctx context.Context, projectID string) ([]domain.Task,
 		err  error
 	)
 	if projectID != "" {
-		rows, err = s.db.Query(ctx, `
-			SELECT id, project_id, title, business_symptom, agreement_version, agreement_json,
-				status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at
-			FROM tasks WHERE project_id = $1 ORDER BY created_at DESC`, projectID)
+		rows, err = s.db.Query(ctx, selectTask+" WHERE project_id = $1 ORDER BY created_at DESC", projectID)
 	} else {
-		rows, err = s.db.Query(ctx, `
-			SELECT id, project_id, title, business_symptom, agreement_version, agreement_json,
-				status, external_ref_json, created_at, ready_for_accept_at, accepted_at, updated_at
-			FROM tasks ORDER BY created_at DESC`)
+		rows, err = s.db.Query(ctx, selectTask+" ORDER BY created_at DESC")
 	}
 	if err != nil {
 		return nil, err
@@ -387,6 +408,8 @@ func (s *Store) DeleteTaskCascade(ctx context.Context, id string) error {
 		return err
 	}
 	stmts := []string{
+		`DELETE FROM notifications WHERE task_id = $1`,
+		`DELETE FROM task_assignment_events WHERE task_id = $1`,
 		`DELETE FROM context_receipts WHERE task_id = $1`,
 		`DELETE FROM attempt_events WHERE run_id IN (SELECT id FROM runs WHERE task_id = $1)`,
 		`DELETE FROM acceptance_decisions WHERE task_id = $1`,
@@ -458,6 +481,7 @@ func scanTask(sc scanner) (domain.Task, error) {
 	err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.Title, &t.BusinessSymptom, &t.AgreementVersion, &agreementJSON,
 		&status, &extJSON, &createdAt, &readyAt, &acceptedAt, &updatedAt,
+		&t.CreatedBy, &t.CurrentAssigneeID, &t.StageOwners, &t.HandoffNote,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, repo.ErrNotFound

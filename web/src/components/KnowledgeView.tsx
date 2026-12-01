@@ -396,49 +396,62 @@ export function KnowledgeView({
             执行时按需自主检索，不前置注入
           </span>
         </div>
-        <button
-          className="btn primary"
-          onClick={() => {
-            setSelected(null)
-            setForm(newForm(project?.id))
-            setMore(false)
-            setEditing(true)
-          }}
-        >
-          <Plus size={14} />
-          新建知识
-        </button>
+        <div className="page-header-actions">
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              setSelected(null)
+              setForm(newForm(project?.id))
+              setMore(false)
+              setEditing(true)
+            }}
+          >
+            <Plus size={14} />
+            <span>新建知识</span>
+          </button>
+        </div>
       </header>
+
+      <div className="page-tabs-bar">
+        <div className="underline-tabs" role="tablist" aria-label="知识中心分区">
+          {[
+            { value: 'catalog', label: '知识目录' },
+            { value: 'pending', label: '待处理' },
+            { value: 'activity', label: '调用动态' },
+          ].map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.value}
+              className={`underline-tab ${tab === item.value ? 'active' : ''}`}
+              onClick={() => setTab(item.value as typeof tab)}
+            >
+              <span>{item.label}</span>
+              {item.value === 'pending' && pending.length > 0 && (
+                <span className="seg-tab-count tabular-nums">{pending.length}</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="page-body">
         <div className="page-container">
-          <div className="underline-tabs">
-            {[
-              { value: 'catalog', label: '目录' },
-              { value: 'pending', label: '待处理' },
-              { value: 'activity', label: '调用动态' },
-            ].map((item) => (
-              <button
-                key={item.value}
-                className={`underline-tab ${tab === item.value ? 'active' : ''}`}
-                onClick={() => setTab(item.value as typeof tab)}
-              >
-                {item.label}
-                {item.value === 'pending' && pending.length > 0 && (
-                  <span className="seg-tab-count"> {pending.length}</span>
-                )}
-              </button>
-            ))}
-          </div>
           {tab === 'catalog' && (
             <div className="filter-bar">
-              <div className="seg-tabs">
+              <div className="seg-tabs" role="tablist" aria-label="知识作用域筛选">
                 {[
                   { value: 'effective', label: '生效全集' },
-                  { value: 'project', label: '当前项目' },
+                  { value: 'project', label: '本项目' },
                   { value: 'team', label: '团队共享' },
                 ].map((item) => (
                   <button
                     key={item.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={scope === item.value}
                     disabled={item.value === 'project' && !project}
                     className={`seg-tab ${scope === item.value ? 'active' : ''}`}
                     onClick={() => setScope(item.value as 'effective' | 'project' | 'team')}

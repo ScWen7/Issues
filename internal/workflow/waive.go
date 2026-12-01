@@ -87,7 +87,7 @@ func (e *Engine) StartWaiveStageStepAsync(ctx context.Context, in WaiveStageStep
 	}
 
 	prep.res.Continued = true
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)

@@ -42,7 +42,7 @@ interface AcceptanceReceiptCardProps {
   distill?: DistillProgress
   distillAfterAccept?: boolean
   busy?: boolean
-  onAccept: (input: { receiptId: string; confirmedAcIds?: string[]; confirmAllAcs?: boolean }) => Promise<void>
+  onAccept: (input: { receiptId: string; confirmedAcIds?: string[]; confirmAllAcs?: boolean; confirmedManualItems?: string[]; confirmAllManualItems?: boolean }) => Promise<void>
   onReject: (input: {
     receiptId: string
     reason: string
@@ -55,6 +55,16 @@ interface AcceptanceReceiptCardProps {
   onOpenKnowledge?: () => void
   knowledgeItems?: KnowledgeItem[]
   onKnowledgeRefresh?: () => void
+}
+
+export function receiptConfirmations(pendingACs: ACVerificationItem[], manualItems: string[], checkedACs: Record<string, boolean>, checkedManual: Record<string, boolean>) {
+  const confirmedAcIds = pendingACs.filter((ac) => checkedACs[ac.acId]).map((ac) => ac.acId)
+  const confirmedManualItems = manualItems.filter((_, idx) => checkedManual[String(idx)])
+  return {
+    confirmedAcIds, confirmedManualItems,
+    confirmAllAcs: pendingACs.length > 0 && confirmedAcIds.length === pendingACs.length,
+    confirmAllManualItems: manualItems.length > 0 && confirmedManualItems.length === manualItems.length,
+  }
 }
 
 export function AcceptanceReceiptCard({
@@ -118,7 +128,7 @@ export function AcceptanceReceiptCard({
     }
   }
 
-  const manualItems = receipt.manualConfirmItems ?? []
+  const manualItems = (receipt.manualConfirmItems ?? []).map((item) => item.trim()).filter(Boolean)
   useEffect(() => {
     setCheckedManual({})
     setCheckedACs({})
@@ -138,7 +148,8 @@ export function AcceptanceReceiptCard({
   const pendingACs = acCoverage.filter((a) => a.status === 'pending_verification')
   const failedACs = acCoverage.filter((a) => a.status === 'failed' || a.status === 'stale')
 
-  const isAccepted = task.status === 'accepted'
+  const acceptedDecision = decisions.find((d) => d.deliveryReceiptId === receipt.id && d.outcome === 'accepted')
+  const isAccepted = Boolean(acceptedDecision) || (task.status === 'accepted' && decisions.length === 0)
   const drifted = workspaceState?.matchesLatestReceipt === false
   const agreementMismatch = receipt.agreementVersion < task.agreementVersion
   const effectiveStale = receipt.stale || Boolean(drifted) || agreementMismatch
@@ -161,9 +172,11 @@ export function AcceptanceReceiptCard({
     blockReasons.push(`${failedACs.map((a) => a.acId).join('、')} 检查失败或已过期`)
   }
 
-  const allPendingACsChecked = pendingACs.every((a) => Boolean(checkedACs[a.acId]))
-  const allManualChecked = manualItems.every((_, idx) => Boolean(checkedManual[String(idx)]))
-  const canAcceptNow = !isAccepted && blockReasons.length === 0 && allPendingACsChecked && allManualChecked
+  const confirmations = receiptConfirmations(pendingACs, manualItems, checkedACs, checkedManual)
+  const allPendingACsChecked = !pendingACs.length || confirmations.confirmAllAcs
+  const allManualChecked = !manualItems.length || confirmations.confirmAllManualItems
+  const taskClosed = task.status === 'accepted' || isAccepted
+  const canAcceptNow = !!workspaceState && !taskClosed && blockReasons.length === 0 && allPendingACsChecked && allManualChecked
 
   const waivedReviews = receipt.waivedReviews ?? []
   const nonBlockingDecisions = waivedReviews.filter(
@@ -203,12 +216,7 @@ export function AcceptanceReceiptCard({
     if (!canAcceptNow || submitting || busy) return
     setSubmitting(true)
     try {
-      const confirmedIds = pendingACs.filter((a) => checkedACs[a.acId]).map((a) => a.acId)
-      await onAccept({
-        receiptId: receipt.id,
-        confirmedAcIds: confirmedIds.length > 0 ? confirmedIds : undefined,
-        confirmAllAcs: pendingACs.length > 0 && allPendingACsChecked,
-      })
+      await onAccept({ receiptId: receipt.id, ...confirmations })
     } finally {
       setSubmitting(false)
     }
@@ -439,8 +447,8 @@ export function AcceptanceReceiptCard({
         <div style={{ marginTop: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
             <div className="section-title" style={{ margin: 0 }}>
-              验收标准核对 ({verifiedACs.length}/{acCoverage.length} 已验证
-              {pendingACs.length > 0 ? ` · ${pendingACs.length} 项待你勾选确认` : ''})
+              {isAccepted ? '研发原始验证状态' : '验收标准核对'} ({verifiedACs.length}/{acCoverage.length} 已验证
+              {!isAccepted && pendingACs.length > 0 ? ` · ${pendingACs.length} 项待你勾选确认` : ''})
             </div>
             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
               {pendingACs.length > 0 && !isAccepted && blockReasons.length === 0 && !allPendingACsChecked && (
@@ -481,7 +489,7 @@ export function AcceptanceReceiptCard({
             ))}
 
             {pendingACs.map((item) => {
-              const checked = isAccepted || Boolean(checkedACs[item.acId])
+              const checked = isAccepted ? !!acceptedDecision?.confirmedAcIds?.includes(item.acId) : Boolean(checkedACs[item.acId])
               return (
                 <label
                   key={item.acId}
@@ -508,7 +516,7 @@ export function AcceptanceReceiptCard({
                     </span>
                   </span>
                   <span className={`pill ${checked ? 'success' : 'warning'}`}>
-                    {checked ? '已确认' : '待核对'}
+                    {isAccepted ? '研发待验证' : checked ? '已确认' : '待核对'}
                   </span>
                 </label>
               )
@@ -538,7 +546,7 @@ export function AcceptanceReceiptCard({
       {manualItems.length > 0 && (
         <div style={{ marginTop: 14 }}>
           <div className="section-title" style={{ color: 'var(--warning)' }}>
-            红线触发人工核对项（全部勾选后方可点击通过）
+            {isAccepted ? '人工核对项' : '红线触发人工核对项（全部勾选后方可点击通过）'}
           </div>
           <div className="ac-list">
             {manualItems.map((item, idx) => (
@@ -547,7 +555,7 @@ export function AcceptanceReceiptCard({
                   <input
                     type="checkbox"
                     disabled={isAccepted}
-                    checked={isAccepted || Boolean(checkedManual[String(idx)])}
+                    checked={isAccepted ? !!acceptedDecision?.confirmedManualItems?.includes(item) : Boolean(checkedManual[String(idx)])}
                     onChange={(e) =>
                       setCheckedManual((prev) => ({ ...prev, [String(idx)]: e.target.checked }))
                     }
@@ -603,6 +611,13 @@ export function AcceptanceReceiptCard({
                   </span>
                   <span className="muted">{formatRelativeTime(d.createdAt)}</span>
                 </div>
+                {d.outcome === 'accepted' && (
+                  <div>
+                    <strong>验收人 · {d.decidedBy || '本地操作人'}</strong>
+                    {!!d.confirmedAcIds?.length && <div>人工确认的 AC · {d.confirmedAcIds.join('、')}</div>}
+                    {!!d.confirmedManualItems?.length && <div>人工确认的核对项 · {d.confirmedManualItems.join('、')}</div>}
+                  </div>
+                )}
                 {d.reason && <div style={{ marginTop: 4 }}>{d.reason}</div>}
               </div>
             ))}
@@ -611,7 +626,7 @@ export function AcceptanceReceiptCard({
       )}
 
       {/* 6. Fixed Single-Primary-CTA Acceptance Action Bar */}
-      {!isAccepted ? (
+      {!taskClosed ? (
         <>
           {rejectOpen && (
             <div className="reject-box">

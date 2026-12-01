@@ -16,6 +16,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/checker"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -87,6 +88,7 @@ type RunStageInput struct {
 	Action              StageActionKind
 	PlanNodeKey         string
 	TargetStepKey       string
+	LatestCheckCommands []string
 	PlanNodeTargetSteps map[string]string
 	ModelAlias          string
 	ModelOverride       *domain.ModelSpec
@@ -98,15 +100,16 @@ type RunStageInput struct {
 
 // RetryStageStepInput retries a single L2 step (or cascades from it) within an existing StageActivation.
 type RetryStageStepInput struct {
-	RunID          string            `json:"runId"`
-	StageKey       domain.StageKey   `json:"stageKey"`
-	PlanNodeKey    string            `json:"planNodeKey,omitempty"`
-	StepKey        string            `json:"stepKey"`
-	Cascade        bool              `json:"cascade,omitempty"`
-	ModelAlias     string            `json:"modelAlias,omitempty"`
-	ModelOverride  *domain.ModelSpec `json:"modelOverride,omitempty"`
-	PromptOverride string            `json:"promptOverride,omitempty"`
-	Async          bool              `json:"async,omitempty"`
+	RunID               string            `json:"runId"`
+	StageKey            domain.StageKey   `json:"stageKey"`
+	PlanNodeKey         string            `json:"planNodeKey,omitempty"`
+	StepKey             string            `json:"stepKey"`
+	LatestCheckCommands []string          `json:"latestCheckCommands,omitempty"`
+	Cascade             bool              `json:"cascade,omitempty"`
+	ModelAlias          string            `json:"modelAlias,omitempty"`
+	ModelOverride       *domain.ModelSpec `json:"modelOverride,omitempty"`
+	PromptOverride      string            `json:"promptOverride,omitempty"`
+	Async               bool              `json:"async,omitempty"`
 }
 
 // ReworkStageInput initiates a brand new L1 StageActivation (round+1) with the latest StageSOP snapshot.
@@ -607,7 +610,7 @@ func (e *Engine) StartAdvanceAsync(ctx context.Context, in AdvanceRunInput) (Adv
 		return AdvancePlan{}, err
 	}
 
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(run.ID, cancel)
 	go func() {
 		defer e.releaseRunLock(run.ID)
@@ -661,7 +664,7 @@ func (e *Engine) StartReturnCheckToImplementAsync(ctx context.Context, in Return
 		ModelAlias:          stageIn.ModelAlias,
 	}
 
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -863,7 +866,14 @@ func (e *Engine) RetryStageStep(ctx context.Context, in RetryStageStepInput) (do
 
 // StartRetryStageStepAsync validates a step retry under lock and executes asynchronously.
 func (e *Engine) StartRetryStageStepAsync(ctx context.Context, in RetryStageStepInput) error {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	var retryKey string
+	if in.StageKey == domain.StageImplement {
+		retryKey = in.PlanNodeKey
+	}
+	if err := e.acquireRunLock(in.RunID, retryKey); err != nil {
+		if errors.Is(err, ErrRunBusy) && in.StageKey == domain.StageImplement && in.Cascade && in.PlanNodeKey != "" {
+			return e.submitParallelStepRetry(ctx, in)
+		}
 		return err
 	}
 	stageIn, err := e.prepareRetryStageStepLocked(ctx, in)
@@ -871,7 +881,7 @@ func (e *Engine) StartRetryStageStepAsync(ctx context.Context, in RetryStageStep
 		e.releaseRunLock(in.RunID)
 		return err
 	}
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -925,6 +935,40 @@ func (e *Engine) prepareRetryStageStepLocked(ctx context.Context, in RetryStageS
 		}
 		return RunStageInput{}, fmt.Errorf("步骤 %q 不存在于阶段 %s 当前冻结的 SOP 中", in.StepKey, in.StageKey)
 	}
+	if in.LatestCheckCommands != nil {
+		if in.StageKey != domain.StageImplement || targetPN == nil || targetPN.ParentNodeKey != "" ||
+			targetPN.Spec.ForEach != nil || targetPN.Spec.Loop != nil || targetPN.NodeKey == domain.SOPKeyFinalGate ||
+			targetPN.Status != domain.PlanNodeStatusFailed || step.Kind != domain.StepKindCheck {
+			return RunStageInput{}, fmt.Errorf("%w: 仅失败工作包的构建检查支持采用最新命令", ErrInvalidAdvance)
+		}
+		attempts, err := e.store.ListNodeAttempts(ctx, run.ID)
+		if err != nil {
+			return RunStageInput{}, err
+		}
+		var latest *domain.NodeAttempt
+		for i := range attempts {
+			attempt := &attempts[i]
+			if attempt.ActivationID == act.ID && attempt.PlanNodeID == targetPN.ID && attempt.EffectiveStepKey() == step.Key {
+				latest = attempt
+			}
+		}
+		if latest == nil || latest.Status != domain.NodeStatusFailed || latest.Stale {
+			return RunStageInput{}, fmt.Errorf("%w: 当前检查已变更，请刷新后重试", ErrInvalidAdvance)
+		}
+		sopKey := targetPN.Spec.EffectiveSOPKey()
+		currentSOP, err := e.store.GetStageSOPByKey(ctx, run.ProjectID, in.StageKey, sopKey)
+		if errors.Is(err, repo.ErrNotFound) && sopKey == domain.SOPKeyDefault {
+			currentSOP, err = e.store.GetStageSOPByKey(ctx, "", in.StageKey, sopKey)
+		}
+		if err != nil {
+			return RunStageInput{}, err
+		}
+		currentStep, exists := currentSOP.StepByKey(step.Key)
+		if !exists || currentStep.Kind != domain.StepKindCheck || len(in.LatestCheckCommands) == 0 ||
+			!slices.Equal(currentStep.Commands, in.LatestCheckCommands) {
+			return RunStageInput{}, fmt.Errorf("%w: 最新构建命令已变更，请刷新后重试", ErrInvalidAdvance)
+		}
+	}
 
 	action := StageActionRetryStep
 	trig := "retry_step"
@@ -945,16 +989,17 @@ func (e *Engine) prepareRetryStageStepLocked(ctx context.Context, in RetryStageS
 	}
 
 	return RunStageInput{
-		RunID:          run.ID,
-		StageKey:       in.StageKey,
-		ActivationID:   act.ID,
-		TriggeredBy:    trig,
-		Action:         action,
-		PlanNodeKey:    planNodeKey,
-		TargetStepKey:  step.Key,
-		ModelAlias:     in.ModelAlias,
-		ModelOverride:  in.ModelOverride,
-		PromptOverride: in.PromptOverride,
+		RunID:               run.ID,
+		StageKey:            in.StageKey,
+		ActivationID:        act.ID,
+		TriggeredBy:         trig,
+		Action:              action,
+		PlanNodeKey:         planNodeKey,
+		TargetStepKey:       step.Key,
+		LatestCheckCommands: slices.Clone(in.LatestCheckCommands),
+		ModelAlias:          in.ModelAlias,
+		ModelOverride:       in.ModelOverride,
+		PromptOverride:      in.PromptOverride,
 	}, nil
 }
 
@@ -982,7 +1027,7 @@ func (e *Engine) StartReworkStageAsync(ctx context.Context, in ReworkStageInput)
 		e.releaseRunLock(in.RunID)
 		return err
 	}
-	bgCtx, cancel := newRunContext(20 * time.Minute)
+	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -1332,6 +1377,20 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 		if act.SOPSnapshot == nil || len(act.SOPSnapshot.Steps) == 0 {
 			resolvedSOP := e.ResolveStageSOP(ctx, proj.ID, in.StageKey, run.TemplateSnapshot)
 			act.SOPSnapshot = &resolvedSOP
+			if act.ExecutionPlan != nil {
+				sops, err := e.store.ListStageSOPsByStage(ctx, proj.ID, in.StageKey)
+				if err != nil {
+					return domain.NodeAttempt{}, err
+				}
+				if act.SubSOPSnapshots == nil {
+					act.SubSOPSnapshots = make(map[string]domain.StageSOP)
+				}
+				for _, sop := range sops {
+					act.SubSOPSnapshots[sop.EffectiveSOPKey()] = sop
+				}
+				act.SubSOPSnapshots[domain.SOPKeyDefault] = resolvedSOP
+				act.HarnessSnapshot = nil
+			}
 		}
 		if act.HarnessSnapshot == nil && act.Status == domain.NodeStatusPending && !hasAttemptsForActivation(allAttempts, act.ID) {
 			harnessSnap, hErr := e.freezeStageHarnessSnapshot(ctx, proj, in.StageKey, *act.SOPSnapshot, act.ExecutionPlan, act.SubSOPSnapshots)
@@ -1344,7 +1403,9 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 		act.WorkspacePath = run.WorkspacePath
 		act.Status = domain.NodeStatusRunning
 		act.UpdatedAt = now
-		_ = e.store.UpdateNodeActivation(ctx, act)
+		if err := e.store.UpdateNodeActivation(ctx, act); err != nil {
+			return domain.NodeAttempt{}, err
+		}
 	}
 
 	run.Status = domain.RunStatusRunning
@@ -1354,7 +1415,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 	if err := e.store.UpdateRun(ctx, run); err != nil {
 		return domain.NodeAttempt{}, err
 	}
-	_ = e.store.UpdateTask(ctx, task)
+	_ = e.store.UpdateTaskStatus(ctx, task.ID, task.Status, task.UpdatedAt)
 
 	// A restart resumes this activation, including when a rework created a new round.
 	in.ActivationID, in.ForceNewActivation = act.ID, false
@@ -1493,7 +1554,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 		task.UpdatedAt = finished
 		_ = e.store.UpdateNodeActivation(wCtx, act)
 		_ = e.store.UpdateRun(wCtx, run)
-		_ = e.store.UpdateTask(wCtx, task)
+		_ = e.store.UpdateTaskStatus(wCtx, task.ID, task.Status, task.UpdatedAt)
 		anchor := execRes.FinalAttempt
 		if execRes.DraftAttempt != nil {
 			anchor = *execRes.DraftAttempt
@@ -1528,7 +1589,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 		task.UpdatedAt = finished
 		_ = e.store.UpdateNodeActivation(wCtx, act)
 		_ = e.store.UpdateRun(wCtx, run)
-		_ = e.store.UpdateTask(wCtx, task)
+		_ = e.store.UpdateTaskStatus(wCtx, task.ID, task.Status, task.UpdatedAt)
 		e.emitRunSystemEvent(wCtx, run.ID, execRes.FinalAttempt.ID, map[string]any{
 			"event":      "stage_blocked",
 			"stageKey":   in.StageKey,
@@ -1671,66 +1732,76 @@ func (e *Engine) latestStageActivation(ctx context.Context, runID string, stageK
 }
 
 func (e *Engine) markRunReceiptsStale(ctx context.Context, runID, taskID, reason string) {
-	receipts, err := e.store.ListDeliveryReceiptsByTask(ctx, taskID)
+	_ = markRunReceiptsStale(ctx, e.store, runID, taskID, reason)
+}
+
+func markRunReceiptsStale(ctx context.Context, store repo.Store, runID, taskID, reason string) error {
+	receipts, err := store.ListDeliveryReceiptsByTask(ctx, taskID)
 	if err != nil {
-		return
+		return err
 	}
 	for _, rc := range receipts {
 		if rc.RunID == runID && !rc.Stale {
-			rc.Stale = true
-			rc.StaleReason = reason
-			_ = e.store.UpdateDeliveryReceipt(ctx, rc)
+			rc.Stale, rc.StaleReason = true, reason
+			if err := store.UpdateDeliveryReceipt(ctx, rc); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func (e *Engine) cancelPendingGatesForStages(ctx context.Context, runID string, stages []domain.StageKey, now time.Time) {
+	_ = cancelPendingGatesForStages(ctx, e.store, runID, stages, now)
+}
+
+func cancelPendingGatesForStages(ctx context.Context, store repo.Store, runID string, stages []domain.StageKey, now time.Time) error {
 	if len(stages) == 0 {
-		return
+		return nil
 	}
-	gates, err := e.store.ListHumanGatesByRun(ctx, runID)
+	gates, err := store.ListHumanGatesByRun(ctx, runID)
 	if err != nil {
-		return
+		return err
 	}
 	targets := make(map[string]bool, len(stages)+2)
 	for _, sk := range stages {
 		targets[string(sk)] = true
 		if sk == domain.StageImplement {
-			targets["check"] = true
-			targets["review"] = true
+			targets["check"], targets["review"] = true, true
 		}
 	}
 	for _, g := range gates {
 		if g.Status == domain.HumanGatePending && targets[g.NodeKey] {
-			g.Status = domain.HumanGateCancelled
-			g.ResolvedAt = &now
-			_ = e.store.UpdateHumanGate(ctx, g)
+			g.Status, g.ResolvedAt = domain.HumanGateCancelled, &now
+			if err := store.UpdateHumanGate(ctx, g); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
-func (e *Engine) invalidateDownstreamLocked(
-	ctx context.Context,
-	run domain.Run,
-	targetStage domain.StageKey,
-	reason string,
-	cancelTargetGate bool,
-) {
+func (e *Engine) invalidateDownstreamLocked(ctx context.Context, run domain.Run, targetStage domain.StageKey, reason string, cancelTargetGate bool) {
+	_ = invalidateDownstream(ctx, e.store, run, targetStage, reason, cancelTargetGate)
+}
+
+func invalidateDownstream(ctx context.Context, store repo.Store, run domain.Run, targetStage domain.StageKey, reason string, cancelTargetGate bool) error {
 	flow := run.EffectiveFlow()
 	downstream := flow.DownstreamStages(targetStage)
-	now := time.Now().UTC()
-
 	gateStages := make([]domain.StageKey, 0, len(downstream)+1)
 	if cancelTargetGate {
 		gateStages = append(gateStages, targetStage)
 	}
 	gateStages = append(gateStages, downstream...)
-	e.cancelPendingGatesForStages(ctx, run.ID, gateStages, now)
-
-	if len(downstream) > 0 {
-		_ = e.store.MarkAttemptsStaleByStages(ctx, run.ID, downstream, reason)
+	if err := cancelPendingGatesForStages(ctx, store, run.ID, gateStages, time.Now().UTC()); err != nil {
+		return err
 	}
-	e.markRunReceiptsStale(ctx, run.ID, run.TaskID, reason)
+	if len(downstream) > 0 {
+		if err := store.MarkAttemptsStaleByStages(ctx, run.ID, downstream, reason); err != nil {
+			return err
+		}
+	}
+	return markRunReceiptsStale(ctx, store, run.ID, run.TaskID, reason)
 }
 
 func skippedStageSet(activations []domain.NodeActivation) map[domain.StageKey]bool {
@@ -1795,21 +1866,46 @@ func (e *Engine) publishStrictDeliveryReceipt(
 	if report != nil && !report.Passed {
 		return fmt.Errorf("checker report did not pass")
 	}
-	if err := e.publishDeliveryReceiptWithReport(ctx, proj, task, run, attempt, json.RawMessage(attempt.GatePayloadJSON), report, verifiedSnapshots); err != nil {
+	var notification *domain.Notification
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		current, err := tx.GetTaskForUpdate(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if current.AgreementVersion != task.AgreementVersion {
+			return fmt.Errorf("%w: 交付期间工作约定已更新，请重新验证", ErrStaleReceipt)
+		}
+		task = current
+		owner := firstOwner(task.StageOwners[domain.StageAccept], proj.DefaultStageOwners[domain.StageAccept], task.StageOwners[domain.StageClarify], task.CreatedBy)
+		if err := validateAssignee(ctx, tx, owner); err != nil {
+			return err
+		}
+		if err := e.publishDeliveryReceiptWithReport(ctx, tx, proj, task, run, attempt, json.RawMessage(attempt.GatePayloadJSON), report, verifiedSnapshots); err != nil {
+			return err
+		}
+		finished := time.Now().UTC()
+		run.Status, run.UpdatedAt = domain.RunStatusReadyForAccept, finished
+		task.Status, task.ReadyForAcceptAt, task.UpdatedAt = domain.TaskStatusAccept, &finished, finished
+		from := task.CurrentAssigneeID
+		if owner != "" {
+			task.CurrentAssigneeID = owner
+		}
+		if err := tx.UpdateRun(ctx, run); err != nil {
+			return err
+		}
+		if err := tx.UpdateTask(ctx, task); err != nil {
+			return err
+		}
+		if owner != "" {
+			notification, err = persistAssignment(ctx, tx, task, from, "", domain.StageAccept, domain.AssignReasonReadyForAccept, task.HandoffNote)
+			return err
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	finished := time.Now().UTC()
-	run.Status = domain.RunStatusReadyForAccept
-	run.UpdatedAt = finished
-	task.Status = domain.TaskStatusAccept
-	task.ReadyForAcceptAt = &finished
-	task.UpdatedAt = finished
-	if err := e.store.UpdateRun(ctx, run); err != nil {
-		return err
-	}
-	if err := e.store.UpdateTask(ctx, task); err != nil {
-		return err
-	}
+	e.assignmentCommitted(task, notification)
+
 	readyMsg := fmt.Sprintf("已生成可验收交付回执（口径 v%d @ %s）", task.AgreementVersion, runtime.FormatSnapshotShort(attempt.HeadCommit))
 	if report != nil && len(report.CommandResults) > 0 {
 		readyMsg = fmt.Sprintf("项目检查通过，已生成可验收交付回执（口径 v%d @ %s）", task.AgreementVersion, runtime.FormatSnapshotShort(attempt.HeadCommit))
@@ -2111,7 +2207,7 @@ func clipText(s string, maxBytes int) string {
 	return s[:maxBytes] + "\n... [已按预算截断，请按需在工作区查看完整文件] ..."
 }
 
-func (e *Engine) acquireRunLock(runID, _ string) error {
+func (e *Engine) acquireRunLock(runID, retryPlanNodeKey string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.shuttingDown {
@@ -2128,10 +2224,14 @@ func (e *Engine) acquireRunLock(runID, _ string) error {
 	}
 	e.activeRuns[runID] = struct{}{}
 	e.activeRunDone[runID] = make(chan struct{})
+	if retryPlanNodeKey != "" && retryPlanNodeKey != domain.SOPKeyFinalGate {
+		e.openDAGStepRetriesLocked(runID)
+	}
 	return nil
 }
 
 func (e *Engine) releaseRunLock(runID string) {
+	e.closeDAGStepRetries(runID)
 	e.mu.Lock()
 	delete(e.activeRuns, runID)
 	delete(e.activeCancels, runID)
