@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -33,10 +34,14 @@ func RunRunnerCommand(args []string) error {
 }
 
 func serveRunner(ctx context.Context, c runner.Client, providers []runtime.ProviderHealth) error {
+	c.Hello.ProviderDetails = slices.Clone(providers)
 	for _, p := range providers {
 		if p.Executable && p.Available {
 			c.Hello.Providers = append(c.Hello.Providers, p.Provider)
 		}
+	}
+	c.ProbeProvidersFunc = func(probeCtx context.Context) []runtime.ProviderHealth {
+		return runtime.ProbeLocalProvidersWithOptions(probeCtx, runtime.AliasConfig{}, nil, true).Providers
 	}
 	executor, err := resolveExecutor("local")
 	if err != nil {

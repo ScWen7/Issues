@@ -244,7 +244,7 @@ export function buildNewStep(
 export function resolveStepBinding(
   step: StepSpec,
   agents: Agent[],
-  project: Project,
+  project: Project | null,
   globalAliases: AliasConfig | null,
   providers: ProviderHealth[],
   installedProviderSet: Set<string>,
@@ -302,18 +302,18 @@ export function resolveStepBinding(
     }
   }
 
-  const defaultAlias = project.defaultModelAlias || globalAliases?.defaultAlias || 'implementer'
+  const defaultAlias = project?.defaultModelAlias || globalAliases?.defaultAlias || 'implementer'
   const explicitAlias = (step.modelAlias || '').trim()
   const effectiveAlias = explicitAlias || defaultAlias
   const prefix = explicitAlias ? `模型 ${effectiveAlias}` : `默认模型 ${effectiveAlias}`
-  const projSpec = project.modelAliases?.[effectiveAlias]
   const globSpec = globalAliases?.aliases?.[effectiveAlias]
-  const effSpec = projSpec?.provider ? projSpec : globSpec
+  const projSpec = project?.modelAliases?.[effectiveAlias]
+  const effSpec = globSpec?.provider ? globSpec : projSpec
 
   if (!effSpec?.provider) {
     return {
       subtitle: `${prefix} · 待配置模型`,
-      detail: '尚未在项目或全局配置对应的本机模型',
+      detail: '尚未在「个人设置 → 模型别名映射」绑定本地 CLI',
       ready: false,
       readyLabel: '待配置模型',
     }

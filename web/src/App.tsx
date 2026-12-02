@@ -36,7 +36,11 @@ import { NewProjectModal } from './components/NewProjectModal'
 import { NewTaskDrawer } from './components/NewTaskDrawer'
 import { NotificationPopover } from './components/NotificationPopover'
 import { PersonalSettingsView, type PersonalTab } from './components/PersonalSettingsView'
-import { PlatformSettingsView, type PlatformTab } from './components/PlatformSettingsView'
+import {
+  PlatformSettingsView,
+  type PlatformBaselineKind,
+  type PlatformTab,
+} from './components/PlatformSettingsView'
 import { ProjectSettingsView, type ProjectTab } from './components/ProjectSettingsView'
 import { RetryModal } from './components/RetryModal'
 import { Sidebar, type NavTab } from './components/Sidebar'
@@ -211,6 +215,10 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
   const [focusStageKey, setFocusStageKey] = useState<StageKey | null>(null)
   const [focusSopKey, setFocusSopKey] = useState<string | null>(null)
   const [platformInitialTab, setPlatformInitialTab] = useState<PlatformTab | null>(null)
+  const [platformBaselineKind, setPlatformBaselineKind] = useState<PlatformBaselineKind | null>(null)
+  const [focusBaselineAssetId, setFocusBaselineAssetId] = useState<string | null>(null)
+  const [focusBaselineKnowledgeId, setFocusBaselineKnowledgeId] = useState<string | null>(null)
+  const [focusBaselineStageKey, setFocusBaselineStageKey] = useState<StageKey | null>(null)
   const [projectInitialTab, setProjectInitialTab] = useState<ProjectTab | null>(null)
   const [personalInitialTab, setPersonalInitialTab] = useState<PersonalTab | null>(null)
   const [newTaskOpen, setNewTaskOpen] = useState(false)
@@ -316,7 +324,7 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
   const loadGlobalProjects = useCallback(async () => {
     const [res, aliasRes, flowRes] = await Promise.all([
       api.listProjects(),
-      api.getAliases().catch(() => null),
+      api.getMyAliases().catch(() => null),
       api.listFlows(selectedProjectRef.current || undefined).catch(() => null),
     ])
     const list = res.projects ?? []
@@ -340,6 +348,12 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
       setKnowledgeEntryTab('catalog')
     }
     if (nav !== 'harness') setFocusHarnessId(null)
+    if (nav !== 'platform-settings') {
+      setPlatformBaselineKind(null)
+      setFocusBaselineAssetId(null)
+      setFocusBaselineKnowledgeId(null)
+      setFocusBaselineStageKey(null)
+    }
   }, [nav])
 
   useEffect(() => {
@@ -347,15 +361,16 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
   }, [])
 
   const needsModelCatalog = nav === 'chat' || nav === 'agents' || nav === 'workflows' ||
-    nav === 'project-settings' || nav === 'platform-settings' || nav === 'personal-settings'
+    nav === 'platform-settings' || nav === 'personal-settings'
   useEffect(() => {
-    if (!needsModelCatalog || !selectedProjectId) return
+    if (!needsModelCatalog) return
+    if (!selectedProjectId && nav !== 'personal-settings') return
     let disposed = false
-    void api.getRuntimeProviders(selectedProjectId).then((providers) => {
+    void api.getRuntimeProviders(selectedProjectId || undefined).then((providers) => {
       if (!disposed) setRuntimeProviders(providers)
     }).catch(() => {})
     return () => { disposed = true }
-  }, [selectedProjectId, needsModelCatalog])
+  }, [selectedProjectId, needsModelCatalog, nav])
 
   const loadProjectData = useCallback(async (projectId: string) => {
     if (!projectId) return
@@ -592,7 +607,7 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
       }
       if (types.has('project')) void loadGlobalProjects().catch(handleError)
       if (types.has('aliases')) {
-        void api.getAliases().then(setGlobalAliases).catch(() => {})
+        void api.getMyAliases().then(setGlobalAliases).catch(() => {})
         void api.getRuntimeProviders(pid || undefined).then(setRuntimeProviders).catch(() => {})
       }
       if (types.has('harness')) {
@@ -718,6 +733,22 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
     [nav, selectedTaskId, guardNavigation, closeTask, syncTaskUrl],
   )
 
+  const openPlatformBaseline = useCallback(
+    (
+      kind: PlatformBaselineKind,
+      focus?: { assetId?: string; knowledgeId?: string; stageKey?: StageKey },
+    ) => {
+      navigateTo('platform-settings', () => {
+        setPlatformInitialTab('baselines')
+        setPlatformBaselineKind(kind)
+        setFocusBaselineAssetId(focus?.assetId ?? null)
+        setFocusBaselineKnowledgeId(focus?.knowledgeId ?? null)
+        setFocusBaselineStageKey(focus?.stageKey ?? null)
+      })
+    },
+    [navigateTo],
+  )
+
   function handleNavigateLink(linkTarget: string) {
     const parts = linkTarget.split(':')
     const [kind, id] = parts
@@ -789,8 +820,13 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
   )
 
   const pendingKnowledgeCount = useMemo(
-    () => knowledgeItems.filter((item) => item.status === 'candidate' || item.status === 'needs_review').length,
-    [knowledgeItems],
+    () =>
+      knowledgeItems.filter(
+        (item) =>
+          item.projectId === selectedProjectId &&
+          (item.status === 'candidate' || item.status === 'needs_review'),
+      ).length,
+    [knowledgeItems, selectedProjectId],
   )
 
   const inboxProps = {
@@ -826,7 +862,7 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
         currentUser={currentUser}
         inbox={inboxProps}
         onOpenPersonalSettings={(tab) =>
-          navigateTo('personal-settings', () => setPersonalInitialTab(tab ?? 'preferences'))
+          navigateTo('personal-settings', () => setPersonalInitialTab(tab ?? 'account'))
         }
         onLogout={onLogout}
         onNotify={notify}
@@ -843,35 +879,6 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
         onSelectNav={(nextNav) => navigateTo(nextNav)}
         actionableTaskCount={actionableTaskCount}
         pendingKnowledgeCount={pendingKnowledgeCount}
-        sessions={sessions}
-        selectedSessionId={selectedSessionId}
-        onSelectSession={(id) =>
-          navigateTo('chat', () => setSelectedSessionId(id))
-        }
-        onNewChat={handleNewChat}
-        onRenameSession={async (id, title) => {
-          await api.updateChatSession(id, { title })
-          if (selectedProjectId) {
-            const r = await api.listChatSessions(selectedProjectId)
-            setSessions(r.sessions ?? [])
-          }
-        }}
-        onTogglePinSession={async (s) => {
-          await api.updateChatSession(s.id, { pinned: !s.pinned })
-          if (selectedProjectId) {
-            const r = await api.listChatSessions(selectedProjectId)
-            setSessions(r.sessions ?? [])
-          }
-        }}
-        onDeleteSession={async (id) => {
-          await api.deleteChatSession(id)
-          if (selectedSessionId === id) setSelectedSessionId('')
-          if (selectedProjectId) {
-            const r = await api.listChatSessions(selectedProjectId)
-            setSessions(r.sessions ?? [])
-          }
-          notify('已删除对话')
-        }}
         onOpenCommandPalette={() => setCmdkOpen(true)}
         theme={theme}
         onChangeTheme={setTheme}
@@ -915,8 +922,33 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             defaultProvider={defaultProvider}
             defaultModel={defaultModel}
             defaultThinkingLevel={defaultThinkingLevel}
+            sessions={sessions}
             selectedSessionId={selectedSessionId}
             onSelectSession={setSelectedSessionId}
+            onNewChat={handleNewChat}
+            onRenameSession={async (id, title) => {
+              await api.updateChatSession(id, { title })
+              if (selectedProjectId) {
+                const r = await api.listChatSessions(selectedProjectId)
+                setSessions(r.sessions ?? [])
+              }
+            }}
+            onTogglePinSession={async (s) => {
+              await api.updateChatSession(s.id, { pinned: !s.pinned })
+              if (selectedProjectId) {
+                const r = await api.listChatSessions(selectedProjectId)
+                setSessions(r.sessions ?? [])
+              }
+            }}
+            onDeleteSession={async (id) => {
+              await api.deleteChatSession(id)
+              if (selectedSessionId === id) setSelectedSessionId('')
+              if (selectedProjectId) {
+                const r = await api.listChatSessions(selectedProjectId)
+                setSessions(r.sessions ?? [])
+              }
+              notify('已删除对话')
+            }}
             onSessionMutated={async () => {
               if (selectedProjectId) {
                 const r = await api.listChatSessions(selectedProjectId)
@@ -927,12 +959,10 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
               openTask(taskId)
               if (selectedProjectId) void loadProjectData(selectedProjectId)
             }}
-            onOpenPlatformSettings={() =>
-              navigateTo('platform-settings', () => setPlatformInitialTab('runtime'))
+            onOpenPersonalRuntime={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('runners'))
             }
-            onOpenPersonalSettings={() =>
-              navigateTo('personal-settings', () => setPersonalInitialTab('preferences'))
-            }
+            onChangeDefaultCli={handleChangeDefaultCli}
             onNavigateLink={handleNavigateLink}
             onNotify={notify}
           />
@@ -1282,11 +1312,9 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             onRefresh={refreshActiveProject}
             onDirtyChange={setUnsavedDirty}
             onOpenAgents={() => navigateTo('agents')}
-            onOpenPlatformAliases={() =>
-              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
-            }
-            onOpenProjectAliases={() =>
-              navigateTo('project-settings', () => setProjectInitialTab('aliases'))
+            onOpenPlatformBaseline={(stageKey) => openPlatformBaseline('sop', { stageKey })}
+            onOpenPersonalAliases={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('aliases'))
             }
             onOpenProjectGeneral={() =>
               navigateTo('project-settings', () => setProjectInitialTab('general'))
@@ -1315,11 +1343,9 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
                 setFocusSopKey(sopKey ?? null)
               })
             }}
-            onOpenPlatformAliases={() =>
-              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
-            }
-            onOpenProjectAliases={() =>
-              navigateTo('project-settings', () => setProjectInitialTab('aliases'))
+            onOpenPlatformBaseline={() => openPlatformBaseline('agents')}
+            onOpenPersonalAliases={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('aliases'))
             }
             onNotify={notify}
           />
@@ -1332,6 +1358,7 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             assets={harnessAssets}
             bindings={harnessBindings}
             onRefresh={refreshActiveProject}
+            onOpenPlatformBaseline={(assetId) => openPlatformBaseline('harness', { assetId })}
             onNotify={notify}
           />
         )}
@@ -1348,6 +1375,7 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             onOpenTask={(taskId) => openTask(taskId)}
             onOpenChat={(sessionId) => navigateTo('chat', () => setSelectedSessionId(sessionId))}
             onOpenHarness={(id) => navigateTo('harness', () => setFocusHarnessId(id))}
+            onOpenPlatformBaseline={(itemId) => openPlatformBaseline('knowledge', { knowledgeId: itemId })}
             onNotify={notify}
           />
         )}
@@ -1358,10 +1386,6 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             project={selectedProject}
             workflows={workflows}
             flows={flows}
-            stageSops={stageSops}
-            agents={agents}
-            globalAliases={globalAliases}
-            runtimeProviders={runtimeProviders}
             initialTab={projectInitialTab}
             onClearInitialTab={() => setProjectInitialTab(null)}
             onDirtyChange={setUnsavedDirty}
@@ -1373,8 +1397,8 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
                 setFocusStageKey(stageKey ?? 'implement')
               })
             }
-            onOpenPlatformAliases={() =>
-              navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+            onOpenPersonalAliases={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('aliases'))
             }
             onNotify={notify}
           />
@@ -1387,25 +1411,26 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             onUserSaved={userSaved}
             projects={projects}
             selectedProjectId={selectedProjectId}
-            workflows={workflows}
             agents={agents}
             globalAliases={globalAliases}
             runtimeProviders={runtimeProviders}
-            cliInventory={cliInventory}
             initialTab={platformInitialTab}
             onClearInitialTab={() => setPlatformInitialTab(null)}
+            initialBaselineKind={platformBaselineKind}
+            initialBaselineAssetId={focusBaselineAssetId}
+            initialBaselineKnowledgeId={focusBaselineKnowledgeId}
+            initialBaselineStageKey={focusBaselineStageKey}
+            onClearInitialBaseline={() => {
+              setPlatformBaselineKind(null)
+              setFocusBaselineAssetId(null)
+              setFocusBaselineKnowledgeId(null)
+              setFocusBaselineStageKey(null)
+            }}
+            onBaselinesMutated={async () => {
+              await refreshActiveProject()
+              if (selectedProjectId) await refreshKnowledge(selectedProjectId)
+            }}
             onDirtyChange={setUnsavedDirty}
-            onRescanProviders={async () => {
-              const pRes = await api.getRuntimeProviders(selectedProjectId || undefined, true)
-              setRuntimeProviders(pRes)
-            }}
-            onAliasesSaved={async (saved) => {
-              setGlobalAliases(saved)
-              const pRes = await api.getRuntimeProviders(selectedProjectId || undefined).catch(() => null)
-              if (pRes) setRuntimeProviders(pRes)
-            }}
-            onOpenWorkflow={(wfId) => navigateTo('workflows', () => setFocusWorkflowId(wfId))}
-            onOpenAgents={() => navigateTo('agents')}
             onSelectProject={(id) => {
               if (id === selectedProjectId) return
               guardNavigation(() => {
@@ -1424,8 +1449,8 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
               })
             }
             onOpenNewProject={() => setNewProjectOpen(true)}
-            onOpenPersonalRunners={() =>
-              navigateTo('personal-settings', () => setPersonalInitialTab('runners'))
+            onOpenPersonalAliases={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('aliases'))
             }
             onNotify={notify}
           />
@@ -1436,17 +1461,33 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
             currentUser={currentUser}
             theme={theme}
             onChangeTheme={setTheme}
+            personalAliases={globalAliases}
             runtimeProviders={runtimeProviders}
-            defaultProvider={defaultProvider}
-            defaultModel={defaultModel}
-            defaultThinkingLevel={defaultThinkingLevel}
-            onChangeDefaultCli={handleChangeDefaultCli}
+            cliInventory={cliInventory}
+            workflows={workflows}
+            stageSops={stageSops}
+            agents={agents}
             initialTab={personalInitialTab}
             onClearInitialTab={() => setPersonalInitialTab(null)}
-            onOpenPlatformRuntime={() =>
-              navigateTo('platform-settings', () => setPlatformInitialTab('runtime'))
+            onRescanProviders={async () => {
+              const pRes = await api.getRuntimeProviders(selectedProjectId || undefined, true)
+              setRuntimeProviders(pRes)
+              setCLIInventory(pRes.providers)
+            }}
+            onAliasesSaved={async (saved) => {
+              setGlobalAliases(saved)
+              const pRes = await api.getRuntimeProviders(selectedProjectId || undefined).catch(() => null)
+              if (pRes) {
+                setRuntimeProviders(pRes)
+                setCLIInventory(pRes.providers)
+              }
+            }}
+            onDirtyChange={setUnsavedDirty}
+            onOpenWorkflow={(wfId) => navigateTo('workflows', () => setFocusWorkflowId(wfId))}
+            onOpenStageSOP={(stageKey) =>
+              navigateTo('workflows', () => setFocusStageKey(stageKey ?? 'implement'))
             }
-            onLogout={onLogout}
+            onOpenAgents={() => navigateTo('agents')}
             onNotify={notify}
           />
         )}
@@ -1502,10 +1543,10 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
         onSelectProject={handleSelectProject}
         onSelectNav={(nextNav) => navigateTo(nextNav)}
         onOpenPersonalSettings={() =>
-          navigateTo('personal-settings', () => setPersonalInitialTab('preferences'))
+          navigateTo('personal-settings', () => setPersonalInitialTab('account'))
         }
         onOpenPlatformSettings={() =>
-          navigateTo('platform-settings', () => setPlatformInitialTab('aliases'))
+          navigateTo('platform-settings', () => setPlatformInitialTab('baselines'))
         }
         onSetTheme={setTheme}
       />

@@ -24,11 +24,12 @@ const (
 	CallWSCheck          CallKind = "ws.check"
 	CallWSRunDiff        CallKind = "ws.runDiff"
 	CallWSOpen           CallKind = "ws.open"
+	CallProbeProviders   CallKind = "runtime.probe"
 )
 
 func (k CallKind) invocable() bool {
 	switch k {
-	case CallExecute, CallWSSnapshot, CallWSCommonDir, CallWSEnsureWorktree, CallWSTreeDiff, CallWSCheck, CallWSRunDiff, CallWSOpen:
+	case CallExecute, CallWSSnapshot, CallWSCommonDir, CallWSEnsureWorktree, CallWSTreeDiff, CallWSCheck, CallWSRunDiff, CallWSOpen, CallProbeProviders:
 		return true
 	}
 	return false
@@ -42,12 +43,13 @@ var (
 )
 
 type HelloRequest struct {
-	RunnerID    string            `json:"runnerId"`
-	Version     string            `json:"version"`
-	Hostname    string            `json:"hostname"`
-	Providers   []string          `json:"providers"`
-	Repos       map[string]string `json:"repos"`
-	ShareNoCode bool              `json:"shareNoCode"`
+	RunnerID        string                   `json:"runnerId"`
+	Version         string                   `json:"version"`
+	Hostname        string                   `json:"hostname"`
+	Providers       []string                 `json:"providers"`
+	ProviderDetails []runtime.ProviderHealth `json:"providerDetails,omitempty"`
+	Repos           map[string]string        `json:"repos"`
+	ShareNoCode     bool                     `json:"shareNoCode"`
 }
 
 type HelloResponse struct {
@@ -79,15 +81,16 @@ type ResultRequest struct {
 type CheckSpec = checker.Spec
 
 type RunnerSummary struct {
-	RunnerID    string            `json:"runnerId"`
-	MemberID    string            `json:"memberId"`
-	Hostname    string            `json:"hostname"`
-	Providers   []string          `json:"providers"`
-	Repos       map[string]string `json:"repos"`
-	ShareNoCode bool              `json:"shareNoCode"`
-	Online      bool              `json:"online"`
-	LastSeen    time.Time         `json:"lastSeen"`
-	ActiveCalls int               `json:"activeCalls"`
+	RunnerID        string                   `json:"runnerId"`
+	MemberID        string                   `json:"memberId"`
+	Hostname        string                   `json:"hostname"`
+	Providers       []string                 `json:"providers"`
+	ProviderDetails []runtime.ProviderHealth `json:"providerDetails,omitempty"`
+	Repos           map[string]string        `json:"repos"`
+	ShareNoCode     bool                     `json:"shareNoCode"`
+	Online          bool                     `json:"online"`
+	LastSeen        time.Time                `json:"lastSeen"`
+	ActiveCalls     int                      `json:"activeCalls"`
 }
 
 type cancelRequest struct {

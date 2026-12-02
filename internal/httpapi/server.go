@@ -141,6 +141,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/flows/{id}", s.handleGetFlow)
 	s.mux.HandleFunc("PUT /api/flows/{id}", s.handleUpdateFlow)
 	s.mux.HandleFunc("DELETE /api/flows/{id}", s.handleDeleteFlow)
+	s.mux.HandleFunc("GET /api/stage-sops", s.handleListPlatformStageSOPs)
 	s.mux.HandleFunc("PUT /api/stage-sops/{stageKey}", s.handleUpdatePlatformStageSOP)
 	s.mux.HandleFunc("GET /api/projects/{id}/stage-sops", s.handleListProjectStageSOPs)
 	s.mux.HandleFunc("GET /api/projects/{id}/stage-sops/{stageKey}", s.handleGetProjectStageSOP)
@@ -158,9 +159,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/projects/{id}/files", s.handleListProjectFiles)
 	s.mux.HandleFunc("GET /api/projects/{id}/git", s.handleGetProjectGit)
 	s.mux.HandleFunc("GET /api/projects/{id}/worktrees", s.handleListProjectWorktrees)
-	s.mux.HandleFunc("GET /api/runtime/availability", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"providers": runtime.LocalCLIAvailability()})
-	})
+	s.mux.HandleFunc("GET /api/runtime/availability", s.handleGetRuntimeAvailability)
 	s.mux.HandleFunc("GET /api/runtime/providers", s.handleGetRuntimeProviders)
 	s.mux.HandleFunc("GET /api/analytics", s.handleGetAnalytics)
 	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)
@@ -175,6 +174,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/workflows/{id}", s.handleDeleteWorkflow)
 	s.mux.HandleFunc("GET /api/aliases", s.handleGetAliases)
 	s.mux.HandleFunc("PUT /api/aliases", s.handleUpdateAliases)
+	s.mux.HandleFunc("GET /api/me/aliases", s.handleGetAliases)
+	s.mux.HandleFunc("PUT /api/me/aliases", s.handleUpdateAliases)
 
 	// Tasks, Agreement versioning & Business Acceptance
 	s.mux.HandleFunc("GET /api/tasks", s.handleListTasks)
@@ -563,8 +564,40 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
-func (s *Server) handleGetAliases(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Aliases())
+func (s *Server) effectiveAliasesForUser(ctx context.Context, userID string) runtime.AliasConfig {
+	base := s.engine.Aliases()
+	if strings.TrimSpace(userID) == "" {
+		return base
+	}
+	raw, err := s.store.GetSetting(ctx, runtime.UserAliasesSettingKey(userID))
+	if err != nil {
+		return base
+	}
+	var cfg runtime.AliasConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return base
+	}
+	if cfg.Aliases == nil {
+		cfg.Aliases = make(map[string]domain.ModelSpec)
+	}
+	if cfg.DefaultAlias == "" {
+		cfg.DefaultAlias = base.DefaultAlias
+	}
+	return cfg
+}
+
+func (s *Server) handleGetRuntimeAvailability(w http.ResponseWriter, r *http.Request) {
+	if uid := currentUserID(r.Context()); uid != "" && s.runnerHub != nil {
+		if details, _, ok := s.runnerHub.ProvidersForMember(uid); ok {
+			writeJSON(w, http.StatusOK, map[string]any{"providers": details})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"providers": runtime.LocalCLIAvailability()})
+}
+
+func (s *Server) handleGetAliases(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.effectiveAliasesForUser(r.Context(), currentUserID(r.Context())))
 }
 
 func (s *Server) handleUpdateAliases(w http.ResponseWriter, r *http.Request) {
@@ -613,6 +646,15 @@ func (s *Server) handleUpdateAliases(w http.ResponseWriter, r *http.Request) {
 	raw, err := json.Marshal(cleaned)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if u := currentUserFromContext(r.Context()); u != nil {
+		if err := s.store.SetSetting(r.Context(), runtime.UserAliasesSettingKey(u.ID), string(raw)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
+		s.emitEntityChanged("aliases", u.ID, "", "updated")
+		writeJSON(w, http.StatusOK, cleaned)
 		return
 	}
 	if err := s.store.SetSetting(r.Context(), SettingKeyGlobalAliases, string(raw)); err != nil {
@@ -1500,6 +1542,34 @@ func parseSupportedStageKey(raw string) (domain.StageKey, error) {
 	return sk, nil
 }
 
+type stageSOPView struct {
+	StageKey   domain.StageKey   `json:"stageKey"`
+	StageName  string            `json:"stageName"`
+	SOP        domain.StageSOP   `json:"sop"`
+	IsOverride bool              `json:"isOverride"`
+	DefaultSOP domain.StageSOP   `json:"defaultSop"`
+	Templates  []domain.StageSOP `json:"templates,omitempty"`
+}
+
+func (s *Server) handleListPlatformStageSOPs(w http.ResponseWriter, r *http.Request) {
+	stages := domain.SOPSupportedStages()
+	out := make([]stageSOPView, 0, len(stages))
+	for _, sk := range stages {
+		def := s.resolveDefaultStageSOP(r.Context(), sk)
+		out = append(out, stageSOPView{
+			StageKey:   sk,
+			StageName:  domain.StageDisplayName(sk),
+			SOP:        def,
+			IsOverride: false,
+			DefaultSOP: def,
+			Templates:  []domain.StageSOP{def},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stageSops": out,
+	})
+}
+
 func (s *Server) handleListProjectStageSOPs(w http.ResponseWriter, r *http.Request) {
 	projectID := r.PathValue("id")
 	if _, err := s.store.GetProject(r.Context(), projectID); err != nil {
@@ -1532,14 +1602,6 @@ func (s *Server) handleListProjectStageSOPs(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	type stageSOPView struct {
-		StageKey   domain.StageKey   `json:"stageKey"`
-		StageName  string            `json:"stageName"`
-		SOP        domain.StageSOP   `json:"sop"`
-		IsOverride bool              `json:"isOverride"`
-		DefaultSOP domain.StageSOP   `json:"defaultSop"`
-		Templates  []domain.StageSOP `json:"templates,omitempty"`
-	}
 	stages := domain.SOPSupportedStages()
 	out := make([]stageSOPView, 0, len(stages))
 	for _, sk := range stages {

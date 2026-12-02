@@ -17,7 +17,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
-	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
 
@@ -300,13 +299,7 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		}, nil
 
 	case "runtime_providers":
-		var projAliases map[string]domain.ModelSpec
-		if projID != "" {
-			if proj, err := s.store.GetProject(ctx, projID); err == nil {
-				projAliases = proj.ModelAliases
-			}
-		}
-		probed := runtime.ProbeLocalProviders(s.engine.Aliases(), projAliases)
+		probed := s.probeProvidersForUser(ctx, workflow.PreferredMemberID(ctx), projID, false)
 		raw, _ := json.MarshalIndent(probed, "", "  ")
 		return copilotToolResp{Text: string(raw), Data: probed}, nil
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Archive,
+  ArrowUpRight,
   Check,
   ChevronDown,
   Eye,
@@ -46,6 +47,9 @@ interface Props {
   project: Project | null
   assets: HarnessAsset[]
   bindings: HarnessBinding[]
+  scopeMode?: 'project' | 'platform'
+  embedded?: boolean
+  onOpenPlatformBaseline?: (assetId?: string) => void
   onRefresh: () => Promise<void>
   onNotify: (msg: string, isError?: boolean) => void
 }
@@ -362,8 +366,21 @@ function diffBundleFiles(beforeFiles: HarnessFile[], afterFiles: HarnessFile[]):
   })
 }
 
-export function HarnessView({ initialAssetId, project, assets, bindings, onRefresh, onNotify }: Props) {
-  const [scopeView, setScopeView] = useState<ScopeView>('effective')
+export function HarnessView({
+  initialAssetId,
+  project,
+  assets,
+  bindings,
+  scopeMode = 'project',
+  embedded = false,
+  onOpenPlatformBaseline,
+  onRefresh,
+  onNotify,
+}: Props) {
+  const isPlatformMode = scopeMode === 'platform'
+  const [scopeView, setScopeView] = useState<ScopeView>(() =>
+    scopeMode === 'platform' ? 'team' : 'effective',
+  )
   const [kindFilter, setKindFilter] = useState<KindFilter>('all')
   const [query, setQuery] = useState('')
   const [guideExpanded, setGuideExpanded] = useState<boolean | null>(null)
@@ -375,6 +392,10 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
   const [createRuleOpen, setCreateRuleOpen] = useState(false)
   const [createSkillOpen, setCreateSkillOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+
+  useEffect(() => {
+    if (initialAssetId) setSelectedAssetId(initialAssetId)
+  }, [initialAssetId])
 
   const bindingsByAsset = useMemo(() => {
     const map = new Map<string, HarnessBinding[]>()
@@ -402,11 +423,12 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
 
   const teamAssets = useMemo(() => assets.filter((a) => !a.projectId), [assets])
 
+  const activeScopeView: ScopeView = isPlatformMode ? 'team' : scopeView
   const scopedPool = useMemo(() => {
-    if (scopeView === 'team') return teamAssets
-    if (scopeView === 'project') return projectOwnAssets
+    if (activeScopeView === 'team') return teamAssets
+    if (activeScopeView === 'project') return projectOwnAssets
     return effectiveAssets
-  }, [scopeView, teamAssets, projectOwnAssets, effectiveAssets])
+  }, [activeScopeView, teamAssets, projectOwnAssets, effectiveAssets])
 
   const filteredAssets = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -430,253 +452,223 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
     [scopedPool],
   )
 
-  return (
-    <div className="page-shell">
-      <header className="page-header">
-        <div className="page-header-title">
-          <h1>规范与技能</h1>
-          <span className="page-header-sub">
-            {project ? `${project.name} · ` : ''}受控版团队与项目 Harness 资产库（版本冻结、按需展开、全链路可观测）
-          </span>
-        </div>
-        <div className="page-header-actions">
-          <button
-            type="button"
-            className="btn secondary"
-            onClick={() => setImportOpen(true)}
-          >
-            <Upload size={14} />
-            <span>批量导入</span>
-          </button>
-          <div className="collab-anchor" ref={createMenuRoot}>
+  const headerActions = (
+    <>
+      <button
+        type="button"
+        className="btn secondary"
+        onClick={() => setImportOpen(true)}
+      >
+        <Upload size={14} />
+        <span>批量导入</span>
+      </button>
+      <div className="collab-anchor" ref={createMenuRoot}>
+        <button
+          type="button"
+          className="btn primary"
+          aria-haspopup="menu"
+          aria-expanded={createMenuOpen}
+          onClick={() => setCreateMenuOpen((v) => !v)}
+        >
+          <Plus size={14} />
+          <span>新建</span>
+          <ChevronDown size={13} />
+        </button>
+        {createMenuOpen && (
+          <div className="collab-popover harness-create-menu" role="menu" aria-label="新建规范或技能">
             <button
               type="button"
-              className="btn primary"
-              aria-haspopup="menu"
-              aria-expanded={createMenuOpen}
-              onClick={() => setCreateMenuOpen((v) => !v)}
+              role="menuitem"
+              onClick={() => {
+                setCreateMenuOpen(false)
+                setCreateRuleOpen(true)
+              }}
             >
-              <Plus size={14} />
-              <span>新建</span>
-              <ChevronDown size={13} />
+              <ScrollText size={14} />
+              <span>新建规范（Rule）</span>
             </button>
-            {createMenuOpen && (
-              <div className="collab-popover harness-create-menu" role="menu" aria-label="新建规范或技能">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setCreateMenuOpen(false)
-                    setCreateRuleOpen(true)
-                  }}
-                >
-                  <ScrollText size={14} />
-                  <span>新建规范（Rule）</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setCreateMenuOpen(false)
-                    setCreateSkillOpen(true)
-                  }}
-                >
-                  <Sparkles size={14} />
-                  <span>新建技能（Skill）</span>
-                </button>
-              </div>
-            )}
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setCreateMenuOpen(false)
+                setCreateSkillOpen(true)
+              }}
+            >
+              <Sparkles size={14} />
+              <span>新建技能（Skill）</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </>
+  )
+
+  const mainBody = (
+    <>
+      {guideVisible && (
+        <div id="harness-concept-guide" className="harness-guide-grid" role="note" aria-label="概念区分说明">
+          <div className="harness-guide-card">
+            <div className="harness-guide-title">
+              <span>规范 Rule</span>
+              <span className="harness-guide-aside">强制约束</span>
+            </div>
+            <div className="harness-guide-desc">做事必须遵守什么约定？例：公开接口变更须兼容已有调用方。</div>
+          </div>
+          <div className="harness-guide-card">
+            <div className="harness-guide-title">
+              <span>技能 Skill</span>
+              <span className="harness-guide-aside">方法包</span>
+            </div>
+            <div className="harness-guide-desc">包含 SKILL.md 与配套脚本/参考资料，默认按需 read_skill，或设为 Pinned。</div>
+          </div>
+          <div className="harness-guide-card">
+            <div className="harness-guide-title">
+              <span>知识 Knowledge</span>
+              <span className="harness-guide-aside">经验背景</span>
+            </div>
+            <div className="harness-guide-desc">业务为何这样设计、过去踩过什么坑？按需召回参考。</div>
+          </div>
+          <div className="harness-guide-card">
+            <div className="harness-guide-title">步骤指令 SOP</div>
+            <div className="harness-guide-desc">这一步具体完成什么、交出什么？在阶段 SOP 编辑器里维护。</div>
           </div>
         </div>
-      </header>
+      )}
 
-      <div className="page-tabs-bar">
-        <div className="underline-tabs" role="tablist" aria-label="资产作用域筛选">
+      <div className="filter-bar">
+        <div className="seg-tabs" role="tablist" aria-label="类型筛选">
           <button
             type="button"
             role="tab"
-            aria-selected={scopeView === 'effective'}
-            className={`underline-tab ${scopeView === 'effective' ? 'active' : ''}`}
-            onClick={() => setScopeView('effective')}
+            aria-selected={kindFilter === 'all'}
+            className={`seg-tab ${kindFilter === 'all' ? 'active' : ''}`}
+            onClick={() => setKindFilter('all')}
           >
-            <span>生效全集</span>
-            <span className="seg-tab-count tabular-nums">{effectiveAssets.length}</span>
+            <span>全部</span>
+            <span className="seg-tab-count tabular-nums">{ruleCount + skillCount}</span>
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={scopeView === 'project'}
-            disabled={!project}
-            className={`underline-tab ${scopeView === 'project' ? 'active' : ''}`}
-            onClick={() => setScopeView('project')}
+            aria-selected={kindFilter === 'rule'}
+            className={`seg-tab ${kindFilter === 'rule' ? 'active' : ''}`}
+            onClick={() => setKindFilter('rule')}
           >
-            <span>本项目</span>
-            <span className="seg-tab-count tabular-nums">{projectOwnAssets.length}</span>
+            <span>规范 Rule</span>
+            <span className="seg-tab-count tabular-nums">{ruleCount}</span>
           </button>
           <button
             type="button"
             role="tab"
-            aria-selected={scopeView === 'team'}
-            className={`underline-tab ${scopeView === 'team' ? 'active' : ''}`}
-            onClick={() => setScopeView('team')}
+            aria-selected={kindFilter === 'skill'}
+            className={`seg-tab ${kindFilter === 'skill' ? 'active' : ''}`}
+            onClick={() => setKindFilter('skill')}
           >
-            <span>团队共享</span>
-            <span className="seg-tab-count tabular-nums">{teamAssets.length}</span>
+            <span>技能 Skill</span>
+            <span className="seg-tab-count tabular-nums">{skillCount}</span>
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="search-box">
+            <Search size={13} />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="按名称、slug 或说明搜索…"
+            />
+          </div>
+          <button
+            type="button"
+            className="btn ghost sm"
+            aria-controls="harness-concept-guide"
+            aria-expanded={guideVisible}
+            onClick={() => setGuideExpanded(!guideVisible)}
+          >
+            {guideVisible ? '收起说明' : '概念说明'}
           </button>
         </div>
       </div>
 
-      <div className="page-body">
-        <div className="page-container">
-          {guideVisible && (
-            <div id="harness-concept-guide" className="harness-guide-grid" role="note" aria-label="概念区分说明">
-              <div className="harness-guide-card">
-                <div className="harness-guide-title">
-                  <span>规范 Rule</span>
-                  <span className="harness-guide-aside">强制约束</span>
-                </div>
-                <div className="harness-guide-desc">做事必须遵守什么约定？例：公开接口变更须兼容已有调用方。</div>
-              </div>
-              <div className="harness-guide-card">
-                <div className="harness-guide-title">
-                  <span>技能 Skill</span>
-                  <span className="harness-guide-aside">方法包</span>
-                </div>
-                <div className="harness-guide-desc">包含 SKILL.md 与配套脚本/参考资料，默认按需 read_skill，或设为 Pinned。</div>
-              </div>
-              <div className="harness-guide-card">
-                <div className="harness-guide-title">
-                  <span>知识 Knowledge</span>
-                  <span className="harness-guide-aside">经验背景</span>
-                </div>
-                <div className="harness-guide-desc">业务为何这样设计、过去踩过什么坑？按需召回参考。</div>
-              </div>
-              <div className="harness-guide-card">
-                <div className="harness-guide-title">步骤指令 SOP</div>
-                <div className="harness-guide-desc">这一步具体完成什么、交出什么？在阶段 SOP 编辑器里维护。</div>
-              </div>
-            </div>
-          )}
-
-          <div className="filter-bar">
-            <div className="seg-tabs" role="tablist" aria-label="类型筛选">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={kindFilter === 'all'}
-                className={`seg-tab ${kindFilter === 'all' ? 'active' : ''}`}
-                onClick={() => setKindFilter('all')}
+      {filteredAssets.length === 0 ? (
+        <div className="empty-state">
+          <ScrollText size={26} />
+          <h3>
+            {query.trim()
+              ? '没有匹配的规范或技能'
+              : activeScopeView === 'team'
+                ? isPlatformMode
+                  ? '暂无团队基线规范或技能'
+                  : '当前项目暂无生效的团队继承规范或技能'
+                : activeScopeView === 'project'
+                  ? '本项目暂无私有规范或技能'
+                  : '当前项目暂无生效规范或技能'}
+          </h3>
+          <p>
+            {isPlatformMode
+              ? '可点击右上角「新建」或「批量导入」创建跨项目生效的团队基线资产或导入 Skill ZIP 包。'
+              : activeScopeView === 'team'
+                ? '此处只读展示来自平台团队基线的规范与技能，如需修改请前往「平台设置 → 团队基线」。'
+                : '可点击右上角「新建」或「批量导入」为本项目添加私有规范或技能（支持 SKILL.md 或 .zip 压缩包）。'}
+          </p>
+        </div>
+      ) : (
+        <div className="list-table">
+          {filteredAssets.map((a) => {
+            const st = releaseStatusMeta(a)
+            const assetBindings = bindingsByAsset.get(a.id) ?? []
+            const files = a.draftBundle?.files ?? []
+            const totalBytes = bundleByteSize(files)
+            return (
+              <div
+                key={a.id}
+                className="list-row"
+                onClick={() => setSelectedAssetId(a.id)}
               >
-                <span>全部</span>
-                <span className="seg-tab-count tabular-nums">{ruleCount + skillCount}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={kindFilter === 'rule'}
-                className={`seg-tab ${kindFilter === 'rule' ? 'active' : ''}`}
-                onClick={() => setKindFilter('rule')}
-              >
-                <span>规范 Rule</span>
-                <span className="seg-tab-count tabular-nums">{ruleCount}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={kindFilter === 'skill'}
-                className={`seg-tab ${kindFilter === 'skill' ? 'active' : ''}`}
-                onClick={() => setKindFilter('skill')}
-              >
-                <span>技能 Skill</span>
-                <span className="seg-tab-count tabular-nums">{skillCount}</span>
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <div className="search-box">
-                <Search size={13} />
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="按名称、slug 或说明搜索…"
-                />
-              </div>
-              <button
-                type="button"
-                className="btn ghost sm"
-                aria-controls="harness-concept-guide"
-                aria-expanded={guideVisible}
-                onClick={() => setGuideExpanded(!guideVisible)}
-              >
-                {guideVisible ? '收起说明' : '概念说明'}
-              </button>
-            </div>
-          </div>
-
-          {filteredAssets.length === 0 ? (
-            <div className="empty-state">
-              <ScrollText size={26} />
-              <h3>
-                {query.trim()
-                  ? '没有匹配的规范或技能'
-                  : scopeView === 'team'
-                    ? '暂无团队共享规范或技能'
-                    : scopeView === 'project'
-                      ? '本项目暂无专属规范或技能'
-                      : '当前项目暂无生效规范或技能'}
-              </h3>
-              <p>
-                {scopeView === 'team'
-                  ? '可点击右上角「新建」或「批量导入」创建跨项目复用的团队资产或导入 Skill ZIP 包。'
-                  : '可点击右上角「新建」创建规范或技能（支持 SKILL.md 或 .zip 压缩包），或在「团队共享」设为默认生效。'}
-              </p>
-            </div>
-          ) : (
-            <div className="list-table">
-              {filteredAssets.map((a) => {
-                const st = releaseStatusMeta(a)
-                const assetBindings = bindingsByAsset.get(a.id) ?? []
-                const files = a.draftBundle?.files ?? []
-                const totalBytes = bundleByteSize(files)
-                return (
-                  <div
-                    key={a.id}
-                    className="list-row"
-                    onClick={() => setSelectedAssetId(a.id)}
-                  >
-                    <div className="list-row-main">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                        <span className="list-row-title">{a.name}</span>
-                        {a.name.trim().toLowerCase() !== a.slug.trim().toLowerCase() && (
-                          <code className="harness-slug-inline">{a.slug}</code>
-                        )}
-                        <span className={`tag ${st.cls}`}>{st.label}</span>
-                      </div>
-                      <div className="list-row-sub" style={{ marginTop: 3 }}>
-                        {a.kind === 'skill' ? '技能 Skill' : '规范 Rule'}
-                        {a.kind === 'skill' && files.length > 0 && ` · ${files.length} 文件`}
-                        {' · '}{a.projectId ? '项目私有' : scopeView !== 'team' ? '来自团队' : '团队共享'}
-                      </div>
-                      <div className="list-row-sub">
-                        {a.description ? `${a.description} · ` : ''}
-                        {summarizeBindings(assetBindings)}
-                      </div>
-                    </div>
-                    <div className="list-row-meta">
-                      <span className="tabular-nums">{formatByteSize(totalBytes)}</span>
-                    </div>
+                <div className="list-row-main">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                    <span className="list-row-title">{a.name}</span>
+                    {a.name.trim().toLowerCase() !== a.slug.trim().toLowerCase() && (
+                      <code className="harness-slug-inline">{a.slug}</code>
+                    )}
+                    <span className={`tag ${st.cls}`}>{st.label}</span>
                   </div>
-                )
-              })}
-            </div>
-          )}
+                  <div className="list-row-sub" style={{ marginTop: 3 }}>
+                    {a.kind === 'skill' ? '技能 Skill' : '规范 Rule'}
+                    {a.kind === 'skill' && files.length > 0 && ` · ${files.length} 文件`}
+                    {' · '}
+                    {a.projectId
+                      ? '项目私有'
+                      : isPlatformMode
+                        ? '平台团队基线'
+                        : '继承自平台（只读）'}
+                  </div>
+                  <div className="list-row-sub">
+                    {a.description ? `${a.description} · ` : ''}
+                    {summarizeBindings(assetBindings)}
+                  </div>
+                </div>
+                <div className="list-row-meta">
+                  <span className="tabular-nums">{formatByteSize(totalBytes)}</span>
+                </div>
+              </div>
+            )
+          })}
         </div>
-      </div>
+      )}
+    </>
+  )
 
+  const lockedCreateScope: 'project' | 'team' = isPlatformMode ? 'team' : 'project'
+  const modals = (
+    <>
       {selectedAssetId && (
         <HarnessDetailDrawer
           assetId={selectedAssetId}
           project={project}
+          scopeMode={scopeMode}
+          onOpenPlatformBaseline={onOpenPlatformBaseline}
           onClose={() => setSelectedAssetId(null)}
           onChanged={async () => {
             await onRefresh()
@@ -688,7 +680,8 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {createRuleOpen && (
         <CreateRuleModal
           project={project}
-          defaultScope={scopeView === 'team' ? 'team' : 'project'}
+          defaultScope={lockedCreateScope}
+          lockedScope={lockedCreateScope}
           onClose={() => setCreateRuleOpen(false)}
           onCreated={async (created) => {
             setCreateRuleOpen(false)
@@ -703,7 +696,8 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {createSkillOpen && (
         <CreateSkillModal
           project={project}
-          defaultScope={scopeView === 'team' ? 'team' : 'project'}
+          defaultScope={lockedCreateScope}
+          lockedScope={lockedCreateScope}
           onClose={() => setCreateSkillOpen(false)}
           onCreated={async (createdAssets) => {
             setCreateSkillOpen(false)
@@ -722,7 +716,8 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
       {importOpen && (
         <HarnessImportModal
           project={project}
-          defaultScope={scopeView === 'team' ? 'team' : 'project'}
+          defaultScope={lockedCreateScope}
+          lockedScope={lockedCreateScope}
           onClose={() => setImportOpen(false)}
           onImported={async (count) => {
             setImportOpen(false)
@@ -732,6 +727,88 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
           onNotify={onNotify}
         />
       )}
+    </>
+  )
+
+  if (embedded) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="platform-baseline-toolbar">
+          <div>
+            <div className="section-heading" style={{ marginBottom: 2 }}>
+              团队规范与技能基线（Rule / Skill）
+            </div>
+            <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+              面向所有研发项目共享生效或按条件自动投放，修改发布后将在后续阶段激活时冻结生效。
+            </p>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {headerActions}
+          </div>
+        </div>
+        {mainBody}
+        {modals}
+      </div>
+    )
+  }
+
+  return (
+    <div className="page-shell">
+      <header className="page-header">
+        <div className="page-header-title">
+          <h1>{isPlatformMode ? '团队规范与技能' : '规范与技能'}</h1>
+          <span className="page-header-sub">
+            {isPlatformMode
+              ? '平台团队共享 Harness 资产基线（版本冻结、按需展开、跨项目生效）'
+              : `${project ? `${project.name} · ` : ''}本项目规范与技能（继承平台团队基线只读可见，可新增项目私有规则）`}
+          </span>
+        </div>
+        <div className="page-header-actions">{headerActions}</div>
+      </header>
+
+      {!isPlatformMode && (
+        <div className="page-tabs-bar">
+          <div className="underline-tabs" role="tablist" aria-label="资产作用域筛选">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scopeView === 'effective'}
+              className={`underline-tab ${scopeView === 'effective' ? 'active' : ''}`}
+              onClick={() => setScopeView('effective')}
+            >
+              <span>生效全集</span>
+              <span className="seg-tab-count tabular-nums">{effectiveAssets.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scopeView === 'project'}
+              disabled={!project}
+              className={`underline-tab ${scopeView === 'project' ? 'active' : ''}`}
+              onClick={() => setScopeView('project')}
+            >
+              <span>本项目</span>
+              <span className="seg-tab-count tabular-nums">{projectOwnAssets.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scopeView === 'team'}
+              className={`underline-tab ${scopeView === 'team' ? 'active' : ''}`}
+              onClick={() => setScopeView('team')}
+            >
+              <span>继承自平台</span>
+              <span className="seg-tab-count tabular-nums">{teamAssets.length}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="page-body">
+        <div className="page-container">{mainBody}</div>
+      </div>
+
+      {modals}
     </div>
   )
 }
@@ -739,12 +816,16 @@ export function HarnessView({ initialAssetId, project, assets, bindings, onRefre
 function HarnessDetailDrawer({
   assetId,
   project,
+  scopeMode = 'project',
+  onOpenPlatformBaseline,
   onClose,
   onChanged,
   onNotify,
 }: {
   assetId: string
   project: Project | null
+  scopeMode?: 'project' | 'platform'
+  onOpenPlatformBaseline?: (assetId?: string) => void
   onClose: () => void
   onChanged: () => Promise<void>
   onNotify: (msg: string, isError?: boolean) => void
@@ -816,12 +897,14 @@ function HarnessDetailDrawer({
   }, [loadDetail])
 
   const asset = detail?.asset
+  const readOnly = scopeMode === 'project' && Boolean(asset && !asset.projectId)
   const isSkill = asset?.kind === 'skill'
   const activeFile = draftFiles.find((f) => f.path === selectedPath) ?? draftFiles[0]
   const activeEntry = asset ? primaryEntryPath(asset.kind) : 'RULE.md'
 
   const isDirty = Boolean(
-    asset &&
+    !readOnly &&
+      asset &&
       (name !== asset.name ||
         slug !== asset.slug ||
         description !== (asset.description ?? '') ||
@@ -829,7 +912,7 @@ function HarnessDetailDrawer({
   )
 
   const handleSaveDraft = useCallback(async (): Promise<HarnessAsset | null> => {
-    if (!asset) return null
+    if (!asset || readOnly) return null
     setSaving(true)
     try {
       const updated = await api.updateHarnessDraft(asset.id, {
@@ -849,7 +932,7 @@ function HarnessDetailDrawer({
     } finally {
       setSaving(false)
     }
-  }, [asset, description, draftFiles, name, onChanged, onNotify, slug, syncFromDetail])
+  }, [asset, description, draftFiles, name, onChanged, onNotify, readOnly, slug, syncFromDetail])
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -1106,7 +1189,7 @@ function HarnessDetailDrawer({
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {asset && (
+            {asset && !readOnly && (
               <>
                 <button
                   type="button"
@@ -1170,9 +1253,27 @@ function HarnessDetailDrawer({
             </div>
           ) : (
             <>
-              {!asset.projectId && (
+              {readOnly && (
+                <div className="platform-readonly-banner">
+                  <span>此资产继承自平台团队基线，项目视角仅支持只读查看。</span>
+                  {onOpenPlatformBaseline && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => {
+                        onClose()
+                        onOpenPlatformBaseline(asset.id)
+                      }}
+                    >
+                      <span>前往平台设置维护</span>
+                      <ArrowUpRight size={12} />
+                    </button>
+                  )}
+                </div>
+              )}
+              {!readOnly && !asset.projectId && (
                 <div className="harness-impact-banner">
-                  当前为<strong>团队共享资产</strong>：发布新版本后，已采用该规则/技能的所有项目将在后续阶段激活时冻结生效。
+                  当前为<strong>团队基线资产</strong>：发布新版本后，已采用该规则/技能的所有项目将在后续阶段激活时冻结生效。
                 </div>
               )}
 
@@ -1225,6 +1326,7 @@ function HarnessDetailDrawer({
                       <input
                         className="input"
                         value={name}
+                        readOnly={readOnly}
                         onChange={(e) => setName(e.target.value)}
                       />
                     </div>
@@ -1233,6 +1335,7 @@ function HarnessDetailDrawer({
                       <input
                         className="input mono"
                         value={slug}
+                        readOnly={readOnly}
                         onChange={(e) => setSlug(e.target.value)}
                       />
                     </div>
@@ -1245,6 +1348,7 @@ function HarnessDetailDrawer({
                     <input
                       className="input"
                       value={description}
+                      readOnly={readOnly}
                       onChange={(e) => setDescription(e.target.value)}
                       placeholder="一句话概括这条规范的约束边界或适用场景"
                     />
@@ -1267,7 +1371,7 @@ function HarnessDetailDrawer({
                           </span>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          {!previewMode && !hasReferenceHeading && (
+                          {!readOnly && !previewMode && !hasReferenceHeading && (
                             <button type="button" className="btn ghost sm" onClick={() => updateActiveFileContent(buildRuleSplitScaffold(activeFile?.content ?? ''))}>
                               插入分层模板
                             </button>
@@ -1279,7 +1383,7 @@ function HarnessDetailDrawer({
                             onClick={() => setPreviewMode(false)}
                           >
                             <Pencil size={12} />
-                            <span>编辑</span>
+                            <span>{readOnly ? '源码' : '编辑'}</span>
                           </button>
                           <button
                             type="button"
@@ -1305,6 +1409,7 @@ function HarnessDetailDrawer({
                         <textarea
                           className="textarea harness-code-textarea"
                           value={activeFile?.content ?? ''}
+                          readOnly={readOnly}
                           onChange={(e) => updateActiveFileContent(e.target.value)}
                           placeholder="编写执行 Agent 必须严格遵守的项目或团队约定…"
                         />
@@ -1329,7 +1434,7 @@ function HarnessDetailDrawer({
                               onClick={() => setPreviewMode(false)}
                             >
                               <Pencil size={12} />
-                              <span>编辑</span>
+                              <span>{readOnly ? '源码' : '编辑'}</span>
                             </button>
                             <button
                               type="button"
@@ -1381,7 +1486,7 @@ function HarnessDetailDrawer({
                                       </span>
                                       {f.executable && <span className="tag mono">+x</span>}
                                       {f.base64Content && <span className="tag mono">bin</span>}
-                                      {!isEntry && (
+                                      {!readOnly && !isEntry && (
                                         <span
                                           style={{ display: 'inline-flex', gap: 2 }}
                                           onClick={(e) => e.stopPropagation()}
@@ -1416,7 +1521,7 @@ function HarnessDetailDrawer({
                             })}
                           </div>
 
-                          {newFileOpen && (
+                          {!readOnly && newFileOpen && (
                             <div style={{ padding: 8, borderTop: '1px solid var(--line)' }}>
                               <input
                                 className="input mono"
@@ -1447,31 +1552,33 @@ function HarnessDetailDrawer({
                             </div>
                           )}
 
-                          <div className="harness-file-tree-foot">
-                            <button
-                              type="button"
-                              className="btn xs secondary"
-                              onClick={() => setNewFileOpen((v) => !v)}
-                            >
-                              <FilePlus2 size={12} />
-                              <span>新建文件</span>
-                            </button>
-                            <input
-                              ref={attachInputRef}
-                              type="file"
-                              multiple
-                              style={{ display: 'none' }}
-                              onChange={(e) => void handleAttachFiles(e.target.files)}
-                            />
-                            <button
-                              type="button"
-                              className="btn xs secondary"
-                              onClick={() => attachInputRef.current?.click()}
-                            >
-                              <Upload size={12} />
-                              <span>上传附件</span>
-                            </button>
-                          </div>
+                          {!readOnly && (
+                            <div className="harness-file-tree-foot">
+                              <button
+                                type="button"
+                                className="btn xs secondary"
+                                onClick={() => setNewFileOpen((v) => !v)}
+                              >
+                                <FilePlus2 size={12} />
+                                <span>新建文件</span>
+                              </button>
+                              <input
+                                ref={attachInputRef}
+                                type="file"
+                                multiple
+                                style={{ display: 'none' }}
+                                onChange={(e) => void handleAttachFiles(e.target.files)}
+                              />
+                              <button
+                                type="button"
+                                className="btn xs secondary"
+                                onClick={() => attachInputRef.current?.click()}
+                              >
+                                <Upload size={12} />
+                                <span>上传附件</span>
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         <div>
@@ -1490,11 +1597,12 @@ function HarnessDetailDrawer({
                                       gap: 5,
                                       fontSize: 12,
                                       color: 'var(--ink-2)',
-                                      cursor: 'pointer',
+                                      cursor: readOnly ? 'default' : 'pointer',
                                     }}
                                   >
                                     <input
                                       type="checkbox"
+                                      disabled={readOnly}
                                       checked={Boolean(activeFile.executable)}
                                       onChange={() => toggleFileExecutable(activeFile.path)}
                                     />
@@ -1518,6 +1626,7 @@ function HarnessDetailDrawer({
                                 <textarea
                                   className="textarea harness-code-textarea"
                                   value={activeFile.content ?? ''}
+                                  readOnly={readOnly}
                                   onChange={(e) => updateActiveFileContent(e.target.value)}
                                   placeholder={
                                     activeFile.path === 'SKILL.md'
@@ -1555,87 +1664,93 @@ function HarnessDetailDrawer({
                                 )}
                               </div>
                             </div>
-                            <button
-                              type="button"
-                              className="btn xs danger-outline"
-                              onClick={() => void handleDeleteBinding(b.id)}
-                            >
-                              <Trash2 size={12} />
-                              <span>移除</span>
-                            </button>
+                            {!readOnly && (
+                              <button
+                                type="button"
+                                className="btn xs danger-outline"
+                                onClick={() => void handleDeleteBinding(b.id)}
+                              >
+                                <Trash2 size={12} />
+                                <span>移除</span>
+                              </button>
+                            )}
                           </div>
                         ))}
                       </div>
                     )}
 
-                    <div className="harness-section-title" style={{ marginTop: 10 }}>
-                      新增绑定范围
-                    </div>
-                    {!asset.projectId && (
-                      <div className="radio-cards" style={{ marginBottom: 10 }}>
-                        <button
-                          type="button"
-                          className={`radio-card ${bindTarget === 'team' ? 'active' : ''}`}
-                          onClick={() => setBindTarget('team')}
-                        >
-                          <div className="radio-card-title">团队默认生效</div>
-                          <div className="radio-card-desc">所有接入项目在匹配阶段自动携带</div>
-                        </button>
-                        <button
-                          type="button"
-                          className={`radio-card ${bindTarget === 'project' ? 'active' : ''}`}
-                          onClick={() => setBindTarget('project')}
-                        >
-                          <div className="radio-card-title">仅绑定当前项目</div>
-                          <div className="radio-card-desc">
-                            {project ? project.name : '请先在左侧选择项目'}
+                    {!readOnly && (
+                      <>
+                        <div className="harness-section-title" style={{ marginTop: 10 }}>
+                          新增绑定范围
+                        </div>
+                        {!asset.projectId && (
+                          <div className="radio-cards" style={{ marginBottom: 10 }}>
+                            <button
+                              type="button"
+                              className={`radio-card ${bindTarget === 'team' ? 'active' : ''}`}
+                              onClick={() => setBindTarget('team')}
+                            >
+                              <div className="radio-card-title">团队默认生效</div>
+                              <div className="radio-card-desc">所有接入项目在匹配阶段自动携带</div>
+                            </button>
+                            <button
+                              type="button"
+                              className={`radio-card ${bindTarget === 'project' ? 'active' : ''}`}
+                              onClick={() => setBindTarget('project')}
+                            >
+                              <div className="radio-card-title">仅绑定当前项目</div>
+                              <div className="radio-card-desc">
+                                {project ? project.name : '请先在左侧选择项目'}
+                              </div>
+                            </button>
                           </div>
-                        </button>
-                      </div>
-                    )}
+                        )}
 
-                    {isSkill && (
-                      <div className="radio-cards" style={{ marginBottom: 10 }}>
-                        <button
-                          type="button"
-                          className={`radio-card ${bindMode === 'default' ? 'active' : ''}`}
-                          onClick={() => setBindMode('default')}
-                        >
-                          <div className="radio-card-title">按需读取 (Default)</div>
-                          <div className="radio-card-desc">
-                            首轮仅注入目录摘要，模型按需调用 list_skills / read_skill
+                        {isSkill && (
+                          <div className="radio-cards" style={{ marginBottom: 10 }}>
+                            <button
+                              type="button"
+                              className={`radio-card ${bindMode === 'default' ? 'active' : ''}`}
+                              onClick={() => setBindMode('default')}
+                            >
+                              <div className="radio-card-title">按需读取 (Default)</div>
+                              <div className="radio-card-desc">
+                                首轮仅注入目录摘要，模型按需调用 list_skills / read_skill
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className={`radio-card ${bindMode === 'pinned' ? 'active' : ''}`}
+                              onClick={() => setBindMode('pinned')}
+                            >
+                              <div className="radio-card-title">固定展开 (Pinned)</div>
+                              <div className="radio-card-desc">
+                                首轮直接展开完整 SKILL.md 正文（固定技能合计上限 24 KB，建议仅用于高频短指令，长手册请用按需读取）
+                              </div>
+                            </button>
                           </div>
-                        </button>
-                        <button
-                          type="button"
-                          className={`radio-card ${bindMode === 'pinned' ? 'active' : ''}`}
-                          onClick={() => setBindMode('pinned')}
-                        >
-                          <div className="radio-card-title">固定展开 (Pinned)</div>
-                          <div className="radio-card-desc">
-                            首轮直接展开完整 SKILL.md 正文（固定技能合计上限 24 KB，建议仅用于高频短指令，长手册请用按需读取）
-                          </div>
-                        </button>
-                      </div>
-                    )}
+                        )}
 
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <div style={{ flex: 1, minWidth: 200 }}>
-                        <PopoverSelect
-                          value={bindStage}
-                          options={BIND_STAGE_OPTIONS}
-                          onChange={(v) => setBindStage(v as '' | StageKey)}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        className="btn primary"
-                        disabled={bindingBusy}
-                        onClick={() => void handleAddBinding()}
-                      >
-                        {bindingBusy ? '绑定中…' : '添加绑定'}
-                      </button>
-                    </div>
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                          <div style={{ flex: 1, minWidth: 200 }}>
+                            <PopoverSelect
+                              value={bindStage}
+                              options={BIND_STAGE_OPTIONS}
+                              onChange={(v) => setBindStage(v as '' | StageKey)}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            className="btn primary"
+                            disabled={bindingBusy}
+                            onClick={() => void handleAddBinding()}
+                          >
+                            {bindingBusy ? '绑定中…' : '添加绑定'}
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <div className="harness-section-card">
@@ -1815,36 +1930,38 @@ function HarnessDetailDrawer({
         </div>
 
         {asset && (
-          <div className="drawer-foot" style={{ justifyContent: 'space-between' }}>
-            {!confirmArchive ? (
-              <button
-                type="button"
-                className="btn sm danger-outline"
-                onClick={() => setConfirmArchive(true)}
-              >
-                <Archive size={13} />
-                <span>归档资产</span>
-              </button>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 12, color: 'var(--danger)' }}>
-                  归档后新任务将停止采用，历史快照不受影响。确认？
-                </span>
+          <div className="drawer-foot" style={{ justifyContent: readOnly ? 'flex-end' : 'space-between' }}>
+            {!readOnly && (
+              !confirmArchive ? (
                 <button
                   type="button"
-                  className="btn xs danger"
-                  onClick={() => void handleArchive()}
+                  className="btn sm danger-outline"
+                  onClick={() => setConfirmArchive(true)}
                 >
-                  确认归档
+                  <Archive size={13} />
+                  <span>归档资产</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn xs ghost"
-                  onClick={() => setConfirmArchive(false)}
-                >
-                  取消
-                </button>
-              </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span style={{ fontSize: 12, color: 'var(--danger)' }}>
+                    归档后新任务将停止采用，历史快照不受影响。确认？
+                  </span>
+                  <button
+                    type="button"
+                    className="btn xs danger"
+                    onClick={() => void handleArchive()}
+                  >
+                    确认归档
+                  </button>
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() => setConfirmArchive(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              )
             )}
             <button type="button" className="btn sm secondary" onClick={onClose}>
               关闭
@@ -1861,14 +1978,37 @@ function ScopeSelectorCards({
   scope,
   project,
   teamDesc,
+  lockedScope,
   onSelect,
 }: {
   label: string
   scope: ScopeView
   project: Project | null
   teamDesc: string
+  lockedScope?: 'project' | 'team'
   onSelect: (next: ScopeView) => void
 }) {
+  if (lockedScope) {
+    return (
+      <div className="field-group">
+        <label className="field-label">{label}</label>
+        <div className="harness-section-card" style={{ padding: '8px 12px' }}>
+          <div style={{ fontSize: 13, fontWeight: 500 }}>
+            {lockedScope === 'team'
+              ? '平台团队基线（跨项目共享）'
+              : `本项目私有（${project ? project.name : '当前项目'}）`}
+          </div>
+          <div className="list-row-sub" style={{ marginTop: 2 }}>
+            {lockedScope === 'team'
+              ? teamDesc
+              : project
+                ? `仅在 ${project.name} 内管理与投放`
+                : '需先选择项目'}
+          </div>
+        </div>
+      </div>
+    )
+  }
   return (
     <div className="field-group">
       <label className="field-label">{label}</label>
@@ -1970,18 +2110,20 @@ function BundlePreviewList({
 function CreateRuleModal({
   project,
   defaultScope,
+  lockedScope,
   onClose,
   onCreated,
   onNotify,
 }: {
   project: Project | null
   defaultScope: ScopeView
+  lockedScope?: 'project' | 'team'
   onClose: () => void
   onCreated: (asset: HarnessAsset) => Promise<void>
   onNotify: (msg: string, isError?: boolean) => void
 }) {
   const mdPickerRef = useRef<HTMLInputElement | null>(null)
-  const [scope, setScope] = useState<ScopeView>(project ? defaultScope : 'team')
+  const [scope, setScope] = useState<ScopeView>(lockedScope ?? (project ? defaultScope : 'team'))
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
   const [description, setDescription] = useState('')
@@ -2046,6 +2188,7 @@ function CreateRuleModal({
             scope={scope}
             project={project}
             teamDesc="跨项目复用，可设为团队默认必须遵守的红线"
+            lockedScope={lockedScope}
             onSelect={setScope}
           />
 
@@ -2157,19 +2300,21 @@ function CreateRuleModal({
 function CreateSkillModal({
   project,
   defaultScope,
+  lockedScope,
   onClose,
   onCreated,
   onNotify,
 }: {
   project: Project | null
   defaultScope: ScopeView
+  lockedScope?: 'project' | 'team'
   onClose: () => void
   onCreated: (assets: HarnessAsset[]) => Promise<void>
   onNotify: (msg: string, isError?: boolean) => void
 }) {
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const [createMode, setCreateMode] = useState<'manual' | 'zip'>('manual')
-  const [scope, setScope] = useState<ScopeView>(project ? defaultScope : 'team')
+  const [scope, setScope] = useState<ScopeView>(lockedScope ?? (project ? defaultScope : 'team'))
 
   const [name, setName] = useState('')
   const [slug, setSlug] = useState('')
@@ -2327,6 +2472,7 @@ function CreateSkillModal({
             scope={scope}
             project={project}
             teamDesc="跨项目复用，执行时按需读取 SKILL.md 与附件"
+            lockedScope={lockedScope}
             onSelect={handleScopeSelect}
           />
 
@@ -2490,12 +2636,14 @@ function CreateSkillModal({
 function HarnessImportModal({
   project,
   defaultScope,
+  lockedScope,
   onClose,
   onImported,
   onNotify,
 }: {
   project: Project | null
   defaultScope: ScopeView
+  lockedScope?: 'project' | 'team'
   onClose: () => void
   onImported: (count: number) => Promise<void>
   onNotify: (msg: string, isError?: boolean) => void
@@ -2503,7 +2651,7 @@ function HarnessImportModal({
   const mdFileRef = useRef<HTMLInputElement | null>(null)
   const zipFileRef = useRef<HTMLInputElement | null>(null)
   const [importMode, setImportMode] = useState<ImportMode>('markdown')
-  const [scope, setScope] = useState<ScopeView>(project ? defaultScope : 'team')
+  const [scope, setScope] = useState<ScopeView>(lockedScope ?? (project ? defaultScope : 'team'))
 
   const [pasteName, setPasteName] = useState('custom-rule.md')
   const [pasteBody, setPasteBody] = useState('')
@@ -2699,6 +2847,7 @@ function HarnessImportModal({
             scope={scope}
             project={project}
             teamDesc="导入到团队共享规范与技能库"
+            lockedScope={lockedScope}
             onSelect={(nextScope) => {
               setScope(nextScope)
               if (importMode === 'markdown' && mdPreview.length > 0) void runMarkdownPreview(mdPreview, nextScope)

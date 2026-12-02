@@ -20,10 +20,12 @@ interface Props {
   stageSops?: ProjectStageSOPItem[]
   globalAliases: AliasConfig | null
   runtimeProviders: RuntimeProvidersResponse | null
+  scopeMode?: 'project' | 'platform'
+  embedded?: boolean
+  onOpenPlatformBaseline?: () => void
   onRefresh: () => Promise<void>
   onOpenWorkflow: (workflowId: string, stageKey?: StageKey, sopKey?: string) => void
-  onOpenPlatformAliases: () => void
-  onOpenProjectAliases?: () => void
+  onOpenPersonalAliases: () => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -65,13 +67,18 @@ export function AgentsView({
   stageSops = [],
   globalAliases,
   runtimeProviders,
+  scopeMode = 'project',
+  embedded = false,
+  onOpenPlatformBaseline,
   onRefresh,
   onOpenWorkflow,
-  onOpenPlatformAliases,
-  onOpenProjectAliases,
+  onOpenPersonalAliases,
   onNotify,
 }: Props) {
-  const [scope, setScope] = useState<'effective' | 'project' | 'team'>('effective')
+  const isPlatformMode = scopeMode === 'platform'
+  const [scope, setScope] = useState<'effective' | 'project' | 'team'>(() =>
+    scopeMode === 'platform' ? 'team' : 'effective',
+  )
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [draft, setDraft] = useState<AgentDraft>(EMPTY_DRAFT)
   const [customAliasMode, setCustomAliasMode] = useState(false)
@@ -81,6 +88,7 @@ export function AgentsView({
 
   const projectAgents = useMemo(() => agents.filter((a) => Boolean(a.projectId)), [agents])
   const globalAgents = useMemo(() => agents.filter((a) => !a.projectId), [agents])
+  const isReadOnlyTeam = !isPlatformMode && Boolean(draft.id && draft.scope === 'global')
 
   const allProbedProviders = runtimeProviders?.providers ?? []
   const installedProviderSet = useMemo(
@@ -181,6 +189,7 @@ export function AgentsView({
   function openNew() {
     setDraft({
       ...EMPTY_DRAFT,
+      scope: isPlatformMode ? 'global' : 'project',
       modelAlias: globalAliases?.defaultAlias || 'strong',
     })
     setCustomAliasMode(false)
@@ -325,10 +334,15 @@ export function AgentsView({
                   </>
                 ) : (
                   <>
-                    <button type="button" className="icon-btn" title="编辑" onClick={() => openEdit(ag)}>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={!isPlatformMode && !ag.projectId ? '查看详情' : '编辑'}
+                      onClick={() => openEdit(ag)}
+                    >
                       <Pencil size={13} />
                     </button>
-                    {!ag.builtIn && (
+                    {!ag.builtIn && (isPlatformMode || Boolean(ag.projectId)) && (
                       <button
                         type="button"
                         className="icon-btn danger"
@@ -348,13 +362,361 @@ export function AgentsView({
     )
   }
 
+  const activeScope = isPlatformMode ? 'team' : scope
+
+  const bodyContent = (
+    <>
+      {activeScope !== 'team' && projectAgents.length > 0 && (
+        <section className="list-group">
+          <div className="list-group-head">
+            <span>{project?.name || '当前项目'} 专属 Agent</span>
+            <span className="tabular-nums">{projectAgents.length}</span>
+          </div>
+          {renderRows(projectAgents)}
+        </section>
+      )}
+
+      {activeScope === 'project' && projectAgents.length === 0 && (
+        <div className="empty-state">
+          <Bot size={26} />
+          <h3>本项目暂无专属 Agent</h3>
+          <p>当前项目正在使用继承自平台的团队 Agent；需要项目定制角色时点击右上角「新建 Agent」。</p>
+        </div>
+      )}
+
+      {activeScope !== 'project' && (
+        <section className="list-group">
+          <div className="list-group-head">
+            <span>{isPlatformMode ? '平台共享 Agent' : '继承自平台（只读）'}</span>
+            <span className="tabular-nums">{globalAgents.length}</span>
+          </div>
+          {globalAgents.length === 0 ? (
+            <div className="empty-state">
+              <Bot size={26} />
+              <h3>暂无团队共享 Agent 角色</h3>
+              <p>
+                {isPlatformMode
+                  ? '点击右上角新建，创建面向全团队共享复用的专职 Agent。'
+                  : '平台暂未配置团队共享 Agent，可前往「平台设置 → 团队基线」添加。'}
+              </p>
+            </div>
+          ) : (
+            renderRows(globalAgents)
+          )}
+        </section>
+      )}
+    </>
+  )
+
+  const drawerNode = drawerOpen && (
+    <div className="backdrop" onClick={() => setDrawerOpen(false)}>
+      <div className="drawer" style={{ width: 'min(480px, 100vw)' }} onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-head">
+          <h2>{draft.id ? `${isReadOnlyTeam ? '查看' : '编辑'} Agent · ${draft.name}` : '新建 Agent 角色'}</h2>
+          <button type="button" className="icon-btn" onClick={() => setDrawerOpen(false)}>
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="drawer-body">
+          {isReadOnlyTeam && (
+            <div className="platform-readonly-banner">
+              <span>此 Agent 继承自平台团队基线，项目视角仅支持只读查看。</span>
+              {onOpenPlatformBaseline && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => {
+                    setDrawerOpen(false)
+                    onOpenPlatformBaseline()
+                  }}
+                >
+                  <span>前往平台设置维护</span>
+                  <ArrowUpRight size={12} />
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="field-group">
+            <label className="field-label">角色名称</label>
+            <input
+              className="input"
+              readOnly={isReadOnlyTeam}
+              value={draft.name}
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+              placeholder="例如：ReportHub Java 接口架构师"
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">职责说明</label>
+            <input
+              className="input"
+              readOnly={isReadOnlyTeam}
+              value={draft.role}
+              onChange={(e) => setDraft({ ...draft, role: e.target.value })}
+              placeholder="一句话说明这个 Agent 擅长处理什么任务"
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">作用范围</label>
+            <div className="harness-section-card" style={{ padding: '8px 12px', marginBottom: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>
+                {draft.scope === 'global' || isPlatformMode
+                  ? '平台团队基线（跨项目共享）'
+                  : `本项目专属（${project?.name || '当前项目'}）`}
+              </div>
+              <div className="list-row-sub" style={{ marginTop: 2 }}>
+                {draft.scope === 'global' || isPlatformMode
+                  ? '所有研发项目与阶段 SOP 均可直接引用'
+                  : `仅在 ${project?.name || '当前项目'} 中可见与复用`}
+              </div>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+              <label className="field-label" style={{ margin: 0 }}>模型别名</label>
+              {!isReadOnlyTeam && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ fontSize: 12 }}
+                  onClick={() => {
+                    if (!customAliasMode) {
+                      setCustomAliasInput(draft.modelAlias)
+                    }
+                    setCustomAliasMode((v) => !v)
+                  }}
+                >
+                  {customAliasMode ? '返回列表选择' : '自定义模型别名'}
+                </button>
+              )}
+            </div>
+
+            {!customAliasMode || isReadOnlyTeam ? (
+              <PopoverSelect
+                value={draft.modelAlias}
+                disabled={isReadOnlyTeam}
+                options={aliasOptions}
+                placeholder="选择模型别名（如 fast 或 reviewer）"
+                searchable={aliasOptions.length > 6}
+                fullWidth
+                onChange={(val) => setDraft({ ...draft, modelAlias: val })}
+              />
+            ) : (
+              <div style={{ display: 'flex', gap: 6 }}>
+                <input
+                  className="input mono"
+                  value={customAliasInput}
+                  onChange={(e) => setCustomAliasInput(e.target.value)}
+                  placeholder="例如：architect / java-expert / deep-reviewer"
+                />
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  onClick={() => {
+                    const next = customAliasInput.trim()
+                    if (next) {
+                      setDraft({ ...draft, modelAlias: next })
+                    }
+                    setCustomAliasMode(false)
+                  }}
+                >
+                  确认
+                </button>
+              </div>
+            )}
+
+            <div
+              className="surface-card"
+              style={{
+                marginTop: 10,
+                padding: '10px 12px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 500 }}>我当前的本地解析</span>
+                <span className={`tag ${draftResolution.ready ? 'ok' : 'warn'}`}>
+                  {draftResolution.statusLabel}
+                </span>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
+                <span className={`status-dot ${draftResolution.ready ? 'ok' : 'warn'}`} />
+                <span className="mono">{draftResolution.specLabel}</span>
+              </div>
+              <div className="muted-3" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                {draftResolution.sourceLabel}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ fontSize: 12 }}
+                  onClick={() => {
+                    setDrawerOpen(false)
+                    onOpenPersonalAliases()
+                  }}
+                >
+                  <span>配置我的模型映射</span>
+                  <ArrowUpRight size={11} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">仓库执行权限</label>
+            <div className="radio-cards">
+              <button
+                type="button"
+                disabled={isReadOnlyTeam}
+                className={`radio-card ${draft.sandboxMode === 'read-only' ? 'active' : ''}`}
+                onClick={() => setDraft({ ...draft, sandboxMode: 'read-only' })}
+              >
+                <div className="radio-card-title">仓库只读</div>
+                <div className="radio-card-desc">适合澄清、方案设计、代码审查与 Copilot</div>
+              </button>
+              <button
+                type="button"
+                disabled={isReadOnlyTeam}
+                className={`radio-card ${draft.sandboxMode === 'workspace-write' ? 'active' : ''}`}
+                onClick={() => setDraft({ ...draft, sandboxMode: 'workspace-write' })}
+              >
+                <div className="radio-card-title">隔离 Worktree 可写</div>
+                <div className="radio-card-desc">适合 SOP 编码与单测实施节点</div>
+              </button>
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: isReadOnlyTeam ? 'default' : 'pointer', fontSize: 13 }}>
+              <input
+                type="checkbox"
+                disabled={isReadOnlyTeam}
+                checked={draft.allowPlatformTools}
+                onChange={(e) => setDraft({ ...draft, allowPlatformTools: e.target.checked })}
+              />
+              <span>允许在对话中调用 AgentPlatform 平台编排工具（创建 SOP / Agent / 需求与推进 Run）</span>
+            </label>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">系统提示词（System Prompt）</label>
+            <textarea
+              className="textarea mono"
+              rows={8}
+              readOnly={isReadOnlyTeam}
+              value={draft.systemPrompt}
+              onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
+              placeholder="定义该角色的思维框架、规范与技能按需调用要求及输出格式约束…"
+            />
+          </div>
+
+          {!isPlatformMode && referencingStageSops.length > 0 && (
+            <div className="field-group">
+              <label className="field-label">引用此 Agent 的阶段 SOP</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {referencingStageSops.map((ref) => (
+                  <button
+                    key={`${ref.stageKey}-${ref.sopKey}`}
+                    type="button"
+                    className="btn secondary xs"
+                    onClick={() => {
+                      setDrawerOpen(false)
+                      onOpenWorkflow('', ref.stageKey, ref.sopKey)
+                    }}
+                  >
+                    {ref.stageName} · {ref.sopName}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!isPlatformMode && referencingWorkflows.length > 0 && (
+            <div className="field-group">
+              <label className="field-label">引用此 Agent 的完整交付流程</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {referencingWorkflows.map((wf) => (
+                  <button
+                    key={wf.id}
+                    type="button"
+                    className="btn secondary xs"
+                    onClick={() => {
+                      setDrawerOpen(false)
+                      onOpenWorkflow(wf.id)
+                    }}
+                  >
+                    {wf.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="drawer-foot">
+          {isReadOnlyTeam ? (
+            <button type="button" className="btn secondary" onClick={() => setDrawerOpen(false)}>
+              关闭
+            </button>
+          ) : (
+            <>
+              <button type="button" className="btn ghost" onClick={() => setDrawerOpen(false)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={saving}
+                onClick={() => void handleSave()}
+              >
+                <Check size={14} />
+                <span>{saving ? '保存中…' : '保存 Agent'}</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+
+  if (embedded) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div className="platform-baseline-toolbar">
+          <div>
+            <div className="section-heading" style={{ marginBottom: 2 }}>
+              平台共享 Agents
+            </div>
+            <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+              团队共享的专职 Agent 角色与模型别名绑定，所有项目的阶段 SOP 均可直接引用。
+            </p>
+          </div>
+          <button type="button" className="btn primary" onClick={openNew}>
+            <Plus size={14} />
+            <span>新建共享 Agent</span>
+          </button>
+        </div>
+        {bodyContent}
+        {drawerNode}
+      </div>
+    )
+  }
+
   return (
     <div className="page-shell">
       <header className="page-header">
         <div className="page-header-title">
           <h1>Agents</h1>
           <span className="page-header-sub">
-            {project ? `${project.name} · ` : ''}为专职 Agent 选择模型别名，团队共用别名并在平台或项目中映射本机 CLI
+            {project ? `${project.name} · ` : ''}管理本项目专属 Agent（继承平台共享 Agent 只读可见，项目可覆写模型映射）
           </span>
         </div>
         <div className="page-header-actions">
@@ -395,317 +757,17 @@ export function AgentsView({
             className={`underline-tab ${scope === 'team' ? 'active' : ''}`}
             onClick={() => setScope('team')}
           >
-            <span>团队共享</span>
+            <span>继承自平台</span>
             <span className="seg-tab-count tabular-nums">{globalAgents.length}</span>
           </button>
         </div>
       </div>
 
       <div className="page-body">
-        <div className="page-container">
-          {scope !== 'team' && projectAgents.length > 0 && (
-            <section className="list-group">
-              <div className="list-group-head">
-                <span>{project?.name || '当前项目'} 专属 Agent</span>
-                <span className="tabular-nums">{projectAgents.length}</span>
-              </div>
-              {renderRows(projectAgents)}
-            </section>
-          )}
-
-          {scope === 'project' && projectAgents.length === 0 && (
-            <div className="empty-state">
-              <Bot size={26} />
-              <h3>本项目暂无专属 Agent</h3>
-              <p>当前项目正在使用全局共享 Agent；需要项目定制角色时点击右上角「新建 Agent」。</p>
-            </div>
-          )}
-
-          {scope !== 'project' && (
-            <section className="list-group">
-              <div className="list-group-head">
-                <span>团队共享 Agent</span>
-                <span className="tabular-nums">{globalAgents.length}</span>
-              </div>
-              {globalAgents.length === 0 ? (
-                <div className="empty-state">
-                  <Bot size={26} />
-                  <h3>暂无 Agent 角色</h3>
-                  <p>你可以点击右上角新建，或直接让「研发助手」帮你按项目需求创建专职 Agent。</p>
-                </div>
-              ) : (
-                renderRows(globalAgents)
-              )}
-            </section>
-          )}
-        </div>
+        <div className="page-container">{bodyContent}</div>
       </div>
 
-      {/* 480px Right Slide-over Editor Drawer */}
-      {drawerOpen && (
-        <div className="backdrop" onClick={() => setDrawerOpen(false)}>
-          <div className="drawer" style={{ width: 'min(480px, 100vw)' }} onClick={(e) => e.stopPropagation()}>
-            <div className="drawer-head">
-              <h2>{draft.id ? `编辑 Agent · ${draft.name}` : '新建 Agent 角色'}</h2>
-              <button type="button" className="icon-btn" onClick={() => setDrawerOpen(false)}>
-                <X size={15} />
-              </button>
-            </div>
-
-            <div className="drawer-body">
-              <div className="field-group">
-                <label className="field-label">角色名称</label>
-                <input
-                  className="input"
-                  value={draft.name}
-                  onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="例如：ReportHub Java 接口架构师"
-                />
-              </div>
-
-              <div className="field-group">
-                <label className="field-label">职责说明</label>
-                <input
-                  className="input"
-                  value={draft.role}
-                  onChange={(e) => setDraft({ ...draft, role: e.target.value })}
-                  placeholder="一句话说明这个 Agent 擅长处理什么任务"
-                />
-              </div>
-
-              {!draft.builtIn && (
-                <div className="field-group">
-                  <label className="field-label">作用范围</label>
-                  <div className="radio-cards">
-                    <button
-                      type="button"
-                      className={`radio-card ${draft.scope === 'project' ? 'active' : ''}`}
-                      onClick={() => setDraft({ ...draft, scope: 'project' })}
-                    >
-                      <div className="radio-card-title">项目专属</div>
-                      <div className="radio-card-desc">仅在 {project?.name || '当前项目'} 中可见与复用</div>
-                    </button>
-                    <button
-                      type="button"
-                      className={`radio-card ${draft.scope === 'global' ? 'active' : ''}`}
-                      onClick={() => setDraft({ ...draft, scope: 'global' })}
-                    >
-                      <div className="radio-card-title">全局共享</div>
-                      <div className="radio-card-desc">所有项目与全局 SOP 均可直接引用</div>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="field-group">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-                  <label className="field-label" style={{ margin: 0 }}>模型别名</label>
-                  <button
-                    type="button"
-                    className="link-btn"
-                    style={{ fontSize: 12 }}
-                    onClick={() => {
-                      if (!customAliasMode) {
-                        setCustomAliasInput(draft.modelAlias)
-                      }
-                      setCustomAliasMode((v) => !v)
-                    }}
-                  >
-                    {customAliasMode ? '返回列表选择' : '自定义模型别名'}
-                  </button>
-                </div>
-
-                {!customAliasMode ? (
-                  <PopoverSelect
-                    value={draft.modelAlias}
-                    options={aliasOptions}
-                    placeholder="选择模型别名（如 fast 或 reviewer）"
-                    searchable={aliasOptions.length > 6}
-                    fullWidth
-                    onChange={(val) => setDraft({ ...draft, modelAlias: val })}
-                  />
-                ) : (
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <input
-                      className="input mono"
-                      value={customAliasInput}
-                      onChange={(e) => setCustomAliasInput(e.target.value)}
-                      placeholder="例如：architect / java-expert / deep-reviewer"
-                    />
-                    <button
-                      type="button"
-                      className="btn primary sm"
-                      onClick={() => {
-                        const next = customAliasInput.trim()
-                        if (next) {
-                          setDraft({ ...draft, modelAlias: next })
-                        }
-                        setCustomAliasMode(false)
-                      }}
-                    >
-                      确认
-                    </button>
-                  </div>
-                )}
-
-                <div
-                  className="surface-card"
-                  style={{
-                    marginTop: 10,
-                    padding: '10px 12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 500 }}>当前本机模型</span>
-                    <span className={`tag ${draftResolution.ready ? 'ok' : 'warn'}`}>
-                      {draftResolution.statusLabel}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-                    <span className={`status-dot ${draftResolution.ready ? 'ok' : 'warn'}`} />
-                    <span className="mono">{draftResolution.specLabel}</span>
-                  </div>
-                  <div className="muted-3" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
-                    {draftResolution.sourceLabel}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 2 }}>
-                    <button
-                      type="button"
-                      className="link-btn"
-                      style={{ fontSize: 12 }}
-                      onClick={() => {
-                        setDrawerOpen(false)
-                        onOpenPlatformAliases()
-                      }}
-                    >
-                      <span>配置本机模型</span>
-                      <ArrowUpRight size={11} />
-                    </button>
-                    {project && onOpenProjectAliases && (
-                      <button
-                        type="button"
-                        className="link-btn"
-                        style={{ fontSize: 12 }}
-                        onClick={() => {
-                          setDrawerOpen(false)
-                          onOpenProjectAliases()
-                        }}
-                      >
-                        <span>项目模型配置</span>
-                        <ArrowUpRight size={11} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="field-group">
-                <label className="field-label">仓库执行权限</label>
-                <div className="radio-cards">
-                  <button
-                    type="button"
-                    className={`radio-card ${draft.sandboxMode === 'read-only' ? 'active' : ''}`}
-                    onClick={() => setDraft({ ...draft, sandboxMode: 'read-only' })}
-                  >
-                    <div className="radio-card-title">仓库只读</div>
-                    <div className="radio-card-desc">适合澄清、方案设计、代码审查与 Copilot</div>
-                  </button>
-                  <button
-                    type="button"
-                    className={`radio-card ${draft.sandboxMode === 'workspace-write' ? 'active' : ''}`}
-                    onClick={() => setDraft({ ...draft, sandboxMode: 'workspace-write' })}
-                  >
-                    <div className="radio-card-title">隔离 Worktree 可写</div>
-                    <div className="radio-card-desc">适合 SOP 编码与单测实施节点</div>
-                  </button>
-                </div>
-              </div>
-
-              <div className="field-group">
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.allowPlatformTools}
-                    onChange={(e) => setDraft({ ...draft, allowPlatformTools: e.target.checked })}
-                  />
-                  <span>允许在对话中调用 AgentPlatform 平台编排工具（创建 SOP / Agent / 需求与推进 Run）</span>
-                </label>
-              </div>
-
-              <div className="field-group">
-                <label className="field-label">系统提示词（System Prompt）</label>
-                <textarea
-                  className="textarea mono"
-                  rows={8}
-                  value={draft.systemPrompt}
-                  onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
-                  placeholder="定义该角色的思维框架、规范与技能按需调用要求及输出格式约束…"
-                />
-              </div>
-
-              {referencingStageSops.length > 0 && (
-                <div className="field-group">
-                  <label className="field-label">引用此 Agent 的阶段 SOP</label>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {referencingStageSops.map((ref) => (
-                      <button
-                        key={`${ref.stageKey}-${ref.sopKey}`}
-                        type="button"
-                        className="btn secondary xs"
-                        onClick={() => {
-                          setDrawerOpen(false)
-                          onOpenWorkflow('', ref.stageKey, ref.sopKey)
-                        }}
-                      >
-                        {ref.stageName} · {ref.sopName}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {referencingWorkflows.length > 0 && (
-                <div className="field-group">
-                  <label className="field-label">引用此 Agent 的完整交付流程</label>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                    {referencingWorkflows.map((wf) => (
-                      <button
-                        key={wf.id}
-                        type="button"
-                        className="btn secondary xs"
-                        onClick={() => {
-                          setDrawerOpen(false)
-                          onOpenWorkflow(wf.id)
-                        }}
-                      >
-                        {wf.name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="drawer-foot">
-              <button type="button" className="btn ghost" onClick={() => setDrawerOpen(false)}>
-                取消
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={saving}
-                onClick={() => void handleSave()}
-              >
-                <Check size={14} />
-                <span>{saving ? '保存中…' : '保存 Agent'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {drawerNode}
     </div>
   )
 }

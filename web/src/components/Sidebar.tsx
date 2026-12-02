@@ -3,7 +3,6 @@ import {
   BarChart3,
   BookOpen,
   Bot,
-  Check,
   ChevronsUpDown,
   FolderCog,
   GitBranch,
@@ -14,16 +13,13 @@ import {
   MessageSquare,
   Monitor,
   Moon,
-  Pin,
-  Plus,
   ScrollText,
   Search,
   SlidersHorizontal,
   Sun,
-  Trash2,
   X,
 } from 'lucide-react'
-import type { ChatSession, Project, ThemeMode, User } from '../types'
+import type { Project, ThemeMode, User } from '../types'
 import { MemberAvatar } from './MemberSelect'
 import { NotificationPopover, type NotificationPopoverProps } from './NotificationPopover'
 import type { PersonalTab } from './PersonalSettingsView'
@@ -60,13 +56,6 @@ interface Props {
   onSelectNav: (nav: NavTab) => void
   actionableTaskCount: number
   pendingKnowledgeCount: number
-  sessions: ChatSession[]
-  selectedSessionId: string
-  onSelectSession: (id: string) => void
-  onNewChat: () => void
-  onRenameSession: (id: string, title: string) => Promise<void>
-  onTogglePinSession: (s: ChatSession) => Promise<void>
-  onDeleteSession: (id: string) => Promise<void>
   onOpenCommandPalette: () => void
   theme: ThemeMode
   onChangeTheme: (theme: ThemeMode) => void
@@ -92,13 +81,6 @@ export function Sidebar({
   onSelectNav,
   actionableTaskCount,
   pendingKnowledgeCount,
-  sessions,
-  selectedSessionId,
-  onSelectSession,
-  onNewChat,
-  onRenameSession,
-  onTogglePinSession,
-  onDeleteSession,
   onOpenCommandPalette,
   theme,
   onChangeTheme,
@@ -106,29 +88,13 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: Props) {
-  const [searchOpen, setSearchOpen] = useState(false)
   const [accountOpen, setAccountOpen] = useState(false)
   const accountRoot = usePopoverDismiss(accountOpen, setAccountOpen)
-  const [sessionQuery, setSessionQuery] = useState('')
-  const [renamingId, setRenamingId] = useState<string | null>(null)
-  const [renameDraft, setRenameDraft] = useState('')
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const mobileCloseButton = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     if (mobileOpen) mobileCloseButton.current?.focus()
   }, [mobileOpen])
-
-  const filteredSessions = useMemo(() => {
-    const q = sessionQuery.trim().toLowerCase()
-    const list = q
-      ? sessions.filter((s) => s.title.toLowerCase().includes(q))
-      : sessions
-    return [...list].sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
-      return 0
-    })
-  }, [sessions, sessionQuery])
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) ?? null,
@@ -144,13 +110,6 @@ export function Sidebar({
       })),
     [projects],
   )
-
-  async function commitRename(id: string) {
-    const trimmed = renameDraft.trim()
-    setRenamingId(null)
-    if (!trimmed) return
-    await onRenameSession(id, trimmed)
-  }
 
   return (
     <aside
@@ -341,154 +300,7 @@ export function Sidebar({
         </button>
       </nav>
 
-      {/* Project Recent Conversations (flex-1 scrollable area) */}
-      <div className="sb-sessions">
-        <div className="sb-section-head">
-          <span>研发助手 · 最近对话</span>
-          <div className="sb-section-actions">
-            <button
-              type="button"
-              className={`sb-icon-btn xs ${searchOpen ? 'active' : ''}`}
-              title="搜索对话"
-              onClick={() => {
-                setSearchOpen((v) => !v)
-                setSessionQuery('')
-              }}
-            >
-              <Search size={12} />
-            </button>
-            <button
-              type="button"
-              className="sb-icon-btn xs"
-              title="新建对话"
-              onClick={() => {
-                onNewChat()
-                onCloseMobile?.()
-              }}
-            >
-              <Plus size={13} />
-            </button>
-          </div>
-        </div>
-
-        {searchOpen && (
-          <div className="sb-session-search">
-            <input
-              type="text"
-              value={sessionQuery}
-              onChange={(e) => setSessionQuery(e.target.value)}
-              placeholder="筛选对话…"
-              autoFocus
-            />
-            {sessionQuery && (
-              <button type="button" className="sb-icon-btn xs" onClick={() => setSessionQuery('')}>
-                <X size={11} />
-              </button>
-            )}
-          </div>
-        )}
-
-        <div className="sb-session-list">
-          {filteredSessions.length === 0 ? (
-            <div className="sb-empty">
-              {sessionQuery ? '无匹配对话' : '暂无对话，点右上角 + 开始'}
-            </div>
-          ) : (
-            filteredSessions.map((s) => {
-              const active = nav === 'chat' && s.id === selectedSessionId
-              const isRenaming = renamingId === s.id
-              const isConfirmingDel = confirmDeleteId === s.id
-              return (
-                <div
-                  key={s.id}
-                  className={`sb-session-row ${active ? 'active' : ''}`}
-                  onClick={() => {
-                    if (!isRenaming) {
-                      onSelectSession(s.id)
-                      onCloseMobile?.()
-                    }
-                  }}
-                  onDoubleClick={() => {
-                    setRenamingId(s.id)
-                    setRenameDraft(s.title)
-                  }}
-                >
-                  {isRenaming ? (
-                    <input
-                      className="sb-rename-input"
-                      value={renameDraft}
-                      autoFocus
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onBlur={() => void commitRename(s.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void commitRename(s.id)
-                        if (e.key === 'Escape') setRenamingId(null)
-                      }}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                  ) : (
-                    <>
-                      {s.pinned && <Pin size={11} className="sb-pin-mark" />}
-                      <span className="sb-session-title" title={s.title}>
-                        {s.title}
-                      </span>
-                      <div
-                        className={`sb-session-hover ${isConfirmingDel ? 'visible' : ''}`}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {isConfirmingDel ? (
-                          <>
-                            <button
-                              type="button"
-                              className="sb-icon-btn xs danger"
-                              title="确认删除"
-                              onClick={() => {
-                                setConfirmDeleteId(null)
-                                void onDeleteSession(s.id)
-                              }}
-                            >
-                              <Check size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              className="sb-icon-btn xs"
-                              title="取消"
-                              onClick={() => setConfirmDeleteId(null)}
-                            >
-                              <X size={11} />
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              className={`sb-icon-btn xs ${s.pinned ? 'pinned' : ''}`}
-                              title={s.pinned ? '取消置顶' : '置顶'}
-                              onClick={() => void onTogglePinSession(s)}
-                            >
-                              <Pin size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              className="sb-icon-btn xs"
-                              title="删除对话"
-                              onClick={() => setConfirmDeleteId(s.id)}
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-              )
-            })
-          )}
-        </div>
-      </div>
-
-      {/* Platform Management Entry (Project-Independent) */}
+      {/* Platform Settings Entry (Project-Independent) */}
       <div className="sb-platform-row">
         <button
           type="button"
@@ -498,16 +310,10 @@ export function Sidebar({
             onOpenPlatformSettings()
             onCloseMobile?.()
           }}
-          title="平台管理（全局模型别名 / 运行环境与 CLI / 全部项目 / 成员与权限）"
+          title="平台设置（团队基线 / 全部项目 / 成员与权限）"
         >
           <SlidersHorizontal size={14} />
-          <span className="sb-nav-label">平台管理</span>
-          {cliAvailable === false && (
-            <span
-              className="status-dot warn"
-              title="未检测到本机可用 Coding CLI，点击检查运行环境"
-            />
-          )}
+          <span className="sb-nav-label">平台设置</span>
         </button>
       </div>
 
@@ -525,6 +331,12 @@ export function Sidebar({
             <strong>{currentUser.displayName}</strong>
             <small>{currentUser.title || (currentUser.role === 'admin' ? '管理员' : '成员')}</small>
           </span>
+          {cliAvailable === false && (
+            <span
+              className="status-dot warn"
+              title="当前未检测到可用的本地 Coding CLI，点击管理个人开发机与 CLI"
+            />
+          )}
           <ChevronsUpDown size={13} />
         </button>
         {accountOpen && (
@@ -553,17 +365,6 @@ export function Sidebar({
               type="button"
               onClick={() => {
                 setAccountOpen(false)
-                onOpenPersonalSettings('preferences')
-                onCloseMobile?.()
-              }}
-            >
-              <SlidersHorizontal size={14} />
-              <span>个人偏好设置</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAccountOpen(false)
                 onOpenPersonalSettings('account')
                 onCloseMobile?.()
               }}
@@ -580,7 +381,30 @@ export function Sidebar({
               }}
             >
               <Laptop size={14} />
-              <span>我的开发机</span>
+              <span>我的开发机与 CLI</span>
+              {cliAvailable === false && <span className="status-dot warn" style={{ marginLeft: 'auto' }} />}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                onOpenPersonalSettings('aliases')
+                onCloseMobile?.()
+              }}
+            >
+              <Layers size={14} />
+              <span>模型别名映射</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                onOpenPersonalSettings('preferences')
+                onCloseMobile?.()
+              }}
+            >
+              <SlidersHorizontal size={14} />
+              <span>客户端偏好</span>
             </button>
             <hr className="menu-sep" />
             <button

@@ -436,6 +436,25 @@ func (e *Engine) UpdateAliases(cfg runtime.AliasConfig) {
 	e.mu.Unlock()
 }
 
+func (e *Engine) resolveExecMemberID(ctx context.Context, run domain.Run, task domain.Task) string {
+	if run.RunnerID != "" && e.runnerHub != nil {
+		if id := strings.TrimSpace(e.runnerHub.RunnerMemberID(run.RunnerID)); id != "" {
+			return id
+		}
+	}
+	if id := strings.TrimSpace(preferredMemberID(ctx)); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(task.CurrentAssigneeID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(task.CreatedBy)
+}
+
+func (e *Engine) loadUserAliases(ctx context.Context, memberID string) runtime.AliasConfig {
+	return runtime.LoadUserAliases(ctx, e.store.GetSetting, memberID)
+}
+
 // CreateTaskInput supports minimalist business-first task creation:
 // only ProjectID + BusinessSymptom (Title auto-derived if empty) are needed; technical parameters inherit from Project.
 type CreateTaskInput struct {
@@ -1315,12 +1334,16 @@ func (e *Engine) executeDistillLocked(ctx context.Context, run domain.Run, nodeS
 	}
 	now := time.Now().UTC()
 
+	userAliases := e.loadUserAliases(ctx, e.resolveExecMemberID(ctx, run, task))
+
 	// Resolve model BEFORE persisting running state so resolution failures still leave a visible failed attempt.
 	resolved, resolveErr := runtime.ResolveModel(runtime.ModelResolutionInput{
 		AttemptOverrideSpec:  in.ModelOverride,
 		AttemptOverrideAlias: in.ModelAlias,
 		NodeAlias:            nodeSpec.ModelAlias,
 		RunModelOverrides:    run.ModelOverrides,
+		UserDefaultAlias:     userAliases.DefaultAlias,
+		UserAliases:          userAliases.Aliases,
 		ProjectDefaultAlias:  proj.DefaultModelAlias,
 		ProjectAliases:       proj.ModelAliases,
 		Global:               e.Aliases(),

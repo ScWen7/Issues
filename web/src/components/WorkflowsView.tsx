@@ -38,6 +38,8 @@ interface Props {
   agents: Agent[]
   globalAliases: AliasConfig | null
   runtimeProviders: RuntimeProvidersResponse | null
+  scopeMode?: 'project' | 'platform'
+  embedded?: boolean
   focusFlowId?: string | null
   focusStageKey?: StageKey | null
   focusSopKey?: string | null
@@ -45,9 +47,9 @@ interface Props {
   onRefresh: () => Promise<void>
   onDirtyChange?: (dirty: boolean) => void
   onOpenAgents: () => void
-  onOpenPlatformAliases: () => void
-  onOpenProjectAliases: () => void
+  onOpenPersonalAliases: () => void
   onOpenProjectGeneral?: () => void
+  onOpenPlatformBaseline?: (stageKey?: StageKey) => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -58,6 +60,8 @@ export function WorkflowsView({
   agents,
   globalAliases,
   runtimeProviders,
+  scopeMode = 'project',
+  embedded = false,
   focusFlowId,
   focusStageKey,
   focusSopKey,
@@ -65,11 +69,12 @@ export function WorkflowsView({
   onRefresh,
   onDirtyChange,
   onOpenAgents,
-  onOpenPlatformAliases,
-  onOpenProjectAliases,
+  onOpenPersonalAliases,
   onOpenProjectGeneral,
+  onOpenPlatformBaseline,
   onNotify,
 }: Props) {
+  const isPlatformMode = scopeMode === 'platform'
   const [selectedStageKey, setSelectedStageKey] = useState<StageKey>('implement')
   const [selectedSOPKey, setSelectedSOPKey] = useState<string>('default')
   const [creatingSubSOP, setCreatingSubSOP] = useState(false)
@@ -269,7 +274,7 @@ export function WorkflowsView({
       return
     }
 
-    if (currentStageItem.isOverride) {
+    if (currentStageItem.isOverride || isPlatformMode) {
       const steps = toDraftSteps(currentStageItem.sop.steps)
       setCustomizing(true)
       setDraft({
@@ -288,6 +293,7 @@ export function WorkflowsView({
     }
     setInspectorTab('step')
   }, [
+    isPlatformMode,
     project?.id,
     project?.defaultModelAlias,
     selectedStageKey,
@@ -304,8 +310,8 @@ export function WorkflowsView({
   const isDirty = useMemo(() => {
     if (!draft || !currentStageItem) return false
     if (creatingSubSOP) return true
-    if (!activeIsServerSaved) return customizing
-    const refSOP = effectiveSOPKey === 'default' ? currentStageItem.sop : activeTemplateSOP!
+    if (!isPlatformMode && !activeIsServerSaved) return customizing
+    const refSOP = isPlatformMode || effectiveSOPKey === 'default' ? currentStageItem.sop : activeTemplateSOP!
     const saved = {
       name: refSOP.name,
       description: refSOP.description || '',
@@ -407,15 +413,15 @@ export function WorkflowsView({
         value: '',
         label: `继承默认模型（${defaultAlias}）`,
         meta: formatSpecLabel(
-          project?.modelAliases?.[defaultAlias] ?? globalAliases?.aliases?.[defaultAlias],
+          globalAliases?.aliases?.[defaultAlias] ?? project?.modelAliases?.[defaultAlias],
           providers,
         ),
       },
     ]
     for (const alias of knownAliasNames) {
-      const projSpec = project?.modelAliases?.[alias]
       const globSpec = globalAliases?.aliases?.[alias]
-      const eff = projSpec?.provider ? projSpec : globSpec
+      const projSpec = project?.modelAliases?.[alias]
+      const eff = globSpec?.provider ? globSpec : projSpec
       const ready =
         Boolean(eff?.provider) &&
         (eff!.provider === 'mock' || installedProviderSet.has(eff!.provider))
@@ -423,11 +429,11 @@ export function WorkflowsView({
         value: alias,
         label: alias,
         meta: eff?.provider ? formatSpecLabel(eff, providers) : '待配置模型',
-        description: projSpec?.provider
-          ? '使用项目配置'
-          : globSpec?.provider
-            ? '使用全局配置'
-            : '可在项目或全局模型配置中选择本机 CLI',
+        description: globSpec?.provider
+          ? '来自个人模型别名映射'
+          : projSpec?.provider
+            ? '来自历史项目配置'
+            : '可在个人设置「模型别名映射」中绑定本地 CLI',
         dot: ready ? 'ok' : 'warn',
       })
     }
@@ -567,7 +573,7 @@ export function WorkflowsView({
 
   const handleSaveSOP = useCallback(
     async (navAfter?: PendingNav | null) => {
-      if (!project || !draft || selectedStageKey === 'accept' || saving) return
+      if ((!isPlatformMode && !project) || !draft || selectedStageKey === 'accept' || saving) return
       setAttemptedSave(true)
       setSaveError('')
       setDialogError('')
@@ -608,19 +614,30 @@ export function WorkflowsView({
           targetRepo: draft.targetRepo.trim() || undefined,
           steps: cleanSteps,
         }
-        if (selectedStageKey === 'implement' && targetKey !== 'default') {
-          await api.updateProjectSubSOP(project.id, selectedStageKey, targetKey, body)
-          if (!navAfter) {
-            setCreatingSubSOP(false)
-            setSelectedSOPKey(targetKey)
-            setNewSubSOPKey('')
-          }
+        if (isPlatformMode) {
+          await api.updatePlatformStageSOP(selectedStageKey, {
+            name: body.name,
+            description: body.description,
+            steps: cleanSteps,
+          })
+          clearUndoToast()
+          await onRefresh()
+          onNotify(`已保存平台默认「${currentStageName}」SOP`)
         } else {
-          await api.updateProjectStageSOP(project.id, selectedStageKey, body)
+          if (selectedStageKey === 'implement' && targetKey !== 'default') {
+            await api.updateProjectSubSOP(project!.id, selectedStageKey, targetKey, body)
+            if (!navAfter) {
+              setCreatingSubSOP(false)
+              setSelectedSOPKey(targetKey)
+              setNewSubSOPKey('')
+            }
+          } else {
+            await api.updateProjectStageSOP(project!.id, selectedStageKey, body)
+          }
+          clearUndoToast()
+          await onRefresh()
+          onNotify(`已保存「${body.name}」`)
         }
-        clearUndoToast()
-        await onRefresh()
-        onNotify(`已保存「${body.name}」`)
         setPendingNav(null)
         setAttemptedSave(false)
         if (navAfter) {
@@ -638,6 +655,7 @@ export function WorkflowsView({
       }
     },
     [
+      isPlatformMode,
       project,
       draft,
       selectedStageKey,
@@ -837,7 +855,7 @@ export function WorkflowsView({
     return matched?.name || pendingNav.sopKey
   }, [pendingNav, implementTemplates])
 
-  if (!project) {
+  if (!isPlatformMode && !project) {
     return (
       <div className="page-shell">
         <div className="empty-state">请先在左侧选择或注册一个项目</div>
@@ -846,27 +864,29 @@ export function WorkflowsView({
   }
 
   return (
-    <div className="wf-page">
+    <div className={embedded ? 'wf-page platform-sop-embed' : 'wf-page'}>
       {/* Compact Page Header */}
-      <header className="wf-header">
-        <div className="wf-header-left">
-          <h1 className="wf-header-title">阶段 SOP</h1>
-          <span
-            className="wf-header-sub"
-            title="所有任务固定按「需求澄清 → 技术方案 → 开发实现 → 人工验收」四阶段交付"
-          >
-            按四阶段编排步骤、命令门禁与异构审查
-          </span>
-        </div>
-        <div className="wf-header-right">
-          <span className="wf-header-meta">
-            {project.name}
-            {selectedFlow
-              ? ` · 验收后自动沉淀：${selectedFlow.distillAfterAccept ? '已开启' : '未开启'}`
-              : ''}
-          </span>
-        </div>
-      </header>
+      {!embedded && (
+        <header className="wf-header">
+          <div className="wf-header-left">
+            <h1 className="wf-header-title">阶段 SOP</h1>
+            <span
+              className="wf-header-sub"
+              title="所有任务固定按「需求澄清 → 技术方案 → 开发实现 → 人工验收」四阶段交付"
+            >
+              按四阶段编排步骤、命令门禁与异构审查
+            </span>
+          </div>
+          <div className="wf-header-right">
+            <span className="wf-header-meta">
+              {project ? project.name : '平台默认基线'}
+              {selectedFlow
+                ? ` · 验收后自动沉淀：${selectedFlow.distillAfterAccept ? '已开启' : '未开启'}`
+                : ''}
+            </span>
+          </div>
+        </header>
+      )}
 
       {/* Fixed 4-Stage Horizontal Stepper */}
       <StageStepper
@@ -876,7 +896,7 @@ export function WorkflowsView({
       />
 
       {/* Implement Stage Template Catalog Strip */}
-      {selectedStageKey === 'implement' && (
+      {!isPlatformMode && project && selectedStageKey === 'implement' && (
         <TemplateStrip
           project={project}
           templates={implementTemplates}
@@ -893,6 +913,7 @@ export function WorkflowsView({
       <div className="wf-workspace">
         <FlowCanvas
           project={project}
+          scopeMode={scopeMode}
           selectedStageKey={selectedStageKey}
           currentStageName={currentStageName}
           currentStageItem={currentStageItem}
@@ -937,6 +958,7 @@ export function WorkflowsView({
           onMoveStep={moveStep}
           onRemoveStep={removeStep}
           onUndoDelete={handleUndoDelete}
+          onOpenPlatformBaseline={onOpenPlatformBaseline}
         />
 
         {inspectorOpenNarrow && (
@@ -949,6 +971,7 @@ export function WorkflowsView({
 
         <InspectorPanel
           project={project}
+          scopeMode={scopeMode}
           selectedFlow={selectedFlow}
           selectedStageKey={selectedStageKey}
           currentStageName={currentStageName}
@@ -998,8 +1021,7 @@ export function WorkflowsView({
           onSetConfirmReset={setConfirmReset}
           onConfirmResetDefault={() => void handleConfirmResetDefault()}
           onOpenAgents={onOpenAgents}
-          onOpenProjectAliases={onOpenProjectAliases}
-          onOpenPlatformAliases={onOpenPlatformAliases}
+          onOpenPersonalAliases={onOpenPersonalAliases}
         />
       </div>
 

@@ -865,7 +865,7 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 	run := inv.Run
 	act := inv.Activation
 
-	resolved, boundAgent, err := s.resolveStepModel(ctx, proj, run, step, opts.ModelOverride, opts.ModelAlias)
+	resolved, boundAgent, err := s.resolveStepModel(ctx, proj, task, run, step, opts.ModelOverride, opts.ModelAlias)
 	if err != nil {
 		return domain.NodeAttempt{}, nil, err
 	}
@@ -1213,18 +1213,22 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 func (s *DefaultSOPExecutor) resolveStepModel(
 	ctx context.Context,
 	proj domain.Project,
+	task domain.Task,
 	run domain.Run,
 	step domain.StepSpec,
 	overrideSpec *domain.ModelSpec,
 	overrideAlias string,
 ) (runtime.ResolvedModel, *domain.Agent, error) {
 	e := s.engine
+	userAliases := e.loadUserAliases(ctx, e.resolveExecMemberID(ctx, run, task))
 	if overrideSpec != nil || strings.TrimSpace(overrideAlias) != "" {
 		res, err := runtime.ResolveModel(runtime.ModelResolutionInput{
 			AttemptOverrideSpec:  overrideSpec,
 			AttemptOverrideAlias: overrideAlias,
 			NodeAlias:            step.ModelAlias,
 			RunModelOverrides:    run.ModelOverrides,
+			UserDefaultAlias:     userAliases.DefaultAlias,
+			UserAliases:          userAliases.Aliases,
 			ProjectDefaultAlias:  proj.DefaultModelAlias,
 			ProjectAliases:       proj.ModelAliases,
 			Global:               e.Aliases(),
@@ -1243,6 +1247,8 @@ func (s *DefaultSOPExecutor) resolveStepModel(
 			res, resErr := runtime.ResolveModel(runtime.ModelResolutionInput{
 				NodeAlias:           alias,
 				RunModelOverrides:   run.ModelOverrides,
+				UserDefaultAlias:    userAliases.DefaultAlias,
+				UserAliases:         userAliases.Aliases,
 				ProjectDefaultAlias: proj.DefaultModelAlias,
 				ProjectAliases:      proj.ModelAliases,
 				Global:              e.Aliases(),
@@ -1276,6 +1282,8 @@ func (s *DefaultSOPExecutor) resolveStepModel(
 	res, err := runtime.ResolveModel(runtime.ModelResolutionInput{
 		NodeAlias:           step.ModelAlias,
 		RunModelOverrides:   run.ModelOverrides,
+		UserDefaultAlias:    userAliases.DefaultAlias,
+		UserAliases:         userAliases.Aliases,
 		ProjectDefaultAlias: proj.DefaultModelAlias,
 		ProjectAliases:      proj.ModelAliases,
 		Global:              e.Aliases(),

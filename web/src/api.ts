@@ -153,6 +153,9 @@ export const api = {
   getAliases: () => req<AliasConfig>('/api/aliases'),
   updateAliases: (body: AliasConfig) =>
     req<AliasConfig>('/api/aliases', { method: 'PUT', body: JSON.stringify(body) }),
+  getMyAliases: () => req<AliasConfig>('/api/me/aliases'),
+  updateMyAliases: (body: AliasConfig) =>
+    req<AliasConfig>('/api/me/aliases', { method: 'PUT', body: JSON.stringify(body) }),
   listProjectFiles: (projectId: string, q: string, limit = 25) =>
     req<{ files: string[] }>(
       `/api/projects/${encodeURIComponent(projectId)}/files?q=${encodeURIComponent(q)}&limit=${limit}`,
@@ -242,6 +245,8 @@ export const api = {
       `/api/projects/${encodeURIComponent(projectId)}/stage-sops/${encodeURIComponent(stageKey)}/${encodeURIComponent(sopKey)}`,
       { method: 'DELETE' },
     ),
+  listPlatformStageSOPs: () =>
+    req<{ stageSops: ProjectStageSOPItem[] }>('/api/stage-sops'),
   updatePlatformStageSOP: (
     stageKey: StageKey,
     body: { name: string; description?: string; steps: StepSpec[] },

@@ -13,8 +13,12 @@ import {
   GitBranch,
   Layers,
   Loader2,
+  PanelLeft,
+  PanelLeftClose,
+  Pin,
   Plus,
   RefreshCw,
+  Search,
   Square,
   Terminal,
   Trash2,
@@ -49,12 +53,17 @@ interface Props {
   defaultProvider: string
   defaultModel: string
   defaultThinkingLevel: string
+  sessions?: ChatSession[]
   selectedSessionId: string
   onSelectSession: (id: string) => void
+  onNewChat?: () => void
+  onRenameSession?: (id: string, title: string) => Promise<void>
+  onTogglePinSession?: (s: ChatSession) => Promise<void>
+  onDeleteSession?: (id: string) => Promise<void>
   onSessionMutated: () => Promise<void>
   onOpenTask: (taskId: string) => void
-  onOpenPlatformSettings: () => void
-  onOpenPersonalSettings?: () => void
+  onOpenPersonalRuntime: () => void
+  onChangeDefaultCli?: (provider: string, model: string, thinkingLevel?: string) => void
   onNavigateLink: (linkTarget: string) => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
@@ -269,12 +278,17 @@ export function ChatView({
   defaultProvider,
   defaultModel,
   defaultThinkingLevel,
+  sessions = [],
   selectedSessionId,
   onSelectSession,
+  onNewChat,
+  onRenameSession,
+  onTogglePinSession,
+  onDeleteSession,
   onSessionMutated,
   onOpenTask,
-  onOpenPlatformSettings,
-  onOpenPersonalSettings,
+  onOpenPersonalRuntime,
+  onChangeDefaultCli,
   onNavigateLink,
   onNotify,
 }: Props) {
@@ -294,6 +308,68 @@ export function ChatView({
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const [showScrollBottom, setShowScrollBottom] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
+
+  // Collapsible conversation history rail
+  const [historyOpen, setHistoryOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true
+    if (window.innerWidth <= 1080) return false
+    return window.localStorage.getItem('ap.chat.historyOpen') !== '0'
+  })
+  const [sessionQuery, setSessionQuery] = useState('')
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
+
+  function toggleHistory(next: boolean) {
+    setHistoryOpen(next)
+    if (typeof window !== 'undefined' && window.innerWidth > 1080) {
+      window.localStorage.setItem('ap.chat.historyOpen', next ? '1' : '0')
+    }
+  }
+
+  function closeHistoryIfNarrow() {
+    if (typeof window !== 'undefined' && window.innerWidth <= 1080) {
+      setHistoryOpen(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!historyOpen || typeof window === 'undefined') return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && window.innerWidth <= 1080) {
+        setHistoryOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [historyOpen])
+
+  const filteredSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase()
+    const list = q ? sessions.filter((s) => s.title.toLowerCase().includes(q)) : sessions
+    return [...list].sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+      return 0
+    })
+  }, [sessions, sessionQuery])
+
+  async function commitRename(id: string) {
+    const trimmed = renameDraft.trim()
+    setRenamingId(null)
+    if (!trimmed || !onRenameSession) return
+    await onRenameSession(id, trimmed)
+  }
+
+  function handleNewChatClick() {
+    if (onNewChat) onNewChat()
+    else onSelectSession('')
+    closeHistoryIfNarrow()
+  }
+
+  function handleSelectHistorySession(id: string) {
+    onSelectSession(id)
+    closeHistoryIfNarrow()
+  }
 
   // @file & /command composer popups
   const [fileQuery, setFileQuery] = useState<string | null>(null)
@@ -541,6 +617,22 @@ export function ChatView({
     () => buildThinkingOptions(providersList, activeProviderId, selectedModel, selectedThinkingLevel),
     [providersList, activeProviderId, selectedModel, selectedThinkingLevel],
   )
+  const isCurrentDefault =
+    activeProviderId === defaultProvider &&
+    selectedModel === defaultModel &&
+    selectedThinkingLevel === defaultThinkingLevel
+  const defaultFooterActions =
+    onChangeDefaultCli && activeProviderId && !isCurrentDefault
+      ? [
+          {
+            label: '设为新对话默认模型',
+            onClick: () => {
+              onChangeDefaultCli(activeProviderId, selectedModel, selectedThinkingLevel)
+              onNotify('已将当前 CLI 与模型设为新对话默认')
+            },
+          },
+        ]
+      : []
 
   // Reset repo focus when switching projects
   useEffect(() => {
@@ -797,46 +889,231 @@ export function ChatView({
   const selectedCliAvailable = Boolean(currentProviderObj?.available) && cliToolOptions.length > 0
 
   return (
-    <div className="copilot-page">
-      {/* Minimalist 48px Header */}
-      <header className="copilot-header">
-        <div className="copilot-header-left">
-          {project && (
-            <>
-              <span className="copilot-project-crumb">{project.name}</span>
-              <span className="copilot-crumb-sep" aria-hidden="true">/</span>
-            </>
-          )}
-          <span className="copilot-title">{session?.title || '新对话'}</span>
-        </div>
-        <div className="copilot-header-actions">
-          {session?.promotedTaskId ? (
+    <div className="copilot-shell">
+      {historyOpen && (
+        <div
+          className="copilot-history-backdrop"
+          aria-hidden="true"
+          onClick={() => toggleHistory(false)}
+        />
+      )}
+
+      <aside
+        className={`copilot-history ${historyOpen ? 'open' : 'collapsed'}`}
+        aria-label="研发助手历史对话"
+      >
+        <div className="copilot-history-head">
+          <span className="copilot-history-title">最近对话</span>
+          <div className="copilot-history-actions">
             <button
               type="button"
-              className="btn secondary sm"
-              onClick={() => onOpenTask(session.promotedTaskId!)}
+              className="sb-icon-btn xs"
+              title="新建对话"
+              aria-label="新建对话"
+              onClick={handleNewChatClick}
             >
-              <span>查看关联任务</span>
-              <ArrowUpRight size={13} />
+              <Plus size={14} />
             </button>
+            <button
+              type="button"
+              className="sb-icon-btn xs"
+              title="收起对话列表"
+              aria-label="收起对话列表"
+              onClick={() => toggleHistory(false)}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+          </div>
+        </div>
+
+        {sessions.length > 0 && (
+          <div className="copilot-history-search">
+            <Search size={12} />
+            <input
+              type="text"
+              value={sessionQuery}
+              onChange={(e) => setSessionQuery(e.target.value)}
+              placeholder="筛选对话…"
+              aria-label="筛选对话"
+            />
+            {sessionQuery && (
+              <button
+                type="button"
+                className="sb-icon-btn xs"
+                aria-label="清空筛选"
+                onClick={() => setSessionQuery('')}
+              >
+                <X size={11} />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="copilot-history-list">
+          {filteredSessions.length === 0 ? (
+            <div className="copilot-history-empty">
+              {sessionQuery ? '无匹配对话' : '暂无历史对话'}
+            </div>
           ) : (
-            messages.length > 0 && (
+            filteredSessions.map((s) => {
+              const active = s.id === selectedSessionId
+              const isRenaming = renamingId === s.id
+              const isConfirmingDel = confirmDeleteId === s.id
+              return (
+                <div
+                  key={s.id}
+                  className={`copilot-history-row ${active ? 'active' : ''}`}
+                  onClick={() => {
+                    if (!isRenaming) handleSelectHistorySession(s.id)
+                  }}
+                  onDoubleClick={() => {
+                    if (!onRenameSession) return
+                    setRenamingId(s.id)
+                    setRenameDraft(s.title)
+                  }}
+                >
+                  {isRenaming ? (
+                    <input
+                      className="copilot-rename-input"
+                      value={renameDraft}
+                      autoFocus
+                      onChange={(e) => setRenameDraft(e.target.value)}
+                      onBlur={() => void commitRename(s.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void commitRename(s.id)
+                        if (e.key === 'Escape') setRenamingId(null)
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                  ) : (
+                    <>
+                      {s.pinned && <Pin size={11} className="copilot-pin-mark" />}
+                      <span className="copilot-history-title-text" title={s.title}>
+                        {s.title}
+                      </span>
+                      {(onTogglePinSession || onDeleteSession) && (
+                        <div
+                          className={`copilot-history-hover ${isConfirmingDel ? 'visible' : ''}`}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {isConfirmingDel ? (
+                            <>
+                              <button
+                                type="button"
+                                className="sb-icon-btn xs danger"
+                                title="确认删除"
+                                onClick={() => {
+                                  setConfirmDeleteId(null)
+                                  if (onDeleteSession) void onDeleteSession(s.id)
+                                }}
+                              >
+                                <Check size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="sb-icon-btn xs"
+                                title="取消"
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                <X size={11} />
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {onTogglePinSession && (
+                                <button
+                                  type="button"
+                                  className={`sb-icon-btn xs ${s.pinned ? 'pinned' : ''}`}
+                                  title={s.pinned ? '取消置顶' : '置顶'}
+                                  onClick={() => void onTogglePinSession(s)}
+                                >
+                                  <Pin size={11} />
+                                </button>
+                              )}
+                              {onDeleteSession && (
+                                <button
+                                  type="button"
+                                  className="sb-icon-btn xs"
+                                  title="删除对话"
+                                  onClick={() => setConfirmDeleteId(s.id)}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )
+            })
+          )}
+        </div>
+      </aside>
+
+      <div className="copilot-page">
+        {/* Minimalist 48px Header */}
+        <header className="copilot-header">
+          <div className="copilot-header-left">
+            {!historyOpen && (
+              <button
+                type="button"
+                className="sb-icon-btn"
+                title="展开对话列表"
+                aria-label="展开对话列表"
+                onClick={() => toggleHistory(true)}
+              >
+                <PanelLeft size={16} />
+              </button>
+            )}
+            {project && (
+              <>
+                <span className="copilot-project-crumb">{project.name}</span>
+                <span className="copilot-crumb-sep" aria-hidden="true">/</span>
+              </>
+            )}
+            <span className="copilot-title">{session?.title || '新对话'}</span>
+          </div>
+          <div className="copilot-header-actions">
+            {!historyOpen && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={handleNewChatClick}
+              >
+                <Plus size={13} />
+                <span>新对话</span>
+              </button>
+            )}
+            {session?.promotedTaskId ? (
               <button
                 type="button"
                 className="btn secondary sm"
-                onClick={() => {
-                  setPromoteTitle(session?.title || '')
-                  setPromoteWfId(project?.defaultWorkflowId || workflows[0]?.id || '')
-                  setPromoteOpen(true)
-                }}
+                onClick={() => onOpenTask(session.promotedTaskId!)}
               >
-                <Layers size={13} />
-                <span>转为 SOP 需求</span>
+                <span>查看关联任务</span>
+                <ArrowUpRight size={13} />
               </button>
-            )
-          )}
-        </div>
-      </header>
+            ) : (
+              messages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn secondary sm"
+                  onClick={() => {
+                    setPromoteTitle(session?.title || '')
+                    setPromoteWfId(project?.defaultWorkflowId || workflows[0]?.id || '')
+                    setPromoteOpen(true)
+                  }}
+                >
+                  <Layers size={13} />
+                  <span>转为 SOP 需求</span>
+                </button>
+              )
+            )}
+          </div>
+        </header>
 
       {/* Main Message Stream or LoopForge-style Centered Welcome */}
       <div ref={scrollRef} className="copilot-scroll" onScroll={handleScroll}>
@@ -1153,10 +1430,8 @@ export function ChatView({
                   triggerDot={providersList.length > 0 && !selectedCliAvailable ? 'warn' : undefined}
                   placeholder="选择本机 CLI"
                   footerActions={[
-                    ...(onOpenPersonalSettings
-                      ? [{ label: '设置默认对话模型（个人设置）', onClick: onOpenPersonalSettings }]
-                      : []),
-                    { label: '检查本机 CLI（平台管理）', onClick: onOpenPlatformSettings },
+                    ...defaultFooterActions,
+                    { label: '管理我的开发机与本地 CLI（个人设置）', onClick: onOpenPersonalRuntime },
                   ]}
                 />
 
@@ -1172,6 +1447,7 @@ export function ChatView({
                   searchPlaceholder="筛选模型…"
                   icon={<Cpu size={13} />}
                   placeholder="CLI 默认模型"
+                  footerActions={defaultFooterActions.length > 0 ? defaultFooterActions : undefined}
                 />
 
                 {/* 3. Runtime-native Thinking / Reasoning Effort Level */}
@@ -1265,6 +1541,7 @@ export function ChatView({
           </div>
         </div>
       )}
+      </div>
     </div>
   )
 }

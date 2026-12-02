@@ -124,7 +124,8 @@ interface Props {
   disclosure: RunnerTokenCreateResponse | null
   disclosureCreatedAt: number | null
   onDisclosureChange: (next: RunnerTokenCreateResponse | null) => void
-  onOpenPlatformRuntime: () => void
+  onOpenPlatformRuntime?: () => void
+  onRunnersRefreshed?: () => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -133,7 +134,7 @@ export function MyRunnersPanel({
   disclosure,
   disclosureCreatedAt,
   onDisclosureChange,
-  onOpenPlatformRuntime,
+  onRunnersRefreshed,
   onNotify,
 }: Props) {
   const [tokens, setTokens] = useState<RunnerTokenInfo[] | null>(null)
@@ -177,18 +178,33 @@ export function MyRunnersPanel({
     }
   }, [])
 
-  const loadRunners = useCallback(async (showSpinner = false) => {
-    if (showSpinner) setRefreshingRunners(true)
-    try {
-      const res = await api.listRunners()
-      setRunners(res.runners ?? [])
-      setRunnersError('')
-    } catch (err) {
-      setRunnersError(err instanceof Error ? err.message : String(err))
-    } finally {
-      if (showSpinner) setRefreshingRunners(false)
-    }
-  }, [])
+  const lastMyRunnerCountRef = useRef<number | null>(null)
+
+  const loadRunners = useCallback(
+    async (showSpinner = false) => {
+      if (showSpinner) setRefreshingRunners(true)
+      try {
+        const res = await api.listRunners()
+        const nextRunners = res.runners ?? []
+        setRunners(nextRunners)
+        setRunnersError('')
+        const myOnlineCount = nextRunners.filter(
+          (r) => r.memberId === currentUser.id && isRunnerHealthy(r),
+        ).length
+        const countChanged =
+          lastMyRunnerCountRef.current !== null && lastMyRunnerCountRef.current !== myOnlineCount
+        lastMyRunnerCountRef.current = myOnlineCount
+        if (showSpinner || countChanged) {
+          onRunnersRefreshed?.()
+        }
+      } catch (err) {
+        setRunnersError(err instanceof Error ? err.message : String(err))
+      } finally {
+        if (showSpinner) setRefreshingRunners(false)
+      }
+    },
+    [currentUser.id, onRunnersRefreshed],
+  )
 
   useEffect(() => {
     void loadTokens()
@@ -577,9 +593,6 @@ export function MyRunnersPanel({
             >
               <RefreshCw size={12} className={refreshingRunners ? 'spin' : ''} />
               <span>刷新</span>
-            </button>
-            <button type="button" className="link-btn" style={{ fontSize: 12 }} onClick={onOpenPlatformRuntime}>
-              查看团队全部执行机 →
             </button>
           </div>
         </div>

@@ -446,3 +446,31 @@ func TestRemoteGitWorkspaceAndBoundaries(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestMemberProviderProbe(t *testing.T) {
+	h, s := center(t)
+	startClient(t, s, Client{
+		Hello: HelloRequest{
+			RunnerID: "probe-1", Hostname: "alice-mac", Providers: []string{"codex"},
+			ProviderDetails: []runtime.ProviderHealth{{Provider: "codex", Available: true, Executable: true, BinaryPath: "/alice/codex"}},
+		},
+		ProbeProvidersFunc: func(context.Context) []runtime.ProviderHealth {
+			return []runtime.ProviderHealth{
+				{Provider: "codex", Available: true, Executable: true, BinaryPath: "/alice/codex"},
+				{Provider: "claude", Available: true, Executable: true, Models: []runtime.ProviderModelOption{{ID: "claude-sonnet-5"}}},
+			}
+		},
+	})
+	waitOnline(t, h, "probe-1")
+	if got := h.RunnerMemberID("probe-1"); got != "alice" {
+		t.Fatalf("RunnerMemberID=%q", got)
+	}
+	init, hosts, ok := h.ProvidersForMember("alice")
+	if !ok || len(init) != 1 || init[0].Provider != "codex" || !slices.Equal(hosts, []string{"alice-mac"}) {
+		t.Fatalf("initial providers=%+v hosts=%v ok=%v", init, hosts, ok)
+	}
+	refreshed, _, ok := h.RefreshProvidersForMember(t.Context(), "alice")
+	if !ok || len(refreshed) != 2 || refreshed[1].Provider != "claude" || len(refreshed[1].Models) != 1 {
+		t.Fatalf("refreshed providers=%+v ok=%v", refreshed, ok)
+	}
+}

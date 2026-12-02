@@ -67,8 +67,10 @@ type AliasOption struct {
 
 // RuntimeProvidersResponse powers the dynamic CLI/model picker and local CLI health panel.
 type RuntimeProvidersResponse struct {
-	Providers []ProviderHealth `json:"providers"`
-	Aliases   []AliasOption    `json:"aliases"`
+	Providers       []ProviderHealth `json:"providers"`
+	Aliases         []AliasOption    `json:"aliases"`
+	Source          string           `json:"source,omitempty"`
+	RunnerHostnames []string         `json:"runnerHostnames,omitempty"`
 }
 
 type cachedProviderEntry struct {
@@ -319,6 +321,18 @@ func ProbeLocalProvidersWithOptions(
 		httpProvider.Hint = "设置 AGENTPLATFORM_LLM_BASE_URL 后可用"
 	}
 	providers = append(slices.Clip(providers), httpProvider)
+	return BuildRuntimeProvidersResponse(providers, global, projectAliases, "local", nil)
+}
+
+// BuildRuntimeProvidersResponse combines scanned provider health with mapped alias options.
+// primary takes precedence over fallbackAliases when computing each alias's local availability.
+func BuildRuntimeProvidersResponse(
+	providers []ProviderHealth,
+	primary AliasConfig,
+	fallbackAliases map[string]domain.ModelSpec,
+	source string,
+	runnerHostnames []string,
+) RuntimeProvidersResponse {
 	availMap := make(map[string]bool, len(providers)+1)
 	for _, p := range providers {
 		availMap[p.Provider] = p.Available && p.Executable
@@ -326,10 +340,12 @@ func ProbeLocalProvidersWithOptions(
 	availMap["mock"] = true
 
 	merged := make(map[string]domain.ModelSpec)
-	for k, v := range global.Aliases {
-		merged[k] = v
+	for k, v := range fallbackAliases {
+		if v.Provider != "" {
+			merged[k] = v
+		}
 	}
-	for k, v := range projectAliases {
+	for k, v := range primary.Aliases {
 		if v.Provider != "" {
 			merged[k] = v
 		}
@@ -364,8 +380,10 @@ func ProbeLocalProvidersWithOptions(
 	}
 
 	return RuntimeProvidersResponse{
-		Providers: providers,
-		Aliases:   aliases,
+		Providers:       providers,
+		Aliases:         aliases,
+		Source:          source,
+		RunnerHostnames: runnerHostnames,
 	}
 }
 

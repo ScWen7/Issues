@@ -36,7 +36,8 @@ import {
 } from './types'
 
 interface Props {
-  project: Project
+  project: Project | null
+  scopeMode?: 'project' | 'platform'
   selectedFlow?: DeliveryFlow
   selectedStageKey: StageKey
   currentStageName: string
@@ -76,12 +77,12 @@ interface Props {
   onSetConfirmReset: (open: boolean) => void
   onConfirmResetDefault: () => void
   onOpenAgents: () => void
-  onOpenProjectAliases: () => void
-  onOpenPlatformAliases: () => void
+  onOpenPersonalAliases: () => void
 }
 
 export function InspectorPanel({
   project,
+  scopeMode = 'project',
   selectedFlow,
   selectedStageKey,
   currentStageName,
@@ -121,8 +122,7 @@ export function InspectorPanel({
   onSetConfirmReset,
   onConfirmResetDefault,
   onOpenAgents,
-  onOpenProjectAliases,
-  onOpenPlatformAliases,
+  onOpenPersonalAliases,
 }: Props) {
   const [customAliasMode, setCustomAliasMode] = useState(false)
   const [customAliasInput, setCustomAliasInput] = useState('')
@@ -151,9 +151,11 @@ export function InspectorPanel({
   }, [readonlySteps, selectedStepUid])
   const readonlyStep = readonlySteps[readonlyIndex]
 
+  const isPlatformMode = scopeMode === 'platform'
+
   const repoOptions = useMemo<PopoverOption[]>(() => {
     const opts: PopoverOption[] = [{ value: '', label: '不限定仓库' }]
-    for (const r of project.repos ?? []) {
+    for (const r of project?.repos ?? []) {
       opts.push({
         value: r.name,
         label: r.name,
@@ -161,7 +163,7 @@ export function InspectorPanel({
       })
     }
     return opts
-  }, [project.repos])
+  }, [project?.repos])
 
   const activeStepErr = activeDraftStep ? validation.stepErrors[activeDraftStep._uid] : undefined
 
@@ -694,7 +696,7 @@ export function InspectorPanel({
 
                     {!activeDraftStep.agentId && (
                       <div className="sop-field-hint">
-                        团队共用 fast 等模型别名，各自选择本机 CLI 和模型。
+                        SOP 仅指定模型别名；执行时按开发者本机「个人设置 → 模型别名映射」解析为实际 CLI 与模型。
                       </div>
                     )}
 
@@ -705,13 +707,8 @@ export function InspectorPanel({
                         <ArrowUpRight size={10} />
                       </button>
                       <span className="muted-3">·</span>
-                      <button type="button" className="link-btn" onClick={onOpenProjectAliases}>
-                        <span>项目模型配置</span>
-                        <ArrowUpRight size={10} />
-                      </button>
-                      <span className="muted-3">·</span>
-                      <button type="button" className="link-btn" onClick={onOpenPlatformAliases}>
-                        <span>全局模型配置</span>
+                      <button type="button" className="link-btn" onClick={onOpenPersonalAliases}>
+                        <span>配置我的模型映射</span>
                         <ArrowUpRight size={10} />
                       </button>
                     </div>
@@ -853,11 +850,11 @@ export function InspectorPanel({
                     className="input"
                     value={draft.name}
                     onChange={(e) => onUpdateDraft({ name: e.target.value })}
-                    placeholder={`例如：${project.name} ${currentStageName} SOP`}
+                    placeholder={`例如：${project?.name || '平台默认'} ${currentStageName} SOP`}
                   />
                 </div>
 
-                {selectedStageKey === 'implement' && !isFinalGate && (
+                {!isPlatformMode && selectedStageKey === 'implement' && !isFinalGate && (
                   <div className="field-group" style={{ marginBottom: 0 }}>
                     <label className="field-label" htmlFor="sop-meta-when-input">
                       适用场景
@@ -876,9 +873,10 @@ export function InspectorPanel({
                   </div>
                 )}
 
-                {selectedStageKey === 'implement' &&
+                {!isPlatformMode &&
+                  selectedStageKey === 'implement' &&
                   !isFinalGate &&
-                  (project.repos?.length ?? 0) > 0 && (
+                  (project?.repos?.length ?? 0) > 0 && (
                     <div className="field-group" style={{ marginBottom: 0 }}>
                       <label className="field-label">绑定目标仓库</label>
                       <PopoverSelect
@@ -905,7 +903,7 @@ export function InspectorPanel({
                   />
                 </div>
 
-                {activeIsServerSaved && !creatingSubSOP && (
+                {!isPlatformMode && activeIsServerSaved && !creatingSubSOP && (
                   <div className="sop-danger-zone">
                     <div className="sop-danger-zone-label">
                       {effectiveSOPKey === 'default' ? '恢复平台默认' : '删除模板'}

@@ -463,3 +463,26 @@ func TestSplitHarnessRuleSections(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveModelUserPriority(t *testing.T) {
+	in := runtime.ModelResolutionInput{
+		NodeAlias:           "implementer",
+		RunModelOverrides:   map[string]domain.ModelSpec{"fast": {Provider: "opencode", Model: "run-fast"}},
+		UserAliases:         map[string]domain.ModelSpec{"implementer": {Provider: "claude", Model: "user-sonnet"}},
+		ProjectDefaultAlias: "fast",
+		ProjectAliases:      map[string]domain.ModelSpec{"implementer": {Provider: "codex", Model: "proj-codex"}, "reviewer": {Provider: "codex", Model: "proj-rev"}},
+		Global:              runtime.AliasConfig{DefaultAlias: "implementer", Aliases: map[string]domain.ModelSpec{"implementer": {Provider: "codebuddy", Model: "glob"}}},
+	}
+	got, err := runtime.ResolveModel(in)
+	if err != nil || got.Spec.Provider != "claude" || got.Spec.Model != "user-sonnet" {
+		t.Fatalf("expected user alias override, got %+v (%v)", got, err)
+	}
+	in.NodeAlias = "reviewer"
+	if got, err = runtime.ResolveModel(in); err != nil || got.Spec.Model != "proj-rev" {
+		t.Fatalf("expected project fallback, got %+v (%v)", got, err)
+	}
+	in.NodeAlias = "fast"
+	if got, err = runtime.ResolveModel(in); err != nil || got.Spec.Provider != "opencode" {
+		t.Fatalf("expected run override highest priority, got %+v (%v)", got, err)
+	}
+}

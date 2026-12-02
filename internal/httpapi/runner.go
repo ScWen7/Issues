@@ -3,6 +3,7 @@ package httpapi
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
@@ -74,14 +75,23 @@ func (s *Server) handleListRunners(w http.ResponseWriter, r *http.Request) {
 	}
 	if u := currentUserFromContext(r.Context()); u != nil {
 		for i, summary := range items {
-			if summary.MemberID == u.ID || len(summary.Repos) == 0 {
+			if summary.MemberID == u.ID {
 				continue
 			}
-			repos := make(map[string]string, len(summary.Repos))
-			for key := range summary.Repos {
-				repos[key] = ""
+			if len(summary.Repos) > 0 {
+				repos := make(map[string]string, len(summary.Repos))
+				for key := range summary.Repos {
+					repos[key] = ""
+				}
+				items[i].Repos = repos
 			}
-			items[i].Repos = repos
+			if len(summary.ProviderDetails) > 0 {
+				details := slices.Clone(summary.ProviderDetails)
+				for j := range details {
+					details[j].BinaryPath = ""
+				}
+				items[i].ProviderDetails = details
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string][]runner.RunnerSummary{"runners": items})

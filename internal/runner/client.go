@@ -19,13 +19,14 @@ import (
 )
 
 type Client struct {
-	Server      string
-	Token       string
-	Hello       HelloRequest
-	AllowProxy  bool
-	Workspace   LocalWorkspace
-	Executor    runtime.AgentExecutor
-	resultLimit int
+	Server             string
+	Token              string
+	Hello              HelloRequest
+	AllowProxy         bool
+	Workspace          LocalWorkspace
+	Executor           runtime.AgentExecutor
+	ProbeProvidersFunc func(context.Context) []runtime.ProviderHealth
+	resultLimit        int
 }
 
 type clientSession struct {
@@ -283,6 +284,12 @@ func (s *clientSession) dispatch(parent context.Context, stop context.CancelCaus
 			err = ctx.Err()
 		} else if call.Kind == CallExecute {
 			value, err = s.execute(ctx, cancel, path, call.Payload)
+		} else if call.Kind == CallProbeProviders {
+			if s.ProbeProvidersFunc != nil {
+				value = s.ProbeProvidersFunc(ctx)
+			} else {
+				value = runtime.ProbeLocalProvidersWithOptions(ctx, runtime.AliasConfig{}, nil, true).Providers
+			}
 		} else {
 			value, err = s.workspaceCall(ctx, call.Kind, call.Payload)
 		}

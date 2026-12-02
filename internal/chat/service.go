@@ -1097,6 +1097,8 @@ func (s *Service) resolveChatExecution(
 		}, nil, nil
 	}
 
+	userAliases := runtime.LoadUserAliases(ctx, s.store.GetSetting, workflow.PreferredMemberID(ctx))
+
 	// 2. Explicit modelAlias without explicit agentId overrides the bound agent for ad-hoc model switching.
 	agentID := strings.TrimSpace(reqAgentID)
 	if agentID == "" && strings.TrimSpace(reqAlias) == "" {
@@ -1108,6 +1110,8 @@ func (s *Service) resolveChatExecution(
 			if alias := ag.EffectiveModelAlias(); alias != "" {
 				res, resErr := runtime.ResolveModel(runtime.ModelResolutionInput{
 					AttemptOverrideAlias: alias,
+					UserDefaultAlias:     userAliases.DefaultAlias,
+					UserAliases:          userAliases.Aliases,
 					ProjectDefaultAlias:  proj.DefaultModelAlias,
 					ProjectAliases:       proj.ModelAliases,
 					Global:               s.Aliases(),
@@ -1140,6 +1144,8 @@ func (s *Service) resolveChatExecution(
 	}
 	res, err := runtime.ResolveModel(runtime.ModelResolutionInput{
 		AttemptOverrideAlias: alias,
+		UserDefaultAlias:     userAliases.DefaultAlias,
+		UserAliases:          userAliases.Aliases,
 		ProjectDefaultAlias:  proj.DefaultModelAlias,
 		ProjectAliases:       proj.ModelAliases,
 		Global:               s.Aliases(),

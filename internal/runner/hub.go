@@ -295,7 +295,8 @@ func (h *Hub) hello(w http.ResponseWriter, req *http.Request, member string) {
 	h.runners[hello.RunnerID] = r
 	r.RunnerSummary = RunnerSummary{
 		RunnerID: hello.RunnerID, MemberID: member, Hostname: hello.Hostname,
-		Providers: hello.Providers, Repos: hello.Repos, ShareNoCode: hello.ShareNoCode,
+		Providers: hello.Providers, ProviderDetails: cloneProviderHealths(hello.ProviderDetails),
+		Repos: hello.Repos, ShareNoCode: hello.ShareNoCode,
 		Online: true, LastSeen: time.Now(),
 	}
 	h.mu.Unlock()
@@ -445,11 +446,189 @@ func (h *Hub) ListOnlineRunners() []RunnerSummary {
 		if r.Online {
 			s := r.RunnerSummary
 			s.Providers = slices.Clone(s.Providers)
+			s.ProviderDetails = cloneProviderHealths(s.ProviderDetails)
 			s.Repos = maps.Clone(s.Repos)
 			out = append(out, s)
 		}
 	}
 	slices.SortFunc(out, func(a, b RunnerSummary) int { return cmp.Compare(a.RunnerID, b.RunnerID) })
+	return out
+}
+
+// RunnerMemberID returns the authenticated member ID owning runnerID, or empty string if unknown.
+func (h *Hub) RunnerMemberID(runnerID string) string {
+	if runnerID == "" {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r := h.runners[runnerID]; r != nil {
+		return r.MemberID
+	}
+	return ""
+}
+
+// ProbeRunnerProviders triggers a fresh CLI scan on a specific online runner and caches the catalog.
+func (h *Hub) ProbeRunnerProviders(ctx context.Context, runnerID string) ([]runtime.ProviderHealth, error) {
+	var details []runtime.ProviderHealth
+	if err := h.Invoke(ctx, runnerID, CallProbeProviders, nil, &details, nil); err != nil {
+		return nil, err
+	}
+	cloned := cloneProviderHealths(details)
+	names := make([]string, 0, len(cloned))
+	for _, p := range cloned {
+		if p.Executable && p.Available && p.Provider != "" {
+			names = append(names, p.Provider)
+		}
+	}
+	h.mu.Lock()
+	if r := h.runners[runnerID]; r != nil && r.Online {
+		r.ProviderDetails = cloneProviderHealths(cloned)
+		r.Providers = names
+	}
+	h.mu.Unlock()
+	return cloned, nil
+}
+
+// ProvidersForMember merges scanned CLI capabilities across all online runners belonging to memberID.
+func (h *Hub) ProvidersForMember(memberID string) ([]runtime.ProviderHealth, []string, bool) {
+	if memberID == "" {
+		return nil, nil, false
+	}
+	runners := h.ListOnlineRunners()
+	var mine []RunnerSummary
+	for _, r := range runners {
+		if r.MemberID == memberID {
+			mine = append(mine, r)
+		}
+	}
+	if len(mine) == 0 {
+		return nil, nil, false
+	}
+	var hostnames []string
+	seenHosts := make(map[string]bool)
+	var merged []runtime.ProviderHealth
+	byProvider := make(map[string]int)
+
+	addEntry := func(entry runtime.ProviderHealth) {
+		idx, exists := byProvider[entry.Provider]
+		if !exists {
+			byProvider[entry.Provider] = len(merged)
+			merged = append(merged, entry)
+			return
+		}
+		cur := merged[idx]
+		curModels := cur.Models
+		modelIdx := make(map[string]int, len(curModels))
+		for i, m := range curModels {
+			modelIdx[m.ID] = i
+		}
+		if !cur.Available && entry.Available {
+			cur = entry
+		} else {
+			if cur.BinaryPath == "" {
+				cur.BinaryPath = entry.BinaryPath
+			}
+			if cur.Version == "" {
+				cur.Version = entry.Version
+			}
+			if cur.DefaultModel == "" {
+				cur.DefaultModel = entry.DefaultModel
+			}
+		}
+		mergedModels := slices.Clone(curModels)
+		for _, m := range entry.Models {
+			if existingIdx, ok := modelIdx[m.ID]; ok {
+				if mergedModels[existingIdx].Thinking == nil && m.Thinking != nil {
+					mergedModels[existingIdx] = m
+				}
+				continue
+			}
+			modelIdx[m.ID] = len(mergedModels)
+			mergedModels = append(mergedModels, m)
+		}
+		cur.Models = mergedModels
+		merged[idx] = cur
+	}
+
+	for _, r := range mine {
+		if r.Hostname != "" && !seenHosts[r.Hostname] {
+			seenHosts[r.Hostname] = true
+			hostnames = append(hostnames, r.Hostname)
+		}
+		if len(r.ProviderDetails) > 0 {
+			for _, p := range cloneProviderHealths(r.ProviderDetails) {
+				if p.Provider != "" {
+					addEntry(p)
+				}
+			}
+			continue
+		}
+		for _, prov := range r.Providers {
+			if prov == "" {
+				continue
+			}
+			addEntry(runtime.ProviderHealth{
+				Provider:   prov,
+				Label:      prov,
+				Binary:     prov,
+				Available:  true,
+				Executable: true,
+			})
+		}
+	}
+	return merged, hostnames, true
+}
+
+// RefreshProvidersForMember probes every online runner owned by memberID with a bounded timeout and returns the merged catalog.
+func (h *Hub) RefreshProvidersForMember(ctx context.Context, memberID string) ([]runtime.ProviderHealth, []string, bool) {
+	if memberID == "" {
+		return nil, nil, false
+	}
+	h.mu.Lock()
+	var ids []string
+	for _, r := range h.runners {
+		if r.Online && r.MemberID == memberID {
+			ids = append(ids, r.RunnerID)
+		}
+	}
+	h.mu.Unlock()
+	if len(ids) == 0 {
+		return nil, nil, false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		wg.Go(func() {
+			_, _ = h.ProbeRunnerProviders(probeCtx, id)
+		})
+	}
+	wg.Wait()
+	return h.ProvidersForMember(memberID)
+}
+
+func cloneProviderHealths(in []runtime.ProviderHealth) []runtime.ProviderHealth {
+	if in == nil {
+		return nil
+	}
+	out := make([]runtime.ProviderHealth, len(in))
+	for i, p := range in {
+		out[i] = p
+		if p.Models != nil {
+			models := make([]runtime.ProviderModelOption, len(p.Models))
+			for j, m := range p.Models {
+				models[j] = m
+				if m.Thinking != nil {
+					tc := *m.Thinking
+					tc.SupportedLevels = slices.Clone(m.Thinking.SupportedLevels)
+					models[j].Thinking = &tc
+				}
+			}
+			out[i].Models = models
+		}
+		out[i].ThinkingLevels = slices.Clone(p.ThinkingLevels)
+	}
 	return out
 }
 

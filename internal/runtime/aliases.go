@@ -1,13 +1,41 @@
 package runtime
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
+
+// SettingKeyUserAliasesPrefix namespaces per-developer alias overrides in app_settings.
+const SettingKeyUserAliasesPrefix = "user_aliases:"
+
+// UserAliasesSettingKey returns the app_settings key storing one member's local alias mappings.
+func UserAliasesSettingKey(userID string) string {
+	return SettingKeyUserAliasesPrefix + userID
+}
+
+// LoadUserAliases fetches and parses one member's personal alias mapping; missing or malformed entries yield an empty config.
+func LoadUserAliases(ctx context.Context, getSetting func(context.Context, string) (string, error), userID string) AliasConfig {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || getSetting == nil {
+		return AliasConfig{}
+	}
+	raw, err := getSetting(ctx, UserAliasesSettingKey(userID))
+	if err != nil {
+		return AliasConfig{}
+	}
+	var cfg AliasConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return AliasConfig{}
+	}
+	return cfg
+}
 
 // AliasConfig mirrors aliases.yaml for global or project-level model alias mappings.
 type AliasConfig struct {
@@ -91,13 +119,15 @@ func LoadAliasConfig(path string) (AliasConfig, error) {
 	return cfg, nil
 }
 
-// ModelResolutionInput captures all 4 layers of alias/model resolution.
-// Priority: AttemptOverride > NodeAlias/NodeSpec > ProjectAliases > GlobalDefaults.
+// ModelResolutionInput captures all layers of alias/model resolution.
+// Priority: AttemptOverride > RunModelOverrides > UserAliases > ProjectAliases > GlobalDefaults.
 type ModelResolutionInput struct {
 	AttemptOverrideSpec  *domain.ModelSpec
 	AttemptOverrideAlias string
 	NodeAlias            string
 	RunModelOverrides    map[string]domain.ModelSpec
+	UserDefaultAlias     string
+	UserAliases          map[string]domain.ModelSpec
 	ProjectDefaultAlias  string
 	ProjectAliases       map[string]domain.ModelSpec
 	Global               AliasConfig
@@ -110,7 +140,7 @@ type ResolvedModel struct {
 }
 
 // ResolveModel resolves the concrete ModelSpec following the architecture priority:
-// single-retry override > node explicit config > project alias config > global default alias config.
+// single-retry override > run overrides > developer personal aliases > project aliases > global defaults.
 func ResolveModel(in ModelResolutionInput) (ResolvedModel, error) {
 	if in.AttemptOverrideSpec != nil && in.AttemptOverrideSpec.Provider != "" {
 		alias := in.AttemptOverrideAlias
@@ -124,12 +154,16 @@ func ResolveModel(in ModelResolutionInput) (ResolvedModel, error) {
 		in.AttemptOverrideAlias,
 		in.NodeAlias,
 		in.ProjectDefaultAlias,
+		in.UserDefaultAlias,
 		in.Global.DefaultAlias,
 		"implementer",
 	)
 
 	// Lookup spec for chosen alias from highest to lowest scope.
 	if spec, ok := in.RunModelOverrides[alias]; ok && spec.Provider != "" {
+		return ResolvedModel{Alias: alias, Spec: spec}, nil
+	}
+	if spec, ok := in.UserAliases[alias]; ok && spec.Provider != "" {
 		return ResolvedModel{Alias: alias, Spec: spec}, nil
 	}
 	if spec, ok := in.ProjectAliases[alias]; ok && spec.Provider != "" {

@@ -293,14 +293,32 @@ func (s *Server) handleListProjectWorktrees(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-func (s *Server) handleGetRuntimeProviders(w http.ResponseWriter, r *http.Request) {
+func (s *Server) probeProvidersForUser(ctx context.Context, userID, projectID string, forceRefresh bool) runtime.RuntimeProvidersResponse {
+	userAliases := s.effectiveAliasesForUser(ctx, userID)
 	var projAliases map[string]domain.ModelSpec
-	if projectID := strings.TrimSpace(r.URL.Query().Get("projectId")); projectID != "" {
-		if proj, err := s.store.GetProject(r.Context(), projectID); err == nil {
+	if projectID = strings.TrimSpace(projectID); projectID != "" {
+		if proj, err := s.store.GetProject(ctx, projectID); err == nil {
 			projAliases = proj.ModelAliases
 		}
 	}
+	if userID != "" && s.runnerHub != nil {
+		var details []runtime.ProviderHealth
+		var hosts []string
+		var ok bool
+		if forceRefresh {
+			details, hosts, ok = s.runnerHub.RefreshProvidersForMember(ctx, userID)
+		} else {
+			details, hosts, ok = s.runnerHub.ProvidersForMember(userID)
+		}
+		if ok {
+			return runtime.BuildRuntimeProvidersResponse(details, userAliases, projAliases, "runner", hosts)
+		}
+	}
+	return runtime.ProbeLocalProvidersWithOptions(ctx, userAliases, projAliases, forceRefresh)
+}
+
+func (s *Server) handleGetRuntimeProviders(w http.ResponseWriter, r *http.Request) {
 	forceRefresh := r.URL.Query().Get("refresh") == "true" || r.URL.Query().Get("refresh") == "1"
-	probe := runtime.ProbeLocalProvidersWithOptions(r.Context(), s.engine.Aliases(), projAliases, forceRefresh)
+	probe := s.probeProvidersForUser(r.Context(), currentUserID(r.Context()), r.URL.Query().Get("projectId"), forceRefresh)
 	writeJSON(w, http.StatusOK, probe)
 }

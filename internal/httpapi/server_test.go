@@ -162,6 +162,35 @@ func TestHTTPAPIEndToEndAndHarness(t *testing.T) {
 	if len(implPrompts) != 1 || !strings.Contains(implPrompts[0], "HTTP_TEAM_RULE_V1") || strings.Contains(implPrompts[0], "HTTP_TEAM_RULE_DRAFT_V2") {
 		t.Fatalf("unexpected implement prompt rules: %+v", implPrompts)
 	}
+
+	rec = doJSON(t, srv, http.MethodGet, "/api/stage-sops", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list platform stage sops: %d %s", rec.Code, rec.Body.String())
+	}
+	var platSOPs struct {
+		StageSOPs []struct {
+			StageKey domain.StageKey `json:"stageKey"`
+			SOP      domain.StageSOP `json:"sop"`
+		} `json:"stageSops"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &platSOPs); err != nil || len(platSOPs.StageSOPs) != len(domain.SOPSupportedStages()) {
+		t.Fatalf("unexpected platform stage sops payload: err=%v len=%d body=%s", err, len(platSOPs.StageSOPs), rec.Body.String())
+	}
+	implSOP := platSOPs.StageSOPs[2].SOP
+	for _, item := range platSOPs.StageSOPs {
+		if item.StageKey == domain.StageImplement {
+			implSOP = item.SOP
+			break
+		}
+	}
+	implSOP.Description = "platform sop baseline test"
+	if rec = doJSON(t, srv, http.MethodPut, "/api/stage-sops/implement", implSOP); rec.Code != http.StatusOK {
+		t.Fatalf("update platform stage sop: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, srv, http.MethodGet, "/api/stage-sops", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "platform sop baseline test") {
+		t.Fatalf("expected updated platform sop in GET /api/stage-sops: %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 func TestRunWorkbenchAndSSEUUIDCursor(t *testing.T) {

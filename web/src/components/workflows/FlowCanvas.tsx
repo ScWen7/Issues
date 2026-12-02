@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  ArrowUpRight,
   Bot,
   Lock,
   Plus,
@@ -28,7 +29,8 @@ import {
 } from './types'
 
 interface Props {
-  project: Project
+  project: Project | null
+  scopeMode?: 'project' | 'platform'
   selectedStageKey: StageKey
   currentStageName: string
   currentStageItem?: ProjectStageSOPItem
@@ -61,6 +63,7 @@ interface Props {
   onMoveStep: (index: number, delta: -1 | 1) => void
   onRemoveStep: (index: number) => void
   onUndoDelete: () => void
+  onOpenPlatformBaseline?: (stageKey?: StageKey) => void
 }
 
 interface InsertSlotProps {
@@ -189,6 +192,7 @@ function InsertConnectorSlot({
 
 export function FlowCanvas({
   project,
+  scopeMode = 'project',
   selectedStageKey,
   currentStageName,
   currentStageItem,
@@ -221,7 +225,9 @@ export function FlowCanvas({
   onMoveStep,
   onRemoveStep,
   onUndoDelete,
+  onOpenPlatformBaseline,
 }: Props) {
+  const isPlatformMode = scopeMode === 'platform'
   const [openInsertAt, setOpenInsertAt] = useState<number | null>(null)
 
   useEffect(() => {
@@ -229,9 +235,9 @@ export function FlowCanvas({
   }, [selectedStageKey, effectiveSOPKey, creatingSubSOP])
 
   const isAccept = selectedStageKey === 'accept'
-  const isUnenabledFinalGate = isFinalGate && !hasFinalGateSaved && !customizing
+  const isUnenabledFinalGate = !isPlatformMode && isFinalGate && !hasFinalGateSaved && !customizing
   const isReadonlyDefault =
-    !isAccept && !isUnenabledFinalGate && !customizing && !activeIsServerSaved
+    !isPlatformMode && !isAccept && !isUnenabledFinalGate && !customizing && !activeIsServerSaved
   const canEdit = !isAccept && !isUnenabledFinalGate && Boolean(draft)
 
   const displaySteps: Array<{ step: DraftStep | (NonNullable<typeof currentStageItem>['sop']['steps'][number]); uid: string }> =
@@ -292,6 +298,8 @@ export function FlowCanvas({
           {!isAccept && !isUnenabledFinalGate && (
             isDirty ? (
               <span className="tag warn">● 未保存</span>
+            ) : isPlatformMode ? (
+              <span className="tag accent">平台默认基线</span>
             ) : activeIsServerSaved ? (
               <span className="tag accent">
                 {effectiveSOPKey === 'default' ? '项目已覆写' : '项目专属模板'}
@@ -412,13 +420,26 @@ export function FlowCanvas({
                     <Lock size={13} />
                     <span>当前继承平台默认 SOP（只读预览）</span>
                   </div>
-                  <button
-                    type="button"
-                    className="btn secondary xs"
-                    onClick={onStartCustomizing}
-                  >
-                    <span>定制此阶段</span>
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                    {onOpenPlatformBaseline && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ fontSize: 12 }}
+                        onClick={() => onOpenPlatformBaseline(selectedStageKey)}
+                      >
+                        <span>维护平台默认</span>
+                        <ArrowUpRight size={11} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn secondary xs"
+                      onClick={onStartCustomizing}
+                    >
+                      <span>定制此阶段</span>
+                    </button>
+                  </div>
                 </div>
               )}
 

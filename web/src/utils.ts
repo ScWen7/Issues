@@ -2254,14 +2254,14 @@ export function resolveAgentEffectiveSpec(
       sourceLabel: '尚未选择模型别名',
     }
   }
-  const projSpec = project?.modelAliases?.[alias]
   const globSpec = globalAliases?.aliases?.[alias]
-  const effSpec = projSpec?.provider ? projSpec : globSpec
-  const sourceLabel = projSpec?.provider
-    ? `来自「${project?.name || project?.id}」的项目模型配置`
-    : globSpec?.provider
-      ? '来自「平台设置 → 全局模型配置」'
-      : '当前本机尚未配置此模型别名'
+  const projSpec = project?.modelAliases?.[alias]
+  const effSpec = globSpec?.provider ? globSpec : projSpec
+  const sourceLabel = globSpec?.provider
+    ? '来自「个人设置 → 模型别名映射」'
+    : projSpec?.provider
+      ? `来自「${project?.name || project?.id}」的历史项目覆盖`
+      : '尚未在「个人设置 → 模型别名映射」绑定本地 CLI'
 
   if (!effSpec?.provider) {
     return {

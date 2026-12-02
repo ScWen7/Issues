@@ -256,7 +256,12 @@ func TestTakeoverOpenWorkspaceAndContextMCP(t *testing.T) {
 	go func() {
 		defer close(doneR)
 		_ = runner.Client{
-			Server: ts.URL, Token: tokOut.Token, Hello: runner.HelloRequest{RunnerID: "r-owner", Repos: map[string]string{proj.ID: localDir}},
+			Server: ts.URL, Token: tokOut.Token,
+			Hello: runner.HelloRequest{
+				RunnerID: "r-owner", Hostname: "alice-mbp", Providers: []string{"codex"},
+				ProviderDetails: []runtime.ProviderHealth{{Provider: "codex", Label: "Codex CLI", Available: true, Executable: true, BinaryPath: "/Users/alice/.local/bin/codex", Models: []runtime.ProviderModelOption{{ID: "gpt-6.2"}}}},
+				Repos:           map[string]string{proj.ID: localDir},
+			},
 			Workspace: runner.LocalWorkspace{WorktreeRoot: t.TempDir(), OpenFunc: func(_ context.Context, _, _ string) error {
 				remoteOpened.Add(1)
 				return nil
@@ -274,6 +279,24 @@ func TestTakeoverOpenWorkspaceAndContextMCP(t *testing.T) {
 	}
 	if !online {
 		t.Fatalf("remote runner did not come online")
+	}
+	if bobRunners := httpCall(t, srv, http.MethodGet, "/api/runners", nil, withBob).Body.String(); strings.Contains(bobRunners, "/Users/alice/.local/bin/codex") {
+		t.Fatalf("colleague runner binaryPath leaked: %s", bobRunners)
+	}
+	if provRec := httpCall(t, srv, http.MethodGet, "/api/runtime/providers", nil, withAlice); provRec.Code != http.StatusOK || !strings.Contains(provRec.Body.String(), `"source":"runner"`) || !strings.Contains(provRec.Body.String(), `"alice-mbp"`) || !strings.Contains(provRec.Body.String(), `"gpt-6.2"`) {
+		t.Fatalf("alice runner providers mismatch: %d %s", provRec.Code, provRec.Body.String())
+	}
+	if rec := httpCall(t, srv, http.MethodPut, "/api/me/aliases", `{"defaultAlias":"implementer","aliases":{"implementer":{"provider":"codex","model":"gpt-6.2"}}}`, withAlice); rec.Code != http.StatusOK {
+		t.Fatalf("alice update aliases: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := httpCall(t, srv, http.MethodPut, "/api/me/aliases", `{"defaultAlias":"fast","aliases":{"fast":{"provider":"claude","model":"claude-sonnet-5"}}}`, withBob); rec.Code != http.StatusOK {
+		t.Fatalf("bob update aliases: %d %s", rec.Code, rec.Body.String())
+	}
+	if aGet := httpCall(t, srv, http.MethodGet, "/api/me/aliases", nil, withAlice).Body.String(); !strings.Contains(aGet, "gpt-6.2") || strings.Contains(aGet, "claude-sonnet-5") {
+		t.Fatalf("alice aliases not isolated: %s", aGet)
+	}
+	if bGet := httpCall(t, srv, http.MethodGet, "/api/me/aliases", nil, withBob).Body.String(); !strings.Contains(bGet, "claude-sonnet-5") || strings.Contains(bGet, "gpt-6.2") {
+		t.Fatalf("bob aliases not isolated: %s", bGet)
 	}
 	if rec := httpCall(t, srv, http.MethodPost, "/api/runs/"+remoteRun.ID+"/open-workspace", `{"tool":"cursor"}`, withBob); rec.Code != http.StatusForbidden {
 		t.Fatalf("non-owner remote open expected 403, got %d", rec.Code)

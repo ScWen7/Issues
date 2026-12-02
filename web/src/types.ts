@@ -65,6 +65,7 @@ export interface RunnerSummary {
   os?: string
   arch?: string
   providers: string[] | null
+  providerDetails?: ProviderHealth[]
   repos: Record<string, string> | null
   shareNoCode: boolean
   online: boolean
@@ -87,6 +88,8 @@ export interface AliasConfig {
 export interface RuntimeProvidersResponse {
   providers: ProviderHealth[]
   aliases: AliasOption[]
+  source?: 'runner' | 'local'
+  runnerHostnames?: string[]
 }
 
 export interface ProjectRepo {

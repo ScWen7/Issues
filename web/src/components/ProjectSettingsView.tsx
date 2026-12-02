@@ -4,60 +4,40 @@ import {
   Check,
   FolderCog,
   GitBranch,
-  Layers,
   Plus,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   Star,
   Trash2,
 } from 'lucide-react'
 import { api } from '../api'
 import type {
-  Agent,
-  AliasConfig,
   DeliveryFlow,
-  ModelSpec,
   Project,
   ProjectGitInfo,
   ProjectRepo,
-  ProjectStageSOPItem,
-  RuntimeProvidersResponse,
   StageKey,
   StageOwners,
   User,
   WorkflowTemplate,
 } from '../types'
-import {
-  buildModelOptions,
-  buildProviderOptions,
-  buildThinkingOptions,
-  collectAgentAliasUsages,
-  collectStageSOPAliasUsages,
-  formatSpecLabel,
-  getThinkingCatalog,
-} from '../utils'
 import { StageOwnerFields, ownerStages } from './MemberSelect'
 import { PopoverSelect, type PopoverOption } from './PopoverSelect'
 
-export type ProjectTab = 'general' | 'delivery' | 'aliases'
+export type ProjectTab = 'general' | 'delivery'
 
 interface Props {
   project: Project | null
   users: User[]
   workflows: WorkflowTemplate[]
   flows: DeliveryFlow[]
-  stageSops: ProjectStageSOPItem[]
-  agents?: Agent[]
-  globalAliases: AliasConfig | null
-  runtimeProviders: RuntimeProvidersResponse | null
   initialTab?: ProjectTab | null
   onClearInitialTab?: () => void
   onDirtyChange?: (dirty: boolean) => void
   onSaved: () => Promise<void>
   onOpenWorkflow: (wfId: string) => void
   onOpenStageSOP?: (flowId?: string, stageKey?: StageKey) => void
-  onOpenPlatformAliases: () => void
+  onOpenPersonalAliases?: () => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -66,17 +46,13 @@ export function ProjectSettingsView({
   users,
   workflows,
   flows,
-  stageSops,
-  agents = [],
-  globalAliases,
-  runtimeProviders,
   initialTab,
   onClearInitialTab,
   onDirtyChange,
   onSaved,
   onOpenWorkflow,
   onOpenStageSOP,
-  onOpenPlatformAliases,
+  onOpenPersonalAliases,
   onNotify,
 }: Props) {
   const [tab, setTab] = useState<ProjectTab>(initialTab || 'general')
@@ -95,14 +71,6 @@ export function ProjectSettingsView({
   const [defaultWfId, setDefaultWfId] = useState(() => project?.defaultWorkflowId ?? '')
   const [owners, setOwners] = useState<StageOwners>(() => project?.defaultStageOwners || {})
   const [previewUrl, setPreviewUrl] = useState(() => project?.previewUrlTemplate || '')
-  const [modelAliases, setModelAliases] = useState<Record<string, ModelSpec>>(
-    () => structuredClone(project?.modelAliases ?? {}),
-  )
-  const [addingOverride, setAddingOverride] = useState(false)
-  const [newOverrideKey, setNewOverrideKey] = useState('')
-  const [newOverrideProvider, setNewOverrideProvider] = useState('')
-  const [newOverrideModel, setNewOverrideModel] = useState('')
-  const [newOverrideThinking, setNewOverrideThinking] = useState('')
 
   const [gitInfo, setGitInfo] = useState<ProjectGitInfo | null>(null)
   const [loadingGit, setLoadingGit] = useState(false)
@@ -125,9 +93,7 @@ export function ProjectSettingsView({
     setImplementMaxParallel(project.implementMaxParallel ?? 1)
     setDefaultWfId(project.defaultWorkflowId)
     setPreviewUrl(project.previewUrlTemplate || '')
-    setModelAliases(structuredClone(project.modelAliases ?? {}))
     setAddingRepo(false)
-    setAddingOverride(false)
     void refreshGit(project.id)
   }, [project?.id, project?.updatedAt])
 
@@ -142,13 +108,6 @@ export function ProjectSettingsView({
       setLoadingGit(false)
     }
   }
-
-  const providers = runtimeProviders?.providers ?? []
-  const installedProviders = useMemo(() => providers.filter((p) => p.available), [providers])
-  const installedProviderSet = useMemo(
-    () => new Set(installedProviders.map((p) => p.provider)),
-    [installedProviders],
-  )
 
   const flowOptions = useMemo<PopoverOption[]>(() => {
     if (flows.length > 0) {
@@ -173,32 +132,6 @@ export function ProjectSettingsView({
     return m
   }, [gitInfo])
 
-  const sopAliasUsages = useMemo(() => collectStageSOPAliasUsages(stageSops), [stageSops])
-  const agentAliasUsages = useMemo(() => collectAgentAliasUsages(agents), [agents])
-
-  const allAliasKeys = useMemo(() => {
-    const set = new Set<string>([
-      ...Array.from(sopAliasUsages.keys()),
-      ...Array.from(agentAliasUsages.keys()),
-      ...Object.keys(globalAliases?.aliases ?? {}),
-      ...Object.keys(modelAliases),
-    ])
-    return Array.from(set).sort((a, b) => {
-      const aOver = Boolean(modelAliases[a]?.provider)
-      const bOver = Boolean(modelAliases[b]?.provider)
-      if (aOver !== bOver) return aOver ? -1 : 1
-      const aUsed = (sopAliasUsages.get(a)?.length ?? 0) > 0 || (agentAliasUsages.get(a)?.length ?? 0) > 0
-      const bUsed = (sopAliasUsages.get(b)?.length ?? 0) > 0 || (agentAliasUsages.get(b)?.length ?? 0) > 0
-      if (aUsed !== bUsed) return aUsed ? -1 : 1
-      return a.localeCompare(b)
-    })
-  }, [sopAliasUsages, agentAliasUsages, globalAliases, modelAliases])
-
-  const overrideCount = useMemo(
-    () => Object.values(modelAliases).filter((s) => Boolean(s?.provider)).length,
-    [modelAliases],
-  )
-
   const ownersDirty = useMemo(
     () => ownerStages.some((stage) => (owners[stage] || '') !== (project?.defaultStageOwners?.[stage] || '')),
     [owners, project?.defaultStageOwners],
@@ -222,12 +155,7 @@ export function ProjectSettingsView({
     return false
   }, [project, defaultWfId, previewUrl, ownersDirty])
 
-  const aliasesDirty = useMemo(() => {
-    if (!project) return false
-    return JSON.stringify(project.modelAliases ?? {}) !== JSON.stringify(modelAliases)
-  }, [project, modelAliases])
-
-  const isDirty = Boolean(project) && (generalDirty || deliveryDirty || aliasesDirty)
+  const isDirty = Boolean(project) && (generalDirty || deliveryDirty)
 
   useEffect(() => {
     onDirtyChange?.(isDirty)
@@ -256,15 +184,16 @@ export function ProjectSettingsView({
     setImplementMaxParallel(project.implementMaxParallel ?? 1)
     setDefaultWfId(project.defaultWorkflowId)
     setPreviewUrl(project.previewUrlTemplate || '')
-    setModelAliases(structuredClone(project.modelAliases ?? {}))
     setAddingRepo(false)
-    setAddingOverride(false)
   }
 
   function handleAddRepoRow() {
     const p = newRepoPath.trim()
-    if (!p) return
-    const n = newRepoName.trim() || p.split('/').filter(Boolean).pop() || 'repo'
+    const n = newRepoName.trim() || (p ? p.split('/').filter(Boolean).pop() || '' : '')
+    if (!n) {
+      onNotify('请填写逻辑仓库名称', true)
+      return
+    }
     setRepos((prev) => [...prev, { name: n, path: p, role: newRepoRole.trim(), primary: prev.length === 0 }])
     setNewRepoName('')
     setNewRepoPath('')
@@ -272,85 +201,11 @@ export function ProjectSettingsView({
     setAddingRepo(false)
   }
 
-  function enableOverride(aliasKey: string) {
-    const fallback = globalAliases?.aliases?.[aliasKey]
-    const defaultProv =
-      (fallback?.provider && installedProviderSet.has(fallback.provider) ? fallback.provider : '') ||
-      installedProviders[0]?.provider ||
-      fallback?.provider ||
-      ''
-    const provObj = providers.find((p) => p.provider === defaultProv)
-    setModelAliases((prev) => ({
-      ...prev,
-      [aliasKey]: {
-        provider: defaultProv,
-        model: fallback?.provider === defaultProv ? fallback.model || '' : provObj?.defaultModel || '',
-        thinkingLevel: fallback?.provider === defaultProv ? fallback.thinkingLevel || undefined : undefined,
-      },
-    }))
-  }
-
-  function updateOverride(aliasKey: string, patch: Partial<ModelSpec>) {
-    setModelAliases((prev) => {
-      const cur = prev[aliasKey] ?? { provider: '', model: '' }
-      return {
-        ...prev,
-        [aliasKey]: { ...cur, ...patch },
-      }
-    })
-  }
-
-  function clearOverride(aliasKey: string) {
-    setModelAliases((prev) => {
-      const next = { ...prev }
-      delete next[aliasKey]
-      return next
-    })
-  }
-
-  function handleAddCustomOverride() {
-    const key = newOverrideKey.trim()
-    if (!key) {
-      onNotify('请输入模型别名', true)
-      return
-    }
-    const prov = newOverrideProvider || installedProviders[0]?.provider || ''
-    if (!prov) {
-      onNotify('请选择本机已安装的 CLI 工具', true)
-      return
-    }
-    const provObj = providers.find((p) => p.provider === prov)
-    setModelAliases((prev) => ({
-      ...prev,
-      [key]: {
-        provider: prov,
-        model: newOverrideModel || provObj?.defaultModel || '',
-        thinkingLevel: newOverrideThinking || undefined,
-      },
-    }))
-    setNewOverrideKey('')
-    setNewOverrideProvider('')
-    setNewOverrideModel('')
-    setNewOverrideThinking('')
-    setAddingOverride(false)
-  }
-
   async function handleSave() {
     if (!project) return
-    if (!name.trim() || (project.repoPath && !repoPath.trim())) {
-      onNotify('项目名称和工作区路径不能为空', true)
+    if (!name.trim()) {
+      onNotify('项目名称不能为空', true)
       return
-    }
-    const cleanedOverrides: Record<string, ModelSpec> = {}
-    for (const [k, spec] of Object.entries(modelAliases)) {
-      const key = k.trim()
-      if (!key || !spec?.provider?.trim()) continue
-      cleanedOverrides[key] = {
-        ...spec,
-        provider: spec.provider.trim(),
-        model: (spec.model || '').trim(),
-        thinkingLevel: (spec.thinkingLevel || '').trim() || undefined,
-      }
     }
     setSaving(true)
     try {
@@ -363,7 +218,6 @@ export function ProjectSettingsView({
         implementMaxParallel: repos.length > 1 ? implementMaxParallel : undefined,
         defaultWorkflowId: defaultWfId || undefined,
         previewUrlTemplate: previewUrl.trim(),
-        modelAliases: cleanedOverrides,
       })
       await onSaved()
       await refreshGit(project.id)
@@ -381,7 +235,7 @@ export function ProjectSettingsView({
         <div className="page-header-title">
           <h1>项目设置</h1>
           <span className="page-header-sub">
-            {project.name} · 管理仓库绑定、交付流程与默认分工、项目级模型覆写
+            {project.name} · 维护本项目的逻辑仓库清单、交付流程与默认分工
           </span>
         </div>
         <div className="page-header-actions">
@@ -407,7 +261,7 @@ export function ProjectSettingsView({
             onClick={() => setTab('general')}
           >
             <FolderCog size={14} />
-            <span>基本与多仓 ({repos.length || 1})</span>
+            <span>基本与仓库 ({repos.length || 1})</span>
             {generalDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
           </button>
           <button
@@ -420,17 +274,6 @@ export function ProjectSettingsView({
             <ShieldCheck size={14} />
             <span>交付与分工</span>
             {deliveryDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'aliases'}
-            className={`underline-tab ${tab === 'aliases' ? 'active' : ''}`}
-            onClick={() => setTab('aliases')}
-          >
-            <Layers size={14} />
-            <span>模型覆写 ({overrideCount})</span>
-            {aliasesDirty && <span className="page-tab-dirty-dot" title="有未保存更改" />}
           </button>
         </div>
       </div>
@@ -445,7 +288,7 @@ export function ProjectSettingsView({
                   <label className="field-label">项目名称</label>
                   <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
                 </div>
-                <div className="field-group">
+                <div className="field-group" style={{ marginBottom: 0 }}>
                   <label className="field-label">项目说明</label>
                   <textarea
                     className="textarea"
@@ -455,49 +298,37 @@ export function ProjectSettingsView({
                     placeholder="简述项目业务背景与多仓架构"
                   />
                 </div>
-                <div className="field-group" style={{ marginBottom: 0 }}>
-                  <label className="field-label">工作区根目录（跨仓对话检索根路径）</label>
-                  <input
-                    className="input mono"
-                    value={repoPath}
-                    onChange={(e) => setRepoPath(e.target.value)}
-                    placeholder="/Users/.../workspace"
-                  />
-                </div>
               </section>
 
-              <section>
-                <div className="list-group-head" style={{ justifyContent: 'space-between' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <GitBranch size={12} />
-                    <span>关联 Git 仓库列表（共 {repos.length} 个）</span>
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn ghost xs"
-                      disabled={loadingGit}
-                      onClick={() => void refreshGit(project.id)}
-                    >
-                      <RefreshCw size={11} className={loadingGit ? 'spin' : ''} />
-                      <span>刷新 Git 状态</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn secondary xs"
-                      onClick={() => setAddingRepo((v) => !v)}
-                    >
-                      <Plus size={12} />
-                      <span>添加子仓</span>
-                    </button>
+              <section className="surface-card">
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, marginBottom: 12 }}>
+                  <div>
+                    <div className="section-heading" style={{ marginBottom: 2 }}>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <GitBranch size={13} />
+                        <span>逻辑仓库清单（团队共享 · 共 {repos.length || 1} 个）</span>
+                      </span>
+                    </div>
+                    <p className="muted" style={{ fontSize: 12.5, margin: 0 }}>
+                      定义项目包含的逻辑仓库名称、主交付仓与角色分工；各成员开发机（Runner）按仓库名自动匹配本机路径。
+                    </p>
                   </div>
+                  <button
+                    type="button"
+                    className="btn secondary xs"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => setAddingRepo((v) => !v)}
+                  >
+                    <Plus size={12} />
+                    <span>添加子仓</span>
+                  </button>
                 </div>
 
                 {addingRepo && (
-                  <div className="surface-card" style={{ marginBottom: 10 }}>
+                  <div className="harness-section-card" style={{ marginBottom: 12 }}>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
                       <div>
-                        <label className="field-label">仓库名</label>
+                        <label className="field-label">逻辑仓库名</label>
                         <input
                           className="input"
                           value={newRepoName}
@@ -516,12 +347,14 @@ export function ProjectSettingsView({
                       </div>
                     </div>
                     <div className="field-group">
-                      <label className="field-label">本机绝对路径</label>
+                      <label className="field-label">
+                        控制面本机目录（可选 · 仅单机或控制面本地执行兜底，Runner 模式以各成员开发机为准）
+                      </label>
                       <input
                         className="input mono"
                         value={newRepoPath}
                         onChange={(e) => setNewRepoPath(e.target.value)}
-                        placeholder="/Users/.../your-subrepo"
+                        placeholder="可选 · 例如 /Users/.../your-subrepo"
                       />
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -538,20 +371,21 @@ export function ProjectSettingsView({
                 <div className="list-table">
                   {repos.length === 0 ? (
                     <div className="list-row" style={{ cursor: 'default' }}>
-                      <span className={`status-dot ${gitInfo?.isGitRepo ? (gitInfo.dirty ? 'warn' : 'ok') : ''}`} />
                       <div className="list-row-main">
-                        <div className="list-row-title">{repoPath ? repoPath.split('/').pop() || repoPath : '未绑定本地代码目录'}</div>
-                        {repoPath && <div className="mono muted-3" style={{ fontSize: 11.5 }}>{repoPath}</div>}
-                      </div>
-                      <div className="list-row-meta">
-                        <span className="mono">{repoPath ? (gitInfo?.branch || '非 Git 仓') : '待绑定'}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                          <span className="list-row-title">{project.name}</span>
+                          <span className="tag accent">默认单仓</span>
+                        </div>
+                        <div className="list-row-sub">
+                          尚未拆分子仓；若需前端/后端多仓协同，可点击右上角「添加子仓」定义逻辑仓库。
+                        </div>
                       </div>
                     </div>
                   ) : (
                     repos.map((r, idx) => {
-                      const st = gitByPath.get(r.path)
+                      const st = r.path ? gitByPath.get(r.path) : undefined
                       return (
-                        <div key={r.path} className="list-row" style={{ cursor: 'default' }}>
+                        <div key={`${r.name}-${idx}`} className="list-row" style={{ cursor: 'default' }}>
                           <span className={`status-dot ${st?.isGitRepo ? (st.dirty ? 'warn' : 'ok') : ''}`} />
                           <div className="list-row-main">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
@@ -559,7 +393,9 @@ export function ProjectSettingsView({
                               {r.primary && <span className="tag accent">主交付仓</span>}
                               {r.role && <span className="muted-3" style={{ fontSize: 12 }}>· {r.role}</span>}
                             </div>
-                            <div className="mono muted-3" style={{ fontSize: 11.5 }}>{r.path}</div>
+                            <div className={`${r.path ? 'mono ' : ''}muted-3`} style={{ fontSize: 11.5 }}>
+                              {r.path ? `控制面目录 · ${r.path}` : '由成员开发机 Runner 按仓库名映射本机路径'}
+                            </div>
                           </div>
                           <div className="list-row-meta">
                             {st?.isGitRepo && (
@@ -620,6 +456,43 @@ export function ProjectSettingsView({
                   </div>
                 </section>
               )}
+
+              <section className="surface-card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 4 }}>
+                  <div className="section-heading" style={{ margin: 0 }}>控制面本机执行目录（单机 / 集中执行兜底）</div>
+                  <button
+                    type="button"
+                    className="btn ghost xs"
+                    disabled={loadingGit}
+                    onClick={() => void refreshGit(project.id)}
+                  >
+                    <RefreshCw size={11} className={loadingGit ? 'spin' : ''} />
+                    <span>刷新控制面 Git 状态</span>
+                  </button>
+                </div>
+                <p className="muted" style={{ fontSize: 12.5, marginTop: 4, marginBottom: 12 }}>
+                  仅当任务在控制面宿主机本地执行或进行跨仓对话检索时使用；若任务调度至成员个人开发机（Runner），将自动使用该成员开发机上报的本地仓库路径。
+                </p>
+                <div className="field-group" style={{ marginBottom: 8 }}>
+                  <label className="field-label">工作区根目录</label>
+                  <input
+                    className="input mono"
+                    value={repoPath}
+                    onChange={(e) => setRepoPath(e.target.value)}
+                    placeholder="可选 · 例如 /Users/.../workspace"
+                  />
+                </div>
+                <div className="list-row-sub" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                  <span className={`status-dot ${gitInfo?.isGitRepo ? (gitInfo.dirty ? 'warn' : 'ok') : ''}`} />
+                  <span>
+                    {gitInfo?.isGitRepo
+                      ? `控制面宿主机 Git 分支 ${gitInfo.branch || 'HEAD'}（${gitInfo.dirty ? '有未提交改动' : '工作区干净'}）`
+                      : repoPath
+                        ? '控制面本机未检测到有效 Git 仓库（纯 Runner 协作可忽略）'
+                        : '未配置控制面兜底目录（任务将仅通过成员开发机 Runner 执行）'}
+                  </span>
+                </div>
+              </section>
             </div>
           )}
 
@@ -655,8 +528,19 @@ export function ProjectSettingsView({
                     placeholder="例如 http://127.0.0.1:3000"
                   />
                 </div>
-                <p className="muted" style={{ margin: '12px 0 0', fontSize: 12 }}>
-                  项目的自动检查与异构审查步骤直接配置在「阶段 SOP」中，按需添加，无需额外配置文件。
+                <p className="muted" style={{ margin: '12px 0 0', fontSize: 12, lineHeight: 1.55 }}>
+                  项目的自动检查、审查与模型别名均在「阶段 SOP」中声明；执行时按开发者个人扫描到的本地 CLI 解析。
+                  {onOpenPersonalAliases && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ marginLeft: 6, fontSize: 12 }}
+                      onClick={onOpenPersonalAliases}
+                    >
+                      <span>配置我的模型映射</span>
+                      <ArrowUpRight size={11} />
+                    </button>
+                  )}
                 </p>
               </section>
 
@@ -671,309 +555,6 @@ export function ProjectSettingsView({
                   emptyLabel="不指定"
                   onChange={(stage, id) => setOwners((prev) => ({ ...prev, [stage]: id }))}
                 />
-              </section>
-            </div>
-          )}
-
-          {tab === 'aliases' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-              <section className="surface-card">
-                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                  <div>
-                    <div className="section-heading" style={{ marginBottom: 4 }}>
-                      项目级模型别名覆写
-                    </div>
-                    <p className="muted" style={{ fontSize: 12.5, margin: 0, lineHeight: 1.55 }}>
-                      未覆写的别名自动继承团队默认映射。
-                      <button
-                        type="button"
-                        className="link-btn"
-                        style={{ marginLeft: 6, fontSize: 12.5 }}
-                        onClick={onOpenPlatformAliases}
-                      >
-                        <span>管理平台全局模型</span>
-                        <ArrowUpRight size={12} />
-                      </button>
-                    </p>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                    {overrideCount > 0 && (
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        onClick={() => setModelAliases({})}
-                      >
-                        <RotateCcw size={13} />
-                        <span>全部恢复全局</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn secondary sm"
-                      onClick={() => {
-                        if (!addingOverride && !newOverrideProvider && installedProviders[0]) {
-                          setNewOverrideProvider(installedProviders[0].provider)
-                          setNewOverrideModel(installedProviders[0].defaultModel || '')
-                        }
-                        setAddingOverride((v) => !v)
-                      }}
-                    >
-                      <Plus size={13} />
-                      <span>新增项目覆写</span>
-                    </button>
-                  </div>
-                </div>
-              </section>
-
-              {addingOverride && (() => {
-                const newOverThinkOpts = buildThinkingOptions(
-                  providers,
-                  newOverrideProvider,
-                  newOverrideModel,
-                  newOverrideThinking,
-                )
-                return (
-                  <section className="surface-card">
-                    <div className="section-heading">新增项目模型覆写</div>
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                        gap: 10,
-                        marginBottom: 12,
-                      }}
-                    >
-                      <div>
-                        <label className="field-label">模型别名</label>
-                        <input
-                          className="input mono"
-                          value={newOverrideKey}
-                          onChange={(e) => setNewOverrideKey(e.target.value)}
-                          placeholder="例如 implementer / qa-review"
-                        />
-                      </div>
-                      <div>
-                        <label className="field-label">本机 CLI 工具</label>
-                        <PopoverSelect
-                          value={newOverrideProvider}
-                          options={buildProviderOptions(providers, newOverrideProvider)}
-                          placeholder="选择本机 CLI"
-                          onChange={(prov) => {
-                            const p = providers.find((x) => x.provider === prov)
-                            setNewOverrideProvider(prov)
-                            setNewOverrideModel(p?.defaultModel || '')
-                            setNewOverrideThinking('')
-                          }}
-                        />
-                      </div>
-                      <div>
-                        <label className="field-label">实际模型</label>
-                        <PopoverSelect
-                          value={newOverrideModel}
-                          disabled={!newOverrideProvider}
-                          options={buildModelOptions(providers, newOverrideProvider, newOverrideModel)}
-                          searchable={(providers.find((x) => x.provider === newOverrideProvider)?.models?.length ?? 0) > 6}
-                          onChange={(mod) => {
-                            setNewOverrideModel(mod)
-                            setNewOverrideThinking('')
-                          }}
-                        />
-                      </div>
-                      {newOverThinkOpts.length > 0 && (
-                        <div>
-                          <label className="field-label">思考等级</label>
-                          <PopoverSelect
-                            value={newOverrideThinking}
-                            options={newOverThinkOpts}
-                            onChange={setNewOverrideThinking}
-                          />
-                        </div>
-                      )}
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <button type="button" className="btn primary sm" onClick={handleAddCustomOverride}>
-                        <Check size={13} />
-                        <span>添加到项目配置</span>
-                      </button>
-                      <button type="button" className="btn ghost sm" onClick={() => setAddingOverride(false)}>
-                        取消
-                      </button>
-                    </div>
-                  </section>
-                )
-              })()}
-
-              <section>
-                <div className="list-group-head">
-                  <span>本项目模型配置状态</span>
-                  <span className="tabular-nums">
-                    已覆写 {overrideCount} / 共 {allAliasKeys.length} 个别名
-                  </span>
-                </div>
-
-                <div className="list-table">
-                  {allAliasKeys.map((aliasKey) => {
-                    const overrideSpec = modelAliases[aliasKey]
-                    const isOverridden = Boolean(overrideSpec?.provider)
-                    const globalSpec = globalAliases?.aliases?.[aliasKey]
-                    const effectiveSpec = isOverridden ? overrideSpec : globalSpec
-                    const cliReady =
-                      Boolean(effectiveSpec?.provider) &&
-                      (effectiveSpec!.provider === 'mock' || installedProviderSet.has(effectiveSpec!.provider))
-                    const usages = sopAliasUsages.get(aliasKey) ?? []
-                    const agentUsages = agentAliasUsages.get(aliasKey) ?? []
-                    const provOpts = buildProviderOptions(providers, overrideSpec?.provider)
-                    const modOpts = buildModelOptions(providers, overrideSpec?.provider || '', overrideSpec?.model)
-                    const thinkOpts = buildThinkingOptions(
-                      providers,
-                      overrideSpec?.provider || '',
-                      overrideSpec?.model,
-                      overrideSpec?.thinkingLevel,
-                    )
-
-                    return (
-                      <div
-                        key={aliasKey}
-                        className="list-row"
-                        style={{
-                          flexDirection: 'column',
-                          alignItems: 'stretch',
-                          gap: 10,
-                          padding: '13px 14px',
-                          cursor: 'default',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
-                            <span className={`status-dot ${cliReady ? 'ok' : 'warn'}`} />
-                            <span className="list-row-title mono">{aliasKey}</span>
-                            {!effectiveSpec?.provider ? (
-                              <span className="tag warn">待配置模型</span>
-                            ) : isOverridden ? (
-                              <span className="muted" style={{ fontSize: 12 }}>
-                                本项目覆写 · 全局为 {formatSpecLabel(globalSpec, providers)}
-                              </span>
-                            ) : (
-                              <span className="muted-3" style={{ fontSize: 12 }}>
-                                继承全局 · {formatSpecLabel(globalSpec, providers)}
-                              </span>
-                            )}
-                          </div>
-
-                          <div style={{ flexShrink: 0 }}>
-                            {isOverridden ? (
-                              <button
-                                type="button"
-                                className="btn ghost xs"
-                                onClick={() => clearOverride(aliasKey)}
-                              >
-                                <RotateCcw size={12} />
-                                <span>恢复全局</span>
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                className="btn secondary xs"
-                                onClick={() => enableOverride(aliasKey)}
-                              >
-                                <span>覆写此别名</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {(usages.length > 0 || agentUsages.length > 0) && (
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {agentUsages.map((ag) => (
-                              <span key={`ag-${ag.id}`} className="muted-3" style={{ fontSize: 12 }}>
-                                Agent · {ag.name}
-                              </span>
-                            ))}
-                            {usages.map((u, idx) => (
-                              <button
-                                key={`${u.stageKey}-${u.stepKey}-${idx}`}
-                                type="button"
-                                className="btn ghost xs"
-                                onClick={() =>
-                                  onOpenStageSOP
-                                    ? onOpenStageSOP(undefined, u.stageKey)
-                                    : onOpenWorkflow(defaultWfId)
-                                }
-                              >
-                                {u.stageName} · {u.stepName}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-
-                        {isOverridden && (
-                          <div
-                            style={{
-                              display: 'grid',
-                              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                              gap: 10,
-                            }}
-                          >
-                            <div>
-                              <label className="field-label">本机 CLI 工具</label>
-                              <PopoverSelect
-                                value={overrideSpec?.provider || ''}
-                                options={provOpts}
-                                size="sm"
-                                onChange={(prov) => {
-                                  const p = providers.find((x) => x.provider === prov)
-                                  const nextMod = p?.defaultModel || ''
-                                  const { levels } = getThinkingCatalog(providers, prov, nextMod)
-                                  const nextThink = levels.some((l) => l.value === overrideSpec?.thinkingLevel)
-                                    ? overrideSpec?.thinkingLevel || ''
-                                    : ''
-                                  updateOverride(aliasKey, {
-                                    provider: prov,
-                                    model: nextMod,
-                                    thinkingLevel: nextThink,
-                                  })
-                                }}
-                              />
-                            </div>
-                            <div>
-                              <label className="field-label">实际模型</label>
-                              <PopoverSelect
-                                value={overrideSpec?.model || ''}
-                                disabled={!overrideSpec?.provider}
-                                options={modOpts}
-                                searchable={modOpts.length > 6}
-                                size="sm"
-                                onChange={(mod) => {
-                                  const { levels } = getThinkingCatalog(
-                                    providers,
-                                    overrideSpec?.provider || '',
-                                    mod,
-                                  )
-                                  const nextThink = levels.some((l) => l.value === overrideSpec?.thinkingLevel)
-                                    ? overrideSpec?.thinkingLevel || ''
-                                    : ''
-                                  updateOverride(aliasKey, { model: mod, thinkingLevel: nextThink })
-                                }}
-                              />
-                            </div>
-                            {thinkOpts.length > 0 && (
-                              <div>
-                                <label className="field-label">思考等级</label>
-                                <PopoverSelect
-                                  value={overrideSpec?.thinkingLevel || ''}
-                                  disabled={!overrideSpec?.provider}
-                                  options={thinkOpts}
-                                  size="sm"
-                                  onChange={(lv) => updateOverride(aliasKey, { thinkingLevel: lv })}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
               </section>
             </div>
           )}
