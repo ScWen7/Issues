@@ -191,9 +191,9 @@ func TestGovernance6StageFlow_ZeroInputFreezeAutoCheckAndWorktreeIsolation(t *te
 		t.Fatalf("expected auto-advance to coding, got %+v", freezePlan)
 	}
 
-	// 4. Inject R1 redline violation into issue-1 worktree -> enter auto_check -> MUST fail & STAY in auto_check!
-	badFile := filepath.Join(iss1.RepoPath, "DemoService.java")
-	if err := os.WriteFile(badFile, []byte("class DemoService { void f() { throw new RuntimeException(\"boom\"); } }\n"), 0o644); err != nil {
+	// A non-Maven worktree has no check command and must stay in auto_check.
+	javaFile := filepath.Join(iss1.RepoPath, "DemoServiceTest.java")
+	if err := os.WriteFile(javaFile, []byte("class DemoServiceTest {}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -217,16 +217,31 @@ func TestGovernance6StageFlow_ZeroInputFreezeAutoCheckAndWorktreeIsolation(t *te
 		t.Fatalf("failed auto_check MUST stay in auto_check (no auto-bounce!), got %q", stAfterFail)
 	}
 
+	snapshot, err := svc.GetSnapshot(ctx, "issue-1", "ws-1", "", "")
+	if err != nil || len(snapshot.Runs) == 0 || len(snapshot.Receipts) == 0 {
+		t.Fatalf("missing verification evidence: %+v, %v", snapshot, err)
+	}
+	run := snapshot.Runs[0]
+	if run.CheckerPassed || run.CheckerReport == nil || run.CheckerReport.Passed || !run.CheckerReport.DiffScanned ||
+		!strings.Contains(run.Summary, "未配置检查命令") || snapshot.Receipts[0].Verdict != "fail" {
+		t.Fatalf("empty check passed or missing reason: %+v", run)
+	}
+
 	// 5. Human explicitly clicks "Return to coding" -> transitions to coding!
-	_, movedTo, err := svc.ReturnToCoding(ctx, "issue-1", "coding", "修复 R1 红线", "member:u1", "", "")
+	_, movedTo, err := svc.ReturnToCoding(ctx, "issue-1", "coding", "补充构建检查", "member:u1", "", "")
 	if err != nil || movedTo != "coding" {
 		t.Fatalf("return to coding failed: movedTo=%q err=%v", movedTo, err)
 	}
 
-	// 6. Fix R1 cleanly -> re-enter auto_check (new revision 12) -> PASSES -> auto-advances to review_accept!
-	if err := os.WriteFile(badFile, []byte("class DemoService { void f() { /* clean */ } }\n"), 0o644); err != nil {
+	// The plugin selects the changed test class and uses the Maven process exit status.
+	if err := os.WriteFile(filepath.Join(iss1.RepoPath, "pom.xml"), []byte("<project/>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "mvn"), []byte("#!/bin/sh\n[ \"$*\" = '-q test -Dtest=DemoServiceTest' ]\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	mu.Lock()
 	issueStatuses["issue-1"] = "auto_check"
 	issueRevs["issue-1"] = 12
@@ -237,9 +252,17 @@ func TestGovernance6StageFlow_ZeroInputFreezeAutoCheckAndWorktreeIsolation(t *te
 	waitForRunDone(t, svc, "issue-1")
 	mu.Lock()
 	stAfterPass := issueStatuses["issue-1"]
+	gateAfterPass := gateStorage["ap.gate.receipt.issue-1"]
 	mu.Unlock()
 	if stAfterPass != "review_accept" {
 		t.Fatalf("passed auto_check should auto-advance to review_accept, got %q", stAfterPass)
+	}
+	var storedGate struct {
+		Verdict   string `json:"verdict"`
+		ReceiptID string `json:"receipt_id"`
+	}
+	if err := json.Unmarshal([]byte(gateAfterPass), &storedGate); err != nil || storedGate.Verdict != "awaiting_acceptance" || storedGate.ReceiptID == "" {
+		t.Fatalf("Multica gate did not publish the finished check: %s", gateAfterPass)
 	}
 
 	// 7. Human accepts -> unlocks gate AND auto-advances to done!
@@ -260,13 +283,154 @@ func TestGovernance6StageFlow_ZeroInputFreezeAutoCheckAndWorktreeIsolation(t *te
 
 func waitForRunDone(t *testing.T, svc *Service, issueID string) {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		snap, err := svc.GetSnapshot(context.Background(), issueID, "ws-1", "", "")
-		if err == nil && snap.Gate.Status != GateStatusVerifying && len(snap.Runs) > 0 && snap.Runs[0].Status != "running" {
-			return
-		}
-		time.Sleep(80 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		svc.ledger.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for deterministic check on %s", issueID)
 	}
-	t.Fatalf("timed out waiting for deterministic check on %s", issueID)
+}
+
+func TestConcurrentVerificationLifecycle(t *testing.T) {
+	for _, mode := range []string{"finish", "shutdown"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			repoPath := initTempGitRepo(t)
+			for name, content := range map[string]string{"pom.xml": "<project/>", "ExampleTest.java": "class ExampleTest {}"} {
+				if err := os.WriteFile(filepath.Join(repoPath, name), []byte(content), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bin := t.TempDir()
+			started, release := filepath.Join(bin, "started"), filepath.Join(bin, "release")
+			t.Setenv("TEST_CHECK_STARTED", started)
+			t.Setenv("TEST_CHECK_RELEASE", release)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			script := "#!/bin/sh\n: > \"$TEST_CHECK_STARTED\"\nwhile [ ! -f \"$TEST_CHECK_RELEASE\" ]; do sleep 0.05; done\n"
+			if err := os.WriteFile(filepath.Join(bin, "mvn"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			dbPath := filepath.Join(t.TempDir(), "ledger.db")
+			ledger := openTestLedger(t, dbPath)
+			svc := NewService(ledger, nil, nil, nil, Config{BaseRepoPath: repoPath})
+			input := TriggerVerificationInput{IssueID: "issue"}
+			type result struct {
+				id      string
+				already bool
+				err     error
+			}
+			const n = 16
+			results := make(chan result, n)
+			start := make(chan struct{})
+			for range n {
+				go func() {
+					<-start
+					request, cancel := context.WithCancel(ctx)
+					id, already, err := svc.StartVerificationAsync(request, input, "")
+					cancel() // Returning from the hook must not cancel an accepted check.
+					results <- result{id, already, err}
+				}()
+			}
+			close(start)
+			var runID string
+			var launched int
+			for range n {
+				r := <-results
+				if r.err != nil || r.id == "" {
+					t.Fatalf("schedule failed: %v", r.err)
+				}
+				if runID != "" && runID != r.id {
+					t.Fatal("issued multiple run IDs")
+				}
+				runID = r.id
+				if !r.already {
+					launched++
+				}
+			}
+			if launched != 1 {
+				t.Fatalf("launched %d checks", launched)
+			}
+			snap, err := svc.GetSnapshot(ctx, "issue", "", "", "")
+			if err != nil || len(snap.Runs) != 1 || snap.Runs[0].Status != "running" || snap.Issue.ActiveRunID != runID || snap.Gate.ActiveRunID != runID {
+				t.Fatalf("unexpected in-flight status: %+v, %v", snap.Gate, err)
+			}
+			deadline := time.Now().Add(15 * time.Second)
+			for {
+				if _, err := os.Stat(started); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("checker did not start")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if mode == "finish" {
+				if err := os.WriteFile(release, nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+				waitForRunDone(t, svc, "issue")
+				snap, err := svc.GetSnapshot(ctx, "issue", "", "", "")
+				if err != nil || len(snap.Receipts) != 1 || snap.Receipts[0].RunID != runID || snap.Runs[0].Status != "passed" || snap.Gate.Status != GateStatusAwaitingAcceptance || snap.Issue.ActiveRunID != "" {
+					t.Fatalf("finished gate: %+v, %v", snap.Gate, err)
+				}
+				return
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- ledger.Close() }()
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("ledger did not cancel and drain the checker")
+			}
+			reopened := openTestLedger(t, dbPath)
+			issue, err := reopened.GetIssue(ctx, "issue")
+			if err != nil || issue.ActiveRunID != "" {
+				t.Fatalf("active run after shutdown: %q, %v", issue.ActiveRunID, err)
+			}
+			runs, err := reopened.ListVerificationRuns(ctx, "issue")
+			if err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].FinishedAt == nil || runs[0].ErrorMessage != context.Canceled.Error() {
+				t.Fatalf("canceled result: %+v, %v", runs, err)
+			}
+			receipts, err := reopened.ListDeliveryReceipts(ctx, "issue")
+			if err != nil || len(receipts) != 0 {
+				t.Fatalf("unexpected cancellation receipts: %+v, %v", receipts, err)
+			}
+		})
+	}
+}
+
+func TestVerificationWorkerRecoversCallbackPanic(t *testing.T) {
+	ledger := openTestLedger(t, ":memory:")
+	client := NewMulticaClient("", Credentials{PluginAPIURL: "http://localhost", InstallToken: "test"})
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPut {
+			panic("test callback panic")
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+	})
+	svc := NewService(ledger, nil, nil, client, Config{BaseRepoPath: t.TempDir()})
+	var previous string
+	for range 2 {
+		id, already, err := svc.StartVerificationAsync(t.Context(), TriggerVerificationInput{IssueID: "issue"}, "")
+		if err != nil || already || id == previous {
+			t.Fatalf("failed to start independent run: %v", err)
+		}
+		previous = id
+		waitForRunDone(t, svc, "issue")
+	}
+	issue, err := ledger.GetIssue(t.Context(), "issue")
+	if err != nil || issue.ActiveRunID != "" {
+		t.Fatalf("worker left an active run: %q, %v", issue.ActiveRunID, err)
+	}
+	runs, err := ledger.ListVerificationRuns(t.Context(), "issue")
+	if err != nil || len(runs) != 2 || runs[0].FinishedAt == nil || runs[1].FinishedAt == nil {
+		t.Fatalf("incomplete runs: %+v, %v", runs, err)
+	}
 }

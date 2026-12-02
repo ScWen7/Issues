@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -39,6 +38,7 @@ type Credentials struct {
 type MulticaClient struct {
 	mu       sync.RWMutex
 	credPath string
+	fallback Credentials
 	creds    Credentials
 	http     *http.Client
 }
@@ -46,8 +46,17 @@ type MulticaClient struct {
 func NewMulticaClient(credPath string, fallback Credentials) *MulticaClient {
 	c := &MulticaClient{
 		credPath: credPath,
+		fallback: fallback,
 		creds:    fallback,
-		http:     &http.Client{Timeout: 15 * time.Second},
+		http: &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if !sameOrigin(via[0].URL, req.URL) || len(via) >= 10 {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
+		},
 	}
 	c.Reload()
 	return c
@@ -58,16 +67,19 @@ func (c *MulticaClient) Reload() {
 	if c.credPath == "" {
 		return
 	}
-	raw, err := os.ReadFile(c.credPath)
-	if err != nil {
-		return
-	}
-	var parsed Credentials
-	if json.Unmarshal(raw, &parsed) != nil {
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.creds = c.fallback
+	raw, err := os.ReadFile(c.credPath)
+	if os.IsNotExist(err) {
+		return
+	}
+	// A configured file supplies both secrets, including their removal on rotation.
+	c.creds.InstallToken, c.creds.SigningSecret = "", ""
+	var parsed Credentials
+	if err != nil || json.Unmarshal(raw, &parsed) != nil {
+		return
+	}
 	if parsed.PluginAPIURL != "" {
 		c.creds.PluginAPIURL = strings.TrimRight(parsed.PluginAPIURL, "/")
 	}
@@ -83,12 +95,8 @@ func (c *MulticaClient) Reload() {
 	if parsed.InstallationID != "" {
 		c.creds.InstallationID = parsed.InstallationID
 	}
-	if parsed.InstallToken != "" {
-		c.creds.InstallToken = strings.TrimSpace(parsed.InstallToken)
-	}
-	if parsed.SigningSecret != "" {
-		c.creds.SigningSecret = strings.TrimSpace(parsed.SigningSecret)
-	}
+	c.creds.InstallToken = strings.TrimSpace(parsed.InstallToken)
+	c.creds.SigningSecret = strings.TrimSpace(parsed.SigningSecret)
 }
 
 func (c *MulticaClient) Credentials() Credentials {
@@ -110,27 +118,23 @@ func VerifyHookSignature(secret, timestamp string, body []byte, presented string
 	}
 	hexKey := strings.TrimPrefix(secret, "whsec_")
 	key, err := hex.DecodeString(hexKey)
-	if err != nil {
-		return fmt.Errorf("invalid signing secret hex: %w", err)
+	if err != nil || len(key) != sha256.Size {
+		return errors.New("invalid signing secret")
 	}
 	sec, err := strconv.ParseInt(timestamp, 10, 64)
 	if err != nil {
 		return errors.New("invalid timestamp")
 	}
 	drift := now.Sub(time.Unix(sec, 0))
-	if drift < 0 {
-		drift = -drift
-	}
-	if drift > hookTimestampTolerance {
+	if drift < -hookTimestampTolerance || drift > hookTimestampTolerance {
 		return errors.New("timestamp outside tolerance window")
 	}
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(timestamp))
 	mac.Write([]byte("."))
 	mac.Write(body)
-	expected := hex.EncodeToString(mac.Sum(nil))
-	got := strings.TrimPrefix(strings.TrimSpace(presented), "v1=")
-	if subtle.ConstantTimeCompare([]byte(expected), []byte(got)) != 1 {
+	got, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(presented), "v1="))
+	if err != nil || !hmac.Equal(mac.Sum(nil), got) {
 		return errors.New("signature mismatch")
 	}
 	return nil
@@ -160,23 +164,13 @@ func (c *MulticaClient) FetchIssue(ctx context.Context, baseURL, token, issueID 
 	if err != nil {
 		return MulticaIssueDTO{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"/issues/"+url.PathEscape(issueID), nil)
+	body, err := c.request(ctx, http.MethodGet, u+"/issues/"+url.PathEscape(issueID), tok, nil, 1<<20)
 	if err != nil {
 		return MulticaIssueDTO{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return MulticaIssueDTO{}, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return MulticaIssueDTO{}, fmt.Errorf("multica GET issue %s returned %d: %s", issueID, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out MulticaIssueDTO
 	if err := json.Unmarshal(body, &out); err != nil {
-		return MulticaIssueDTO{}, err
+		return MulticaIssueDTO{}, errors.New("invalid multica issue response")
 	}
 	return out, nil
 }
@@ -187,19 +181,9 @@ func (c *MulticaClient) ListComments(ctx context.Context, baseURL, token, issueI
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"/issues/"+url.PathEscape(issueID)+"/comments?limit=30", nil)
+	body, err := c.request(ctx, http.MethodGet, u+"/issues/"+url.PathEscape(issueID)+"/comments?limit=30", tok, nil, 2<<20)
 	if err != nil {
 		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("multica GET comments %s returned %d: %s", issueID, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var wrapped struct {
 		Comments []MulticaCommentDTO `json:"comments"`
@@ -215,7 +199,7 @@ func (c *MulticaClient) ListComments(ctx context.Context, baseURL, token, issueI
 	}
 	var list []MulticaCommentDTO
 	if err := json.Unmarshal(body, &list); err != nil {
-		return nil, err
+		return nil, errors.New("invalid multica comments response")
 	}
 	return list, nil
 }
@@ -235,23 +219,16 @@ func (c *MulticaClient) TransitionIssue(ctx context.Context, baseURL, token, iss
 		payload["handoff_note"] = strings.TrimSpace(handoffNote)
 	}
 	raw, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"/issues/"+url.PathEscape(issueID)+"/transition", bytes.NewReader(raw))
+	body, err := c.request(ctx, http.MethodPost, u+"/issues/"+url.PathEscape(issueID)+"/transition", tok, raw, 1<<20)
 	if err != nil {
 		return MulticaIssueDTO{}, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return MulticaIssueDTO{}, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return MulticaIssueDTO{}, fmt.Errorf("multica transition issue %s -> %s returned %d: %s", issueID, status, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out MulticaIssueDTO
-	_ = json.Unmarshal(body, &out)
+	if len(body) != 0 {
+		if err := json.Unmarshal(body, &out); err != nil {
+			return MulticaIssueDTO{}, errors.New("invalid multica transition response")
+		}
+	}
 	return out, nil
 }
 
@@ -262,67 +239,90 @@ func (c *MulticaClient) PostComment(ctx context.Context, baseURL, token, issueID
 		return err
 	}
 	raw, _ := json.Marshal(map[string]string{"content": content})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u+"/issues/"+url.PathEscape(issueID)+"/comments", bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return fmt.Errorf("multica POST comment returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
+	_, err = c.request(ctx, http.MethodPost, u+"/issues/"+url.PathEscape(issueID)+"/comments", tok, raw, 0)
+	return err
 }
 
 // PutWorkspaceStorage writes a workspace-scoped key using the persistent mpi_ install token
 // (required for protected ap.gate.* hard-gate keys).
 func (c *MulticaClient) PutWorkspaceStorage(ctx context.Context, key string, val any) error {
-	creds := c.Credentials()
-	if creds.PluginAPIURL == "" || creds.InstallToken == "" {
-		return errors.New("multica persistent install token not configured")
+	u, token, err := c.resolveAuth("", "")
+	if err != nil {
+		return err
 	}
 	encodedVal, err := json.Marshal(val)
 	if err != nil {
-		return err
+		return errors.New("invalid multica storage value")
 	}
 	body, _ := json.Marshal(map[string]string{"value": string(encodedVal)})
-	endpoint := strings.TrimRight(creds.PluginAPIURL, "/") + "/storage/workspace/" + url.PathEscape(key)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
+	_, err = c.request(ctx, http.MethodPut, u+"/storage/workspace/"+url.PathEscape(key), token, body, 0)
+	return err
+}
+
+// Only successful responses that callers consume are read. Upstream error bodies
+// and transport URLs can contain credentials and must stay out of returned errors.
+func (c *MulticaClient) request(ctx context.Context, method, endpoint, token string, payload []byte, limit int64) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return nil, errors.New("invalid multica request")
 	}
-	req.Header.Set("Authorization", "Bearer "+creds.InstallToken)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.New("multica request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return fmt.Errorf("multica PUT storage %s returned %d: %s", key, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("multica %s returned HTTP %d", method, resp.StatusCode)
 	}
-	return nil
+	if limit == 0 {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errors.New("invalid or oversized multica response")
+	}
+	return data, nil
 }
 
 func (c *MulticaClient) resolveAuth(baseURL, token string) (string, string, error) {
 	creds := c.Credentials()
-	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if u == "" {
-		u = strings.TrimRight(creds.PluginAPIURL, "/")
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		baseURL = creds.PluginAPIURL
 	}
-	tok := strings.TrimSpace(token)
-	if tok == "" {
-		tok = creds.InstallToken
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("invalid multica plugin API URL")
 	}
-	if u == "" || tok == "" {
-		return "", "", errors.New("multica plugin api url or token not configured")
+	if token = strings.TrimSpace(token); token == "" {
+		configured, err := url.Parse(creds.PluginAPIURL)
+		if err != nil || !sameOrigin(configured, u) {
+			return "", "", errors.New("multica callback origin differs from configured installation")
+		}
+		token = creds.InstallToken
 	}
-	return u, tok, nil
+	if token == "" {
+		return "", "", errors.New("multica token not configured")
+	}
+	return strings.TrimRight(u.String(), "/"), token, nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }

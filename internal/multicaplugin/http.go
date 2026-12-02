@@ -5,11 +5,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
 
@@ -49,10 +52,24 @@ func NewHookHandler(svc *Service) http.Handler {
 	return mux
 }
 
+func readPluginBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
+	body, err := io.ReadAll(r.Body)
+	if err == nil {
+		return body, true
+	}
+	status := http.StatusBadRequest
+	var limit *http.MaxBytesError
+	if errors.As(err, &limit) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	writeJSON(w, status, map[string]string{"error": http.StatusText(status)})
+	return nil, false
+}
+
 func handlePluginHook(svc *Service, w http.ResponseWriter, r *http.Request) {
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "read body failed"})
+	rawBody, ok := readPluginBody(w, r)
+	if !ok {
 		return
 	}
 	creds := svc.Multica().Credentials()
@@ -79,8 +96,9 @@ func handlePluginHook(svc *Service, w http.ResponseWriter, r *http.Request) {
 	}
 
 	var inputMap map[string]any
-	if len(env.Input) > 0 {
-		_ = json.Unmarshal(env.Input, &inputMap)
+	if len(env.Input) > 0 && json.Unmarshal(env.Input, &inputMap) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid hook input"})
+		return
 	}
 	issueID := env.IssueID
 	if issueID == "" {
@@ -124,7 +142,10 @@ func handlePluginHook(svc *Service, w http.ResponseWriter, r *http.Request) {
 
 	case "submit_draft":
 		var parsed SubmitDraftInput
-		_ = json.Unmarshal(env.Input, &parsed)
+		if len(env.Input) > 0 && json.Unmarshal(env.Input, &parsed) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid draft input"})
+			return
+		}
 		if parsed.IssueID == "" {
 			parsed.IssueID = issueID
 		}
@@ -289,7 +310,7 @@ func NewAdminAPIHandler(svc *Service, knowledgeStore repo.Store) http.Handler {
 	mux.HandleFunc("GET /api/governance/issues/{id}", func(w http.ResponseWriter, r *http.Request) {
 		snap, err := svc.GetSnapshot(r.Context(), r.PathValue("id"), "", "", "")
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			writeAdminError(w, err, http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, snap)
@@ -298,12 +319,16 @@ func NewAdminAPIHandler(svc *Service, knowledgeStore repo.Store) http.Handler {
 		var body struct {
 			RequireReceiptForDone bool `json:"requireReceiptForDone"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		data, ok := readPluginBody(w, r)
+		if !ok {
+			return
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gate input"})
 			return
 		}
 		if err := svc.EnableProjectGate(r.Context(), r.PathValue("id"), body.RequireReceiptForDone); err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			writeAdminError(w, err, http.StatusBadGateway)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "projectId": r.PathValue("id"), "requireReceiptForDone": body.RequireReceiptForDone})
@@ -313,26 +338,71 @@ func NewAdminAPIHandler(svc *Service, knowledgeStore repo.Store) http.Handler {
 		if filter.ProjectID != "" {
 			filter.Scope = "effective"
 		}
+		if svc != nil && svc.Knowledge() != nil {
+			if err := svc.Knowledge().ExpireStaleItems(r.Context(), filter.ProjectID); err != nil {
+				writeAdminError(w, err, http.StatusInternalServerError)
+				return
+			}
+		}
 		items, err := knowledgeStore.ListKnowledgeItems(r.Context(), filter)
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeAdminError(w, err, http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": nonNilSlice(items)})
 	})
 	mux.HandleFunc("POST /api/knowledge/{id}/adopt", func(w http.ResponseWriter, r *http.Request) {
-		item, err := svc.Knowledge().AdoptCandidate(r.Context(), r.PathValue("id"))
-		if errors.Is(err, repo.ErrNotFound) {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+		if _, ok := readPluginBody(w, r); !ok {
 			return
 		}
+		item, err := svc.Knowledge().AdoptCandidate(r.Context(), r.PathValue("id"))
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			writeAdminError(w, err, http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, item)
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && !allowAdminOrigin(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden origin"})
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func allowAdminOrigin(r *http.Request) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	u, err := url.Parse(origins[0])
+	if err != nil || u.User != nil || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if !strings.EqualFold(u.Hostname(), "localhost") && !net.ParseIP(u.Hostname()).IsLoopback() {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return sameOrigin(u, &url.URL{Scheme: scheme, Host: r.Host})
+}
+
+func writeAdminError(w http.ResponseWriter, err error, status int) {
+	switch {
+	case errors.Is(err, repo.ErrNotFound), errors.Is(err, ErrNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, knowledge.ErrInvalidState):
+		status = http.StatusConflict
+	case errors.Is(err, errIssueIDRequired), errors.Is(err, knowledge.ErrInvalid), errors.Is(err, knowledge.ErrNotAccessible):
+		status = http.StatusBadRequest
+	}
+	writeJSON(w, status, map[string]string{"error": http.StatusText(status)})
 }
 
 func strField(m map[string]any, key string) string {

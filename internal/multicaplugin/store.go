@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -121,6 +122,11 @@ CREATE INDEX IF NOT EXISTS idx_pdr_issue ON plugin_delivery_receipts(issue_id, c
 // LedgerStore persists Multica-keyed governance state in SQLite.
 type LedgerStore struct {
 	db *sql.DB
+	// Close cancels and drains verification workers before closing their database.
+	workerMu      sync.Mutex
+	workers       sync.WaitGroup
+	workerCtx     context.Context
+	cancelWorkers context.CancelFunc
 }
 
 // OpenLedgerStore opens (or creates) the SQLite database and applies the governance schema + migrations.
@@ -157,13 +163,18 @@ func OpenLedgerStore(ctx context.Context, dbPath string) (*LedgerStore, error) {
 			return nil, fmt.Errorf("migrate ledger schema (%s): %w", stmt, mErr)
 		}
 	}
-	return &LedgerStore{db: db}, nil
+	workerCtx, cancel := context.WithCancel(context.Background())
+	return &LedgerStore{db: db, workerCtx: workerCtx, cancelWorkers: cancel}, nil
 }
 
 func (s *LedgerStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	s.workerMu.Lock()
+	s.cancelWorkers()
+	s.workerMu.Unlock()
+	s.workers.Wait()
 	return s.db.Close()
 }
 
@@ -196,7 +207,6 @@ ON CONFLICT(issue_id) DO UPDATE SET
 	prd_version = excluded.prd_version,
 	tech_plan_version = excluded.tech_plan_version,
 	stage_sops_json = excluded.stage_sops_json,
-	active_run_id = excluded.active_run_id,
 	updated_at = excluded.updated_at
 `,
 		item.IssueID, item.Identifier, item.Title, item.WorkspaceID, item.ProjectID, item.MulticaStatus,
@@ -250,7 +260,10 @@ FROM plugin_issues ORDER BY updated_at DESC`)
 		}
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 type rowScanner interface {
@@ -360,7 +373,10 @@ func (s *LedgerStore) ListSOPEvidence(ctx context.Context, issueID string) (map[
 			out[stage] = items
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *LedgerStore) InsertArtifactVersion(ctx context.Context, v ArtifactVersion) error {
@@ -405,7 +421,10 @@ ORDER BY version DESC`, issueID, string(artType))
 		v.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 		out = append(out, v)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *LedgerStore) MarkTechPlansStale(ctx context.Context, issueID string, newPRDVersion int, reason string) (int64, error) {
@@ -421,6 +440,16 @@ WHERE issue_id = ? AND artifact_type = 'tech_plan' AND bound_prd_version < ? AND
 }
 
 func (s *LedgerStore) UpsertVerificationRun(ctx context.Context, r VerificationRun) error {
+	return s.saveVerificationRun(ctx, r, nil)
+}
+
+// Publish the run, its active marker and its optional final receipt together.
+func (s *LedgerStore) saveVerificationRun(ctx context.Context, r VerificationRun, receipt *DeliveryReceipt) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if r.StartedAt.IsZero() {
 		r.StartedAt = time.Now().UTC()
 	}
@@ -433,7 +462,7 @@ func (s *LedgerStore) UpsertVerificationRun(ctx context.Context, r VerificationR
 	if r.FinishedAt != nil {
 		finishedStr = sql.NullString{String: r.FinishedAt.UTC().Format(time.RFC3339Nano), Valid: true}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO plugin_verification_runs (
 	id, issue_id, status, trigger_src, entry_revision, prd_version, tech_plan_version,
 	repo_path, base_ref, head_commit, checker_passed, checker_report_json, diff_snippet,
@@ -452,7 +481,23 @@ ON CONFLICT(id) DO UPDATE SET
 		r.RepoPath, r.BaseRef, r.HeadCommit, boolToInt(r.CheckerPassed), reportJSON, r.DiffSnippet,
 		r.Summary, r.ErrorMessage, r.StartedAt.UTC().Format(time.RFC3339Nano), finishedStr,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if r.Status == "running" {
+		_, err = tx.ExecContext(ctx, "UPDATE plugin_issues SET active_run_id = ?, repo_path = ?, base_ref = ? WHERE issue_id = ?", r.ID, r.RepoPath, r.BaseRef, r.IssueID)
+	} else {
+		_, err = tx.ExecContext(ctx, "UPDATE plugin_issues SET active_run_id = '' WHERE issue_id = ? AND active_run_id = ?", r.IssueID, r.ID)
+	}
+	if err != nil {
+		return err
+	}
+	if receipt != nil {
+		if err := upsertDeliveryReceipt(ctx, tx, *receipt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *LedgerStore) ListVerificationRuns(ctx context.Context, issueID string) ([]VerificationRun, error) {
@@ -494,10 +539,19 @@ ORDER BY started_at DESC LIMIT 20`, issueID)
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *LedgerStore) UpsertDeliveryReceipt(ctx context.Context, rec DeliveryReceipt) error {
+	return upsertDeliveryReceipt(ctx, s.db, rec)
+}
+
+func upsertDeliveryReceipt(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, rec DeliveryReceipt) error {
 	if rec.CreatedAt.IsZero() {
 		rec.CreatedAt = time.Now().UTC()
 	}
@@ -510,7 +564,7 @@ func (s *LedgerStore) UpsertDeliveryReceipt(ctx context.Context, rec DeliveryRec
 	if rec.AcceptedAt != nil {
 		acceptedAt = sql.NullString{String: rec.AcceptedAt.UTC().Format(time.RFC3339Nano), Valid: true}
 	}
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO plugin_delivery_receipts (
 	id, issue_id, run_id, prd_version, tech_plan_version, commit_sha, verdict,
 	accepted, accepted_by, accepted_at, reject_reason, stale, stale_reason,
@@ -571,7 +625,10 @@ ORDER BY created_at DESC LIMIT 20`, issueID)
 		rec.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *LedgerStore) MarkReceiptsStale(ctx context.Context, issueID, reason string) (int64, error) {

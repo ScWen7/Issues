@@ -46,10 +46,12 @@ type Service struct {
 	multica        *MulticaClient
 	cfg            Config
 
-	mu      sync.Mutex
-	running map[string]string // issueID -> active runID
+	issues sync.Map // issueID -> *issueWork
+}
 
-	wtLocks sync.Map // issueID -> *sync.Mutex
+type issueWork struct {
+	mu    sync.Mutex
+	runID string // Set after scheduling commits, retained until callbacks finish.
 }
 
 func NewService(ledger *LedgerStore, knowledgeSvc *knowledge.Service, knowledgeStore repo.Store, multica *MulticaClient, cfg Config) *Service {
@@ -69,7 +71,6 @@ func NewService(ledger *LedgerStore, knowledgeSvc *knowledge.Service, knowledgeS
 		knowledgeStore: knowledgeStore,
 		multica:        multica,
 		cfg:            cfg,
-		running:        make(map[string]string),
 	}
 }
 
@@ -78,12 +79,13 @@ func (s *Service) KnowledgeStore() repo.Store    { return s.knowledgeStore }
 func (s *Service) Multica() *MulticaClient       { return s.multica }
 func (s *Service) Config() Config                { return s.cfg }
 
-func (s *Service) lockForIssue(issueID string) *sync.Mutex {
-	v, _ := s.wtLocks.LoadOrStore(issueID, &sync.Mutex{})
-	return v.(*sync.Mutex)
+func (s *Service) workForIssue(issueID string) *issueWork {
+	v, _ := s.issues.LoadOrStore(issueID, &issueWork{})
+	return v.(*issueWork)
 }
 
 var nonSlugRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+var errIssueIDRequired = errors.New("issue_id is required")
 
 // ensureIssueWorktree guarantees an isolated git worktree dedicated solely to this issue UUID,
 // persisting repoPath + baseRef so restarts reuse the exact directory with uncommitted edits intact.
@@ -94,10 +96,6 @@ func (s *Service) ensureIssueWorktree(ctx context.Context, item *GovernedIssue) 
 		}
 		return
 	}
-	mu := s.lockForIssue(item.IssueID)
-	mu.Lock()
-	defer mu.Unlock()
-
 	// If already assigned a dedicated directory under WorktreeRoot and valid git worktree, reuse it!
 	if item.RepoPath != "" && strings.HasPrefix(item.RepoPath, s.cfg.WorktreeRoot) {
 		if isValidGitDir(ctx, item.RepoPath) {
@@ -180,8 +178,15 @@ func gitRevParseHead(ctx context.Context, dir string) (string, error) {
 func (s *Service) EnsureIssue(ctx context.Context, issueID, workspaceID, cbURL, cbToken string) (GovernedIssue, error) {
 	issueID = strings.TrimSpace(issueID)
 	if issueID == "" {
-		return GovernedIssue{}, errors.New("issue_id is required")
+		return GovernedIssue{}, errIssueIDRequired
 	}
+	work := s.workForIssue(issueID)
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	return s.ensureIssueLocked(ctx, issueID, workspaceID, cbURL, cbToken)
+}
+
+func (s *Service) ensureIssueLocked(ctx context.Context, issueID, workspaceID, cbURL, cbToken string) (GovernedIssue, error) {
 	item, err := s.ledger.GetIssue(ctx, issueID)
 	if errors.Is(err, ErrNotFound) {
 		item = GovernedIssue{
@@ -428,14 +433,15 @@ func (s *Service) computeGateState(
 		VerifyHint:         verifyHint,
 	}
 
-	s.mu.Lock()
-	activeRun := s.running[iss.IssueID]
-	s.mu.Unlock()
-	if activeRun != "" {
+	work := s.workForIssue(iss.IssueID)
+	work.mu.Lock()
+	activeRun := work.runID
+	work.mu.Unlock()
+	if activeRun != "" && activeRun == iss.ActiveRunID {
 		state.Status = GateStatusVerifying
 		state.StatusLabel = "检查中"
 		state.ActiveRunID = activeRun
-		state.BlockReasons = append(state.BlockReasons, "确定性检查正在执行（增量红线扫描与仓库定向测试），完成后将自动更新")
+		state.BlockReasons = append(state.BlockReasons, "确定性检查正在执行（变更快照与仓库定向检查），完成后将自动更新")
 		return state
 	}
 
@@ -942,11 +948,24 @@ type TriggerVerificationInput struct {
 }
 
 // StartVerificationAsync validates & deduplicates, immediately returns (runID, alreadyRunning),
-// and runs PURE deterministic checks (incremental git diff redlines + targeted repo tests)
+// and runs PURE deterministic checks (workspace diff + targeted repo tests)
 // in the background. On pass, automatically advances auto_check -> review_accept;
 // on fail, STAYS in auto_check waiting for human inspection and explicit "return to coding".
 func (s *Service) StartVerificationAsync(ctx context.Context, in TriggerVerificationInput, workspaceID string) (string, bool, error) {
-	iss, err := s.EnsureIssue(ctx, in.IssueID, workspaceID, "", "")
+	issueID := strings.TrimSpace(in.IssueID)
+	if issueID == "" {
+		return "", false, errIssueIDRequired
+	}
+	work := s.workForIssue(issueID)
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if work.runID != "" {
+		return work.runID, true, nil
+	}
+	iss, err := s.ensureIssueLocked(ctx, issueID, workspaceID, "", "")
 	if err != nil {
 		return "", false, err
 	}
@@ -957,14 +976,7 @@ func (s *Service) StartVerificationAsync(ctx context.Context, in TriggerVerifica
 		iss.BaseRef = strings.TrimSpace(in.BaseRef)
 	}
 
-	s.mu.Lock()
-	if existing, ok := s.running[iss.IssueID]; ok && existing != "" {
-		s.mu.Unlock()
-		return existing, true, nil
-	}
 	runID := "chk-" + uuid.NewString()[:8]
-	s.running[iss.IssueID] = runID
-	s.mu.Unlock()
 
 	trigger := strings.TrimSpace(in.Trigger)
 	if trigger == "" {
@@ -987,44 +999,59 @@ func (s *Service) StartVerificationAsync(ctx context.Context, in TriggerVerifica
 		BaseRef:         iss.BaseRef,
 		StartedAt:       time.Now().UTC(),
 	}
-	iss.ActiveRunID = runID
-	_ = s.ledger.UpsertIssue(ctx, iss)
-	if err := s.ledger.UpsertVerificationRun(ctx, run); err != nil {
-		s.clearRunning(iss.IssueID, runID)
+	s.ledger.workerMu.Lock()
+	defer s.ledger.workerMu.Unlock()
+	if err := s.ledger.workerCtx.Err(); err != nil {
 		return "", false, err
 	}
-
-	go s.executeDeterministicCheckBackground(iss, run)
+	if err := s.ledger.UpsertVerificationRun(ctx, run); err != nil {
+		return "", false, err
+	}
+	work.runID = runID
+	s.ledger.workers.Go(func() {
+		defer func() {
+			work.mu.Lock()
+			work.runID = ""
+			work.mu.Unlock()
+		}()
+		s.executeDeterministicCheckBackground(iss, run)
+	})
 	return runID, false, nil
 }
 
-func (s *Service) clearRunning(issueID, runID string) {
-	s.mu.Lock()
-	if s.running[issueID] == runID {
-		delete(s.running, issueID)
-	}
-	s.mu.Unlock()
-}
-
 func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run VerificationRun) {
-	defer s.clearRunning(iss.IssueID, run.ID)
-	bgCtx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	bgCtx, cancel := context.WithTimeout(s.ledger.workerCtx, 4*time.Minute)
 	defer cancel()
+	published := false
+	defer func() {
+		reason := "verification result could not be saved"
+		if recover() != nil {
+			reason = "verification worker panicked"
+			slog.Error(reason, "run_id", run.ID)
+		} else if bgCtx.Err() != nil {
+			reason = bgCtx.Err().Error()
+		}
+		if !published {
+			now := time.Now().UTC()
+			run.Status, run.Summary, run.ErrorMessage = "failed", reason, reason
+			run.CheckerPassed, run.FinishedAt = false, &now
+			if err := s.ledger.UpsertVerificationRun(context.WithoutCancel(bgCtx), run); err != nil {
+				slog.Error("save failed verification", "run_id", run.ID, "err", err)
+			}
+		}
+	}()
 
-	// 1. Resolve deterministic Checker profile for the target repository.
-	proj := domain.Project{
-		ID:                s.cfg.DefaultProjectID,
-		RepoPath:          run.RepoPath,
-		CheckerProfileRef: "reporthub-default",
+	spec := checker.Spec{ID: "multica:auto_check", Name: "确定性检查"}
+	if command := detectTargetedRepoCommand(bgCtx, run.RepoPath, run.BaseRef); command != nil {
+		spec.Commands = []domain.CheckerCommand{*command}
 	}
-	profile := checker.ResolveEffectiveProfile(run.RepoPath, proj)
-
-	// 2. Append deterministic targeted repo build/test command when applicable (e.g. Maven Java tests).
-	if extraCmd := detectTargetedRepoCommand(run.RepoPath, run.BaseRef); extraCmd != nil {
-		profile.Commands = append(profile.Commands, *extraCmd)
+	report, diffText, checkErr := checker.Run(bgCtx, run.RepoPath, spec, run.BaseRef, 0)
+	if bgCtx.Err() != nil {
+		return
 	}
-
-	report, diffText, checkErr := checker.RunProfileWithDiff(bgCtx, run.RepoPath, profile, run.BaseRef, 0)
+	if len(spec.Commands) == 0 {
+		report.Passed = false
+	}
 	if checkErr != nil {
 		report.Passed = false
 		report.DiffError = checkErr.Error()
@@ -1043,22 +1070,13 @@ func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run Ver
 	run.FinishedAt = &now
 	if passed {
 		run.Status = "passed"
-		run.Summary = fmt.Sprintf("确定性检查全部通过（变更 %d 个文件，阻断红线 0 条，检查命令 %d 项全部绿灯）", len(report.ChangedFiles), len(report.CommandResults))
+		run.Summary = fmt.Sprintf("确定性检查通过（变更 %d 个文件，已通过 %d 项检查命令）", len(report.ChangedFiles), len(report.CommandResults))
 	} else {
 		run.Status = "failed"
 		run.ErrorMessage = "确定性检查未通过"
 		run.Summary = strings.Join(collectRunBlockers(run), "；")
 	}
-	_ = s.ledger.UpsertVerificationRun(bgCtx, run)
-
-	// Record honest SOP checklist evidence for the auto_check stage!
-	redlineBlockers := 0
-	for _, f := range report.DiffFindings {
-		if f.Severity == domain.DiffSeverityBlock {
-			redlineBlockers++
-		}
-	}
-	cmdAllPassed := true
+	cmdAllPassed := len(report.CommandResults) > 0
 	cmdNames := make([]string, 0, len(report.CommandResults))
 	for _, c := range report.CommandResults {
 		cmdNames = append(cmdNames, fmt.Sprintf("%s(%s)", c.Name, passLabel(c.Passed)))
@@ -1067,13 +1085,13 @@ func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run Ver
 		}
 	}
 	if len(cmdNames) == 0 {
-		cmdNames = []string{"无源码编译项需执行"}
+		cmdNames = []string{"未配置检查命令"}
 	}
-	_ = s.ledger.UpsertSOPEvidence(bgCtx, iss.IssueID, "auto_check", iss.StageSOPs["auto_check"], []ChecklistEvidenceItem{
+	if err := s.ledger.UpsertSOPEvidence(bgCtx, iss.IssueID, "auto_check", iss.StageSOPs["auto_check"], []ChecklistEvidenceItem{
 		{
-			Item:      "增量 git diff 阻断红线命中数为 0",
-			Evidenced: redlineBlockers == 0 && report.DiffError == "",
-			Evidence:  fmt.Sprintf("扫描 %d 个变更文件，阻断红线 %d 条", len(report.ChangedFiles), redlineBlockers),
+			Item:      "已采集工作区变更快照",
+			Evidenced: report.DiffScanned,
+			Evidence:  fmt.Sprintf("变更 %d 个文件", len(report.ChangedFiles)),
 		},
 		{
 			Item:      "仓库确定性编译与定向单测全部通过",
@@ -1085,14 +1103,15 @@ func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run Ver
 			Evidenced: run.HeadCommit != "",
 			Evidence:  fmt.Sprintf("PRD v%d · 方案 v%d · 快照 %s", run.PRDVersion, run.TechPlanVersion, runtime.FormatSnapshotShort(run.HeadCommit)),
 		},
-	})
+	}); err != nil {
+		return
+	}
 
 	latestIss, err := s.ledger.GetIssue(bgCtx, iss.IssueID)
-	if err == nil {
-		iss = latestIss
+	if err != nil {
+		return
 	}
-	iss.ActiveRunID = ""
-	_ = s.ledger.UpsertIssue(bgCtx, iss)
+	iss = latestIss
 
 	staleDuringRun := iss.PRDVersion != run.PRDVersion || iss.TechPlanVersion != run.TechPlanVersion
 	staleReason := ""
@@ -1118,9 +1137,12 @@ func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run Ver
 		CheckerReport:   &report,
 		CreatedAt:       now,
 	}
-	_ = s.ledger.UpsertDeliveryReceipt(bgCtx, receipt)
+	if err := s.ledger.saveVerificationRun(bgCtx, run, &receipt); err != nil {
+		return
+	}
+	published = true
 
-	if !passed && s.knowledge != nil {
+	if !passed && len(report.CommandResults) > 0 && s.knowledge != nil {
 		s.distillFailureKnowledgeCandidate(bgCtx, iss, run)
 	}
 
@@ -1158,14 +1180,14 @@ func (s *Service) executeDeterministicCheckBackground(iss GovernedIssue, run Ver
 
 // detectTargetedRepoCommand inspects changed files in a git repo and builds a fast,
 // deterministic repo verification command (e.g. Maven targeted JUnit test for ReportHub Java repos).
-func detectTargetedRepoCommand(repoPath, baseRef string) *domain.CheckerCommand {
+func detectTargetedRepoCommand(ctx context.Context, repoPath, baseRef string) *domain.CheckerCommand {
 	if repoPath == "" {
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(repoPath, "pom.xml")); err != nil {
 		return nil
 	}
-	changed := listChangedFilesQuick(context.Background(), repoPath, baseRef)
+	changed := listChangedFilesQuick(ctx, repoPath, baseRef)
 	var javaChanged bool
 	testNames := make(map[string]struct{})
 	for _, f := range changed {
@@ -1466,20 +1488,11 @@ func (s *Service) distillFailureKnowledgeCandidate(ctx context.Context, iss Gove
 	if len(blockers) == 0 {
 		return
 	}
-	kind := domain.KnowledgeKindPitfall
-	title := fmt.Sprintf("[%s] 确定性检查拦截：%s", iss.Identifier, firstLine(blockers[0], 46))
-	tags := []string{"checker", "redline", iss.Identifier}
-	if run.CheckerReport != nil && len(run.CheckerReport.DiffFindings) > 0 {
-		f := run.CheckerReport.DiffFindings[0]
-		kind = domain.KnowledgeKindConvention
-		title = fmt.Sprintf("[%s] 命中增量红线 %s（%s）", iss.Identifier, f.RuleID, f.RuleName)
-		tags = append(tags, f.RuleID, f.File)
-	}
 	_, _ = s.knowledge.CreateItem(ctx, domain.KnowledgeItem{
 		ProjectID:      s.cfg.DefaultProjectID,
-		Tags:           tags,
-		Kind:           kind,
-		Title:          title,
+		Tags:           []string{"checker", iss.Identifier},
+		Kind:           domain.KnowledgeKindPitfall,
+		Title:          fmt.Sprintf("[%s] 确定性检查拦截：%s", iss.Identifier, firstLine(blockers[0], 46)),
 		Content:        fmt.Sprintf("工单 %s 在确定性检查轮次 %s 中被拦截：%s。建议在同类开发前通过 SOP/知识注入提前规避。", iss.Identifier, run.ID, strings.Join(blockers, "；")),
 		EvidenceAnchor: fmt.Sprintf("Multica Issue %s / Run %s", iss.Identifier, run.ID),
 		Confidence:     0.85,
@@ -1492,7 +1505,9 @@ func (s *Service) distillFailureKnowledgeCandidate(ctx context.Context, iss Gove
 func collectRunBlockers(run VerificationRun) []string {
 	var out []string
 	if run.CheckerReport != nil {
-		if run.CheckerReport.DiffError != "" {
+		if len(run.CheckerReport.CommandResults) == 0 && len(run.CheckerReport.SkippedChecks) > 0 {
+			out = append(out, run.CheckerReport.SkippedChecks...)
+		} else if run.CheckerReport.DiffError != "" {
 			out = append(out, "增量 diff 扫描失败："+run.CheckerReport.DiffError)
 		}
 		for _, c := range run.CheckerReport.CommandResults {
@@ -1520,14 +1535,7 @@ func formatVerificationComment(iss GovernedIssue, run VerificationRun, rec Deliv
 	fmt.Fprintf(&b, "- **绑定版本**：PRD **v%d** · 技术方案 **v%d** · 代码快照 `%s`\n",
 		rec.PRDVersion, rec.TechPlanVersion, runtime.FormatSnapshotShort(rec.CommitSHA))
 	if run.CheckerReport != nil {
-		blockCnt := 0
-		for _, f := range run.CheckerReport.DiffFindings {
-			if f.Severity == domain.DiffSeverityBlock {
-				blockCnt++
-			}
-		}
-		fmt.Fprintf(&b, "- **增量红线**：%s（变更 %d 文件，阻断红线 %d 条，人工提醒项 %d 条）\n",
-			passLabel(blockCnt == 0 && run.CheckerReport.DiffError == ""), len(run.CheckerReport.ChangedFiles), blockCnt, len(run.CheckerReport.ManualConfirmItems))
+		fmt.Fprintf(&b, "- **变更快照**：%s（变更 %d 个文件）\n", passLabel(run.CheckerReport.DiffScanned), len(run.CheckerReport.ChangedFiles))
 		for _, c := range run.CheckerReport.CommandResults {
 			fmt.Fprintf(&b, "- **仓库检查 · %s**：%s（`%s`）\n", c.Name, passLabel(c.Passed), c.Command)
 		}
@@ -1537,7 +1545,7 @@ func formatVerificationComment(iss GovernedIssue, run VerificationRun, rec Deliv
 		for _, bl := range blockers {
 			fmt.Fprintf(&b, "- %s\n", bl)
 		}
-		b.WriteString("\n> 已停留在 **确定性检查** 列并沉淀 1 条知识候选；核对原因后可在右侧面板点击「退回编码修复」。\n")
+		b.WriteString("\n> 已停留在 **确定性检查** 列；核对原因后可在右侧面板点击「退回编码修复」。\n")
 	} else if advancedToReview {
 		b.WriteString("\n> 工单已自动推进至 **人工验收**，请在右侧面板核对体验信息并点击「验收通过并关单」。\n")
 	}
