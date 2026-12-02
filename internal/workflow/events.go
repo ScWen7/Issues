@@ -43,16 +43,20 @@ func (h *EventHub) Subscribe(runID string) (<-chan domain.AttemptEvent, func()) 
 }
 
 // Publish broadcasts an event to all subscribers of ev.RunID without blocking slow readers.
+// Overflowing subscribers are removed and closed so the SSE handler finishes and the client reconnects from lastSentSeq.
 func (h *EventHub) Publish(ev domain.AttemptEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for ch := range h.subs[ev.RunID] {
+	subs := h.subs[ev.RunID]
+	for ch := range subs {
 		select {
 		case ch <- ev:
 		default:
-			// Disconnect rather than silently skipping a persisted event.
-			delete(h.subs[ev.RunID], ch)
+			delete(subs, ch)
 			close(ch)
 		}
+	}
+	if len(subs) == 0 {
+		delete(h.subs, ev.RunID)
 	}
 }

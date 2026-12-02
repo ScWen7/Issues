@@ -19,6 +19,7 @@ import (
 )
 
 func TestTwoLayerFlowAndStageSOPArchitecture(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -344,6 +345,7 @@ func TestTwoLayerFlowAndStageSOPArchitecture(t *testing.T) {
 }
 
 func TestPlanStageWithHeterogeneousReviewAndNoPrematureReceipt(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -531,6 +533,7 @@ func TestPlanStageWithHeterogeneousReviewAndNoPrematureReceipt(t *testing.T) {
 }
 
 func TestReplyStageClearsResumeSessionWhenAliasModelChanges(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 

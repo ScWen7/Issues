@@ -38,19 +38,6 @@ func (e *Engine) BuildRunProgress(
 	)
 }
 
-// BuildRunProgressWithSOPs computes RunProgress without planNodes (backward-compatible wrapper).
-func BuildRunProgressWithSOPs(
-	task domain.Task,
-	run domain.Run,
-	activations []domain.NodeActivation,
-	attempts []domain.NodeAttempt,
-	gates []domain.HumanGate,
-	receipts []domain.DeliveryReceipt,
-	resolveSOP func(domain.StageKey, *domain.NodeActivation) domain.StageSOP,
-) domain.RunProgress {
-	return BuildRunProgressWithPlanNodes(task, run, activations, attempts, gates, receipts, nil, resolveSOP)
-}
-
 // BuildRunProgressWithPlanNodes computes the authoritative 2-layer RunProgress including dynamic StagePlanNodes.
 func BuildRunProgressWithPlanNodes(
 	task domain.Task,
@@ -177,9 +164,17 @@ func BuildRunProgressWithPlanNodes(
 
 				var nodeSteps []domain.StepProgress
 				if pn.Spec.EffectiveKind() == domain.PlanNodeKindSubSOP && pn.Spec.ForEach == nil {
-					nodeSteps, _ = projectStepsProgress(nodeSOP, act, pn.ID, attempts, false, stage.Key, task.AgreementVersion, pn.NodeKey == domain.SOPKeyFinalGate)
+					nodeSteps, _ = projectStepsProgress(nodeSOP, act, pn.ID, attempts, false, stage.Key, task.AgreementVersion, pn.NodeKey == domain.SOPKeyFinalGate, hasWorkspaceAnchor(run, pn.Spec.RepoKey, nodeSOP.TargetRepo))
 				}
 
+				if pn.Status == domain.PlanNodeStatusSucceeded {
+					for _, step := range nodeSteps {
+						if step.Stale {
+							pn.Status = domain.PlanNodeStatusPending
+							break
+						}
+					}
+				}
 				var sigMap map[string]any
 				if pn.HumanSignalJSON != "" {
 					_ = json.Unmarshal([]byte(pn.HumanSignalJSON), &sigMap)
@@ -226,7 +221,7 @@ func BuildRunProgressWithPlanNodes(
 				}
 				sp.SOPID = nodeSOP.ID
 				sp.SOPName = nodeSOP.Name
-				steps, meta := projectStepsProgress(nodeSOP, act, sp.PlanNodes[0].ID, attempts, false, stage.Key, task.AgreementVersion, sp.PlanNodes[0].NodeKey == domain.SOPKeyFinalGate)
+				steps, meta := projectStepsProgress(nodeSOP, act, sp.PlanNodes[0].ID, attempts, false, stage.Key, task.AgreementVersion, sp.PlanNodes[0].NodeKey == domain.SOPKeyFinalGate, hasWorkspaceAnchor(run, sp.PlanNodes[0].RepoKey, nodeSOP.TargetRepo))
 				sp.Steps = steps
 				sp.ActiveStepKey = meta.activeStepKey
 				sp.Status = deriveStageStatus(stage.Key, act, sp.Steps, pendingGateByStage[stage.Key], meta)
@@ -310,7 +305,7 @@ func BuildRunProgressWithPlanNodes(
 
 		// Standard non-DAG stage step projection.
 		useRunFallback := act == nil || act.SOPSnapshot == nil
-		steps, meta := projectStepsProgress(sop, act, "", attempts, useRunFallback, stage.Key, task.AgreementVersion, false)
+		steps, meta := projectStepsProgress(sop, act, "", attempts, useRunFallback, stage.Key, task.AgreementVersion, false, hasWorkspaceAnchor(run, "", sop.TargetRepo))
 		sp.Steps = steps
 		sp.ActiveStepKey = meta.activeStepKey
 		sp.Status = deriveStageStatus(stage.Key, act, sp.Steps, pendingGateByStage[stage.Key], meta)
@@ -360,7 +355,7 @@ func projectStepsProgress(
 	useRunFallback bool,
 	stageKey domain.StageKey,
 	agreementVersion int,
-	isFinalGate bool,
+	isFinalGate, gitBound bool,
 ) ([]domain.StepProgress, stepScanMeta) {
 	meta := stepScanMeta{
 		allSatisfied: len(sop.Steps) > 0,
@@ -406,7 +401,7 @@ func projectStepsProgress(
 			stepProg.ResolvedModel = latest.ResolvedModel
 			stepProg.DurationMS = latest.DurationMS
 			stepProg.ErrorMessage = latest.ErrorMessage
-			stepProg.Stale = latest.Stale
+			stepProg.Stale = latest.Stale || (stageKey == domain.StageImplement && latest.AgreementVersion > 0 && latest.AgreementVersion < agreementVersion)
 			stepProg.StaleReason = latest.StaleReason
 			if !latest.Stale {
 				meta.hasAnyFreshAttempt = true
@@ -442,7 +437,7 @@ func projectStepsProgress(
 				canArbitrate := !latest.Stale && ((latest.Status == domain.NodeStatusFailed && latest.GateVerdict == "rework") ||
 					(latest.Status == domain.NodeStatusWaitingHuman && (latest.GateVerdict == "rework" || latest.GateVerdict == "need_human")))
 				if stageKey == domain.StageImplement && !isFinalGate && canArbitrate {
-					canWaive, disabledReason := evaluateReviewWaiveEligibility(latest, stepProg.BlockingIssueCount, agreementVersion, out, latestByStep)
+					canWaive, disabledReason := evaluateReviewWaiveEligibility(latest, stepProg.BlockingIssueCount, agreementVersion, out, latestByStep, gitBound)
 					stepProg.CanWaive = canWaive
 					stepProg.WaiveDisabledReason = disabledReason
 				}
@@ -573,7 +568,11 @@ func evaluateReviewWaiveEligibility(
 	agreementVersion int,
 	priorSteps []domain.StepProgress,
 	latestByStep map[string]domain.NodeAttempt,
+	gitBound bool,
 ) (bool, string) {
+	if gitBound && strings.TrimSpace(latest.HeadCommit) == "" {
+		return false, "审查记录缺少代码快照，请重新审查"
+	}
 	if blockingCount == 0 && latest.GateVerdict != "need_human" {
 		return false, "当前审查记录缺少结构化阻塞意见"
 	}
@@ -731,4 +730,14 @@ func (e *Engine) effectiveActivationSOP(
 		return *act.SOPSnapshot
 	}
 	return e.ResolveStageSOP(ctx, run.ProjectID, stageKey, run.TemplateSnapshot)
+}
+
+func hasWorkspaceAnchor(run domain.Run, repoKey, sopRepo string) bool {
+	if repoKey == "" {
+		repoKey = sopRepo
+	}
+	if rw, ok := run.RepoWorkspaces[repoKey]; ok {
+		return rw.HeadCommit != "" || rw.BaseCommit != ""
+	}
+	return run.BaseCommit != "" || run.CurrentHeadCommit != ""
 }

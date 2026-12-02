@@ -50,8 +50,10 @@ func (s *approvalFailStore) ListStageSOPsByStage(ctx context.Context, projectID 
 }
 
 func TestConfirmPlanAtomicRollback(t *testing.T) {
+	t.Parallel()
 	for _, failure := range []string{"invalid-plan", "invalid-worktree", "invalid-local", "invalid-new-worktree", "plan-node", "run", "gate", "sop-read"} {
 		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			store := pgtest.Open(t)
 			proj := seedProjectSubSOPs(t, ctx, store, t.TempDir())
@@ -141,6 +143,7 @@ func TestConfirmPlanAtomicRollback(t *testing.T) {
 }
 
 func TestConfirmPlanMultiRepoContainerWorkspace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 	container := t.TempDir()

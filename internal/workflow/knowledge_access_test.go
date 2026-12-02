@@ -18,14 +18,20 @@ import (
 )
 
 func TestKnowledgeCatalogReceiptsAndWorkflowFeedback(t *testing.T) {
-	for _, gateOnly := range []bool{false, true} {
-		t.Run(map[bool]string{false: "mcp_and_gate", true: "gate_only"}[gateOnly], func(t *testing.T) {
-			testKnowledgeCatalogReceiptsAndWorkflowFeedback(t, gateOnly)
+	t.Parallel()
+	for _, tc := range []struct {
+		name                 string
+		gateOnly, deactivate bool
+	}{
+		{"mcp_and_gate", false, false}, {"gate_only", true, false}, {"deactivated_after_freeze", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testKnowledgeCatalogReceiptsAndWorkflowFeedback(t, tc.gateOnly, tc.deactivate)
 		})
 	}
 }
 
-func testKnowledgeCatalogReceiptsAndWorkflowFeedback(t *testing.T, gateOnly bool) {
+func testKnowledgeCatalogReceiptsAndWorkflowFeedback(t *testing.T, gateOnly, deactivate bool) {
 	ctx := context.Background()
 	store := pgtest.Open(t)
 	now := time.Now().UTC()
@@ -70,6 +76,11 @@ func testKnowledgeCatalogReceiptsAndWorkflowFeedback(t *testing.T, gateOnly bool
 			t.Fatalf("unexpected receipts: %+v", events)
 		}
 		payload, _ := json.Marshal(map[string]any{"verdict": "pass", "restatement": "分页需求", "acs": []map[string]any{{"id": "AC-1", "text": "分页可用", "source": "original"}}, "knowledge_feedback": []map[string]any{{"knowledge_item_id": item.ID, "reason": "outdated", "detail": "接口已更新"}}})
+		if deactivate {
+			if _, err := svc.DeprecateItem(ctx, item.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if gateOnly {
 			events = nil
 		}
@@ -110,11 +121,15 @@ func testKnowledgeCatalogReceiptsAndWorkflowFeedback(t *testing.T, gateOnly bool
 			t.Fatalf("unexpected log: %+v", log)
 		}
 	}
-	if knowledgeUpdates != 1 {
+	wantFeedback, wantStatus := 1, domain.KnowledgeStatusNeedsReview
+	if deactivate {
+		wantFeedback, wantStatus = 0, domain.KnowledgeStatusDeprecated
+	}
+	if knowledgeUpdates != wantFeedback {
 		t.Fatalf("knowledge update events = %d", knowledgeUpdates)
 	}
 	updated, err := svc.GetItem(ctx, item.ID)
-	if err != nil || updated.Status != domain.KnowledgeStatusNeedsReview || updated.NegativeFeedbackCount != 1 {
+	if err != nil || updated.Status != wantStatus || updated.NegativeFeedbackCount != wantFeedback {
 		t.Fatalf("feedback not deduplicated: %+v err=%v", updated, err)
 	}
 	// An empty snapshot still exposes search and records its zero-hit result.

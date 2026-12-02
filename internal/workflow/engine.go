@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -20,6 +18,7 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/harness"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -35,8 +34,8 @@ var (
 
 const defaultRunSafetyTimeout = 6 * time.Hour
 
-func newRunContext(timeout time.Duration) (context.Context, context.CancelCauseFunc) {
-	ctx, cancelCause := context.WithCancelCause(context.Background())
+func newRunContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelCauseFunc) {
+	ctx, cancelCause := context.WithCancelCause(context.WithoutCancel(parent))
 	if timeout <= 0 {
 		return ctx, cancelCause
 	}
@@ -81,17 +80,18 @@ type Engine struct {
 	harness               *harness.Service
 	aliases               runtime.AliasConfig
 	hub                   *EventHub
-	eventSeq              atomic.Int64
+	runnerHub             *runner.Hub
+	eventMu               sync.Mutex
 	mu                    sync.Mutex
 	shuttingDown          bool
-	activeRuns            map[string]struct{}
+	activeRuns            map[string]context.Context
 	workspaceLocker       *WorkspaceLocker
 	activeStageInputs     map[string]RunStageInput
 	activeCancels         map[string]context.CancelCauseFunc
 	activeRunDone         map[string]chan struct{}
-	dagStepRetries        map[string]*dagStepRetries
 	WorktreeRoot          string // optional override for isolated git worktree root
 	OnEntityChanged       func(entityType, id, projectID, action string)
+	dagStepRetries        map[string]*dagStepRetries
 	OnNotificationCreated func(n domain.Notification)
 }
 
@@ -116,7 +116,7 @@ func NewEngine(
 		harness:           harness.NewService(store),
 		aliases:           aliases,
 		hub:               hub,
-		activeRuns:        make(map[string]struct{}),
+		activeRuns:        make(map[string]context.Context),
 		workspaceLocker:   &WorkspaceLocker{},
 		activeStageInputs: make(map[string]RunStageInput),
 		activeCancels:     make(map[string]context.CancelCauseFunc),
@@ -139,7 +139,10 @@ func (e *Engine) StopRun(runID string) bool {
 	if isActive {
 		return false
 	}
-	stopped, _ := e.reconcileStuckRun(context.Background(), runID, "已手动停止当前执行（已清理残留运行态）")
+	stopped, err := e.reconcileStuckRun(context.Background(), runID, "已手动停止当前执行（已清理残留运行态）")
+	if err != nil {
+		slog.Warn("stop run", "runId", runID, "err", err)
+	}
 	return stopped
 }
 
@@ -152,26 +155,19 @@ func (e *Engine) StopRunWait(ctx context.Context, runID string) (bool, error) {
 	_, isActive := e.activeRuns[runID]
 	e.mu.Unlock()
 
-	if cancel != nil {
+	if isActive && cancel != nil {
 		cancel(errManualStop)
-		if doneCh != nil {
-			timer := time.NewTimer(5 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-doneCh:
-			case <-timer.C:
-			case <-ctx.Done():
-			}
-		}
-		_, _ = e.reconcileStuckRun(ctx, runID, "已手动停止当前执行")
-		return true, nil
-	}
-	if isActive && doneCh != nil {
-		timer := time.NewTimer(2 * time.Second)
+		timer := time.NewTimer(5 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-doneCh:
+			_, err := e.reconcileStuckRun(ctx, runID, "已手动停止当前执行")
+			if err != nil {
+				return false, err
+			}
+			return true, nil
 		case <-timer.C:
+			return false, fmt.Errorf("%w: 等待执行退出超时", ErrRunBusy)
 		case <-ctx.Done():
 			return false, ctx.Err()
 		}
@@ -227,68 +223,25 @@ func (e *Engine) StopAllRuns(timeout time.Duration) {
 // ReconcileOrphanedRuns cleans up any persisted running state whose in-memory goroutine no longer exists
 // (e.g., left behind by an abrupt server crash or restart).
 func (e *Engine) ReconcileOrphanedRuns(ctx context.Context) int {
-	projects, err := e.store.ListProjects(ctx)
+	ids, err := e.store.ListRunningRunIDs(ctx)
 	if err != nil {
+		slog.Error("list orphaned runs", "err", err)
 		return 0
 	}
-	reason := "服务重启中断了上次执行，已自动清理残留运行态，可直接重试继续"
 	reconciled := 0
-	for _, p := range projects {
-		latestByTask, err := e.store.ListLatestRunsByProject(ctx, p.ID)
-		if err != nil || len(latestByTask) == 0 {
-			continue
-		}
-		runIDs := make([]string, 0, len(latestByTask))
-		runByID := make(map[string]domain.Run, len(latestByTask))
-		for _, r := range latestByTask {
-			runIDs = append(runIDs, r.ID)
-			runByID[r.ID] = r
-		}
-		batch, err := e.store.ListRunProgressInputs(ctx, runIDs)
+	for _, id := range ids {
+		fixed, err := e.reconcileStuckRun(ctx, id, "服务重启中断了上次执行，已自动清理残留运行态，可直接重试继续")
 		if err != nil {
-			continue
-		}
-		for runID, r := range runByID {
-			needsReconcile := r.Status == domain.RunStatusRunning
-			if !needsReconcile {
-				if data, ok := batch[runID]; ok {
-					for _, a := range data.Activations {
-						if a.Status == domain.NodeStatusRunning {
-							needsReconcile = true
-							break
-						}
-					}
-					if !needsReconcile {
-						for _, att := range data.Attempts {
-							if att.Status == domain.NodeStatusRunning {
-								needsReconcile = true
-								break
-							}
-						}
-					}
-					if !needsReconcile {
-						for _, pn := range data.PlanNodes {
-							if pn.Status == domain.PlanNodeStatusRunning {
-								needsReconcile = true
-								break
-							}
-						}
-					}
-				}
-			}
-			if !needsReconcile {
-				continue
-			}
-			if fixed, err := e.reconcileStuckRun(ctx, runID, reason); err == nil && fixed {
-				reconciled++
-			}
+			slog.Error("reconcile run", "runId", id, "err", err)
+		} else if fixed {
+			reconciled++
 		}
 	}
 	return reconciled
 }
 
 func (e *Engine) reconcileStuckRun(ctx context.Context, runID, reason string) (bool, error) {
-	if err := e.acquireRunLock(runID, ""); err != nil {
+	if err := e.acquireRunLock(runID, &ctx); err != nil {
 		if errors.Is(err, ErrRunBusy) || errors.Is(err, ErrWorkspaceBusy) {
 			return false, nil
 		}
@@ -299,76 +252,122 @@ func (e *Engine) reconcileStuckRun(ctx context.Context, runID, reason string) (b
 	wCtx, wCancel := boundedWriteCtx(ctx)
 	defer wCancel()
 
-	run, err := e.store.GetRun(wCtx, runID)
-	if err != nil {
+	var run domain.Run
+	changed := false
+	if err := e.store.WithTransaction(wCtx, func(tx repo.Store) error {
+		var err error
+		run, err = tx.GetRun(wCtx, runID)
+		if err != nil {
+			return err
+		}
+		task, err := tx.GetTask(wCtx, run.TaskID)
+		if err != nil {
+			return err
+		}
+		acts, err := tx.ListNodeActivations(wCtx, run.ID)
+		if err != nil {
+			return err
+		}
+		atts, err := tx.ListNodeAttempts(wCtx, run.ID)
+		if err != nil {
+			return err
+		}
+		planNodes, err := tx.ListStagePlanNodesByRun(wCtx, run.ID)
+		if err != nil {
+			return err
+		}
+
+		now := time.Now().UTC()
+
+		for i := range atts {
+			if atts[i].Status != domain.NodeStatusRunning {
+				continue
+			}
+			atts[i].Status = domain.NodeStatusFailed
+			if atts[i].ErrorMessage == "" {
+				atts[i].ErrorMessage = reason
+			}
+			atts[i].FinishedAt = &now
+			if atts[i].DurationMS == 0 && !atts[i].StartedAt.IsZero() {
+				atts[i].DurationMS = now.Sub(atts[i].StartedAt).Milliseconds()
+			}
+			if err := tx.UpdateNodeAttempt(wCtx, atts[i]); err != nil {
+				return err
+			}
+			changed = true
+		}
+
+		for i := range planNodes {
+			if planNodes[i].Status != domain.PlanNodeStatusRunning {
+				continue
+			}
+			planNodes[i].Status = domain.PlanNodeStatusFailed
+			if planNodes[i].ErrorMessage == "" {
+				planNodes[i].ErrorMessage = reason
+			}
+			planNodes[i].FinishedAt = &now
+			planNodes[i].UpdatedAt = now
+			if err := tx.UpdateStagePlanNode(wCtx, planNodes[i]); err != nil {
+				return err
+			}
+			changed = true
+		}
+
+		for i := range acts {
+			if acts[i].Status != domain.NodeStatusRunning {
+				continue
+			}
+			if acts[i].NodeKey == "distill" || acts[i].EffectiveStageKey() == domain.StageKey("distill") {
+				acts[i].Status = domain.NodeStatusFailed
+			} else {
+				acts[i].Status = domain.NodeStatusBlocked
+			}
+			acts[i].UpdatedAt = now
+			if err := tx.UpdateNodeActivation(wCtx, acts[i]); err != nil {
+				return err
+			}
+			changed = true
+		}
+
+		if run.Status == domain.RunStatusRunning || (changed && run.Status == domain.RunStatusPending) {
+			run.Status = domain.RunStatusCancelled
+			run.UpdatedAt = now
+			if err := tx.UpdateRun(wCtx, run); err != nil {
+				return err
+			}
+			changed = true
+		}
+
+		status := task.Status
+		switch run.Status {
+		case domain.RunStatusCancelled:
+			status = domain.TaskStatusCancelled
+		case domain.RunStatusWaitingHuman, domain.RunStatusFailed:
+			if changed {
+				status = domain.TaskStatusWaitingHuman
+			}
+		case domain.RunStatusReadyForAccept:
+			if changed {
+				status = domain.TaskStatusAccept
+			}
+		}
+		if status != task.Status && task.Status != domain.TaskStatusAccepted {
+			runs, err := tx.ListRunsByTask(wCtx, run.TaskID)
+			if err != nil {
+				return err
+			}
+			if len(runs) > 0 && runs[0].ID == run.ID {
+				task.Status, task.UpdatedAt = status, now
+				if err := tx.UpdateTask(wCtx, task); err != nil {
+					return err
+				}
+				changed = true
+			}
+		}
+		return nil
+	}); err != nil || !changed {
 		return false, err
 	}
-	acts, _ := e.store.ListNodeActivations(wCtx, run.ID)
-	atts, _ := e.store.ListNodeAttempts(wCtx, run.ID)
-	planNodes, _ := e.store.ListStagePlanNodesByRun(wCtx, run.ID)
-
-	now := time.Now().UTC()
-	changed := false
-
-	for i := range atts {
-		if atts[i].Status != domain.NodeStatusRunning {
-			continue
-		}
-		atts[i].Status = domain.NodeStatusFailed
-		if atts[i].ErrorMessage == "" {
-			atts[i].ErrorMessage = reason
-		}
-		atts[i].FinishedAt = &now
-		if atts[i].DurationMS == 0 && !atts[i].StartedAt.IsZero() {
-			atts[i].DurationMS = now.Sub(atts[i].StartedAt).Milliseconds()
-		}
-		if uErr := e.store.UpdateNodeAttempt(wCtx, atts[i]); uErr == nil {
-			changed = true
-		}
-	}
-
-	for i := range planNodes {
-		if planNodes[i].Status != domain.PlanNodeStatusRunning {
-			continue
-		}
-		planNodes[i].Status = domain.PlanNodeStatusFailed
-		if planNodes[i].ErrorMessage == "" {
-			planNodes[i].ErrorMessage = reason
-		}
-		planNodes[i].FinishedAt = &now
-		planNodes[i].UpdatedAt = now
-		if uErr := e.store.UpdateStagePlanNode(wCtx, planNodes[i]); uErr == nil {
-			changed = true
-		}
-	}
-
-	for i := range acts {
-		if acts[i].Status != domain.NodeStatusRunning {
-			continue
-		}
-		if acts[i].NodeKey == "distill" || acts[i].EffectiveStageKey() == domain.StageKey("distill") {
-			acts[i].Status = domain.NodeStatusFailed
-		} else {
-			acts[i].Status = domain.NodeStatusBlocked
-		}
-		acts[i].UpdatedAt = now
-		if uErr := e.store.UpdateNodeActivation(wCtx, acts[i]); uErr == nil {
-			changed = true
-		}
-	}
-
-	if run.Status == domain.RunStatusRunning {
-		run.Status = domain.RunStatusCancelled
-		run.UpdatedAt = now
-		if uErr := e.store.UpdateRun(wCtx, run); uErr == nil {
-			changed = true
-		}
-	}
-
-	if !changed {
-		return false, nil
-	}
-
 	e.emitRunSystemEvent(wCtx, run.ID, "", map[string]any{
 		"event":   "stage_stopped",
 		"message": reason,
@@ -386,7 +385,7 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string) error {
 	}
 	locked := make([]string, 0, len(runs))
 	for _, r := range runs {
-		if err := e.acquireRunLock(r.ID, ""); err != nil {
+		if err := e.acquireRunLock(r.ID, &ctx); err != nil {
 			for _, id := range locked {
 				e.releaseRunLock(id)
 			}
@@ -402,19 +401,16 @@ func (e *Engine) DeleteTask(ctx context.Context, taskID string) error {
 	return e.store.DeleteTaskCascade(ctx, taskID)
 }
 
+// Link background work to the same cancellation signal installed when the lock was acquired.
 func (e *Engine) registerRunCancel(runID string, cancel context.CancelCauseFunc) {
 	e.mu.Lock()
-	if e.shuttingDown {
-		// This run acquired its lock before shutdown and registered after it began.
-		e.mu.Unlock()
-		cancel(errServerShutdown)
+	lease := e.activeRuns[runID]
+	e.mu.Unlock()
+	if cause := context.Cause(lease); cause != nil {
+		cancel(cause)
 		return
 	}
-	if e.activeCancels == nil {
-		e.activeCancels = make(map[string]context.CancelCauseFunc)
-	}
-	e.activeCancels[runID] = cancel
-	e.mu.Unlock()
+	context.AfterFunc(lease, func() { cancel(context.Cause(lease)) })
 }
 
 // Hub returns the streaming event hub for SSE subscribers.
@@ -443,6 +439,8 @@ func (e *Engine) UpdateAliases(cfg runtime.AliasConfig) {
 // CreateTaskInput supports minimalist business-first task creation:
 // only ProjectID + BusinessSymptom (Title auto-derived if empty) are needed; technical parameters inherit from Project.
 type CreateTaskInput struct {
+	PreferredMemberID  string                       `json:"-"`
+	HandoffNote        string                       `json:"handoffNote,omitempty"`
 	CreatedBy          string                       `json:"createdBy,omitempty"`
 	AssigneeID         string                       `json:"assigneeId,omitempty"`
 	StageOwners        map[domain.StageKey]string   `json:"stageOwners,omitempty"`
@@ -471,6 +469,9 @@ type CreateTaskResult struct {
 
 // CreateTaskAndRun creates a Task and an initial Run inheriting defaults from Project.
 func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (CreateTaskResult, error) {
+	if in.PreferredMemberID != "" {
+		ctx = WithPreferredMemberID(ctx, in.PreferredMemberID)
+	}
 	if strings.TrimSpace(in.ProjectID) == "" {
 		return CreateTaskResult{}, fmt.Errorf("projectId is required")
 	}
@@ -520,9 +521,19 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 		return CreateTaskResult{}, fmt.Errorf("load workflow template %q: %w", tplID, err)
 	}
 
-	workspacePath, resolvedBranch, resolvedBase, wsErr := resolveWorkspaceSelection(ctx, proj, in.WorkspaceMode, in.WorkspacePath)
-	if wsErr != nil {
-		return CreateTaskResult{}, wsErr
+	workspacePath := strings.TrimSpace(in.WorkspacePath)
+	var resolvedBranch, resolvedBase string
+	if !in.WorkspaceMode.IsValid() {
+		return CreateTaskResult{}, fmt.Errorf("invalid workspaceMode %q", in.WorkspaceMode)
+	}
+	if in.WorkspaceMode == domain.WorkspaceModeExistingWorktree && workspacePath == "" {
+		return CreateTaskResult{}, errors.New("选择「已有 worktree」时必须指定目录路径")
+	}
+	if e.runnerHub == nil {
+		workspacePath, resolvedBranch, resolvedBase, err = e.resolveWorkspaceSelection(ctx, domain.Run{}, proj, in.WorkspaceMode, workspacePath)
+		if err != nil {
+			return CreateTaskResult{}, err
+		}
 	}
 
 	// Anchor baseCommit from the target git repository at Run creation time so isolated worktrees
@@ -609,6 +620,7 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 		return CreateTaskResult{}, err
 	}
 	task := domain.Task{
+		HandoffNote:       strings.TrimSpace(in.HandoffNote),
 		CreatedBy:         in.CreatedBy,
 		CurrentAssigneeID: assignee,
 		StageOwners:       owners,
@@ -735,25 +747,42 @@ func (e *Engine) CreateTaskAndRun(ctx context.Context, in CreateTaskInput) (Crea
 
 		if assignee != "" && assignee != in.CreatedBy {
 			var err error
-			initialNotification, err = persistAssignment(ctx, tx, task, "", in.CreatedBy, "", domain.AssignReasonTaskCreated, "")
+			initialNotification, err = persistAssignment(ctx, tx, task, "", in.CreatedBy, "", domain.AssignReasonTaskCreated, task.HandoffNote)
 			return err
 		}
 		return nil
 	}); err != nil {
 		return CreateTaskResult{}, err
 	}
+	e.taskCreated(task, initialNotification)
+	return CreateTaskResult{Task: task, Run: run}, nil
+}
 
-	if initialNotification != nil && e.OnNotificationCreated != nil {
-		e.OnNotificationCreated(*initialNotification)
+// CreateTaskAndRunInTransaction joins task creation to a caller's related writes.
+// Call the returned function after the outer transaction commits to publish the creation and assignment.
+func (e *Engine) CreateTaskAndRunInTransaction(ctx context.Context, tx repo.Store, in CreateTaskInput) (CreateTaskResult, func(), error) {
+	writer := NewEngine(tx, nil, nil, e.Aliases(), nil)
+	writer.SetRunnerHub(e.runnerHub)
+	var notification *domain.Notification
+	writer.OnNotificationCreated = func(n domain.Notification) { notification = &n }
+	result, err := writer.CreateTaskAndRun(ctx, in)
+	if err != nil {
+		return CreateTaskResult{}, nil, err
+	}
+	return result, func() { e.taskCreated(result.Task, notification) }, nil
+}
+
+func (e *Engine) taskCreated(task domain.Task, notification *domain.Notification) {
+	if notification != nil && e.OnNotificationCreated != nil {
+		e.OnNotificationCreated(*notification)
 	}
 	e.notifyEntityChanged("task", task.ID, task.ProjectID, "created")
-	return CreateTaskResult{Task: task, Run: run}, nil
 }
 
 // SwitchRunWorkflow swaps the DeliveryFlow / WorkflowTemplate of an untouched Run before real execution
 // (0 attempts, OR an untouched imported-markdown seed draft) and reconciles the initial activation.
 func (e *Engine) SwitchRunWorkflow(ctx context.Context, runID, workflowTemplateID string) (domain.Run, error) {
-	if err := e.acquireRunLock(runID, ""); err != nil {
+	if err := e.acquireRunLock(runID, &ctx); err != nil {
 		return domain.Run{}, err
 	}
 	defer e.releaseRunLock(runID)
@@ -817,100 +846,23 @@ func (e *Engine) SwitchRunWorkflow(ctx context.Context, runID, workflowTemplateI
 	run.UpdatedAt = now
 
 	entryStage, hasEntry := flow.EntryStage()
-	if isZeroAttempt {
-		for _, a := range activations {
-			_ = e.store.DeleteNodeActivation(ctx, a.ID)
+	var sopPtr *domain.StageSOP
+	if hasEntry && domain.SupportsStageSOP(entryStage.Key) {
+		sop := e.ResolveStageSOP(ctx, run.ProjectID, entryStage.Key, tpl)
+		sopPtr = &sop
+	}
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		task, err := tx.GetTask(ctx, run.TaskID)
+		if err != nil {
+			return err
 		}
-		if hasEntry {
-			var sopPtr *domain.StageSOP
-			if domain.SupportsStageSOP(entryStage.Key) {
-				sop := e.ResolveStageSOP(ctx, run.ProjectID, entryStage.Key, tpl)
-				sopPtr = &sop
+		if isZeroAttempt {
+			for _, a := range activations {
+				if err := tx.DeleteNodeActivation(ctx, a.ID); err != nil {
+					return err
+				}
 			}
-			newAct := domain.NodeActivation{
-				ID:            uuid.NewString(),
-				RunID:         run.ID,
-				NodeKey:       string(entryStage.Key),
-				StageKey:      entryStage.Key,
-				SOPSnapshot:   sopPtr,
-				BranchKey:     "main",
-				WorkspacePath: run.WorkspacePath,
-				Round:         1,
-				Status:        domain.NodeStatusPending,
-				TriggeredBy:   "initial",
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}
-			if err := e.store.CreateNodeActivation(ctx, newAct); err != nil {
-				return domain.Run{}, err
-			}
-		}
-	} else {
-		// Untouched imported markdown seed draft: remove old unexecuted seed attempt & activations
-		// cleanly so switching to a non-clarify flow starts cleanly at Round 1 with Agreement & ACs intact.
-		e.cancelPendingGatesForStages(ctx, run.ID, []domain.StageKey{domain.StageClarify}, now)
-		seed := attempts[0]
-		_ = e.store.DeleteNodeAttempt(ctx, seed.ID)
-		for _, a := range activations {
-			_ = e.store.DeleteNodeActivation(ctx, a.ID)
-		}
-
-		if hasEntry {
-			var sopPtr *domain.StageSOP
-			if domain.SupportsStageSOP(entryStage.Key) {
-				sop := e.ResolveStageSOP(ctx, run.ProjectID, entryStage.Key, tpl)
-				sopPtr = &sop
-			}
-			if entryStage.Key == domain.StageClarify {
-				newAct := domain.NodeActivation{
-					ID:            uuid.NewString(),
-					RunID:         run.ID,
-					NodeKey:       string(domain.StageClarify),
-					StageKey:      domain.StageClarify,
-					SOPSnapshot:   sopPtr,
-					BranchKey:     "main",
-					WorkspacePath: run.WorkspacePath,
-					Round:         1,
-					Status:        domain.NodeStatusWaitingHuman,
-					TriggeredBy:   "import",
-					CreatedAt:     now,
-					UpdatedAt:     now,
-				}
-				if err := e.store.CreateNodeActivation(ctx, newAct); err != nil {
-					return domain.Run{}, err
-				}
-				stepKey := "clarify"
-				if sopPtr != nil && sopPtr.PrimaryAgentStepKey() != "" {
-					stepKey = sopPtr.PrimaryAgentStepKey()
-				}
-				newSeed := domain.NodeAttempt{
-					ID:               uuid.NewString(),
-					ActivationID:     newAct.ID,
-					RunID:            run.ID,
-					TaskID:           task.ID,
-					NodeKey:          stepKey,
-					StageKey:         domain.StageClarify,
-					StepKey:          stepKey,
-					StepKind:         domain.StepKindAgent,
-					AttemptNumber:    1,
-					AgreementVersion: task.AgreementVersion,
-					HeadCommit:       seed.HeadCommit,
-					ResolvedProvider: "import",
-					ResolvedModel:    "markdown",
-					Status:           domain.NodeStatusWaitingHuman,
-					GateTool:         "submit_clarify_result",
-					GateVerdict:      "need_human",
-					GatePayloadJSON:  seed.GatePayloadJSON,
-					StartedAt:        now,
-					FinishedAt:       &now,
-				}
-				if err := e.store.CreateNodeAttempt(ctx, newSeed); err != nil {
-					return domain.Run{}, err
-				}
-				_ = e.upsertStageHumanGate(ctx, domain.StageClarify, task, run, newSeed, json.RawMessage(seed.GatePayloadJSON))
-				run.Status = domain.RunStatusWaitingHuman
-				task.Status = domain.TaskStatusWaitingHuman
-			} else {
+			if hasEntry {
 				newAct := domain.NodeActivation{
 					ID:            uuid.NewString(),
 					RunID:         run.ID,
@@ -925,18 +877,111 @@ func (e *Engine) SwitchRunWorkflow(ctx context.Context, runID, workflowTemplateI
 					CreatedAt:     now,
 					UpdatedAt:     now,
 				}
-				if err := e.store.CreateNodeActivation(ctx, newAct); err != nil {
-					return domain.Run{}, err
+				if err := tx.CreateNodeActivation(ctx, newAct); err != nil {
+					return err
 				}
-				run.Status = domain.RunStatusPending
-				task.Status = domain.TaskStatusDraft
 			}
-			task.UpdatedAt = now
-			_ = e.store.UpdateTaskStatus(ctx, task.ID, task.Status, task.UpdatedAt)
-		}
-	}
+		} else {
+			// Untouched imported markdown seed draft: remove old unexecuted seed attempt & activations
+			// cleanly so switching to a non-clarify flow starts cleanly at Round 1 with Agreement & ACs intact.
+			if err := cancelPendingGatesForStages(ctx, tx, run.ID, []domain.StageKey{domain.StageClarify}, now); err != nil {
+				return err
+			}
+			seed := attempts[0]
+			if err := tx.DeleteNodeAttempt(ctx, seed.ID); err != nil {
+				return err
+			}
+			for _, a := range activations {
+				if err := tx.DeleteNodeActivation(ctx, a.ID); err != nil {
+					return err
+				}
+			}
 
-	if err := e.store.UpdateRun(ctx, run); err != nil {
+			if hasEntry {
+				if entryStage.Key == domain.StageClarify {
+					newAct := domain.NodeActivation{
+						ID:            uuid.NewString(),
+						RunID:         run.ID,
+						NodeKey:       string(domain.StageClarify),
+						StageKey:      domain.StageClarify,
+						SOPSnapshot:   sopPtr,
+						BranchKey:     "main",
+						WorkspacePath: run.WorkspacePath,
+						Round:         1,
+						Status:        domain.NodeStatusWaitingHuman,
+						TriggeredBy:   "import",
+						CreatedAt:     now,
+						UpdatedAt:     now,
+					}
+					if err := tx.CreateNodeActivation(ctx, newAct); err != nil {
+						return err
+					}
+					stepKey := "clarify"
+					if sopPtr != nil && sopPtr.PrimaryAgentStepKey() != "" {
+						stepKey = sopPtr.PrimaryAgentStepKey()
+					}
+					newSeed := domain.NodeAttempt{
+						ID:               uuid.NewString(),
+						ActivationID:     newAct.ID,
+						RunID:            run.ID,
+						TaskID:           task.ID,
+						NodeKey:          stepKey,
+						StageKey:         domain.StageClarify,
+						StepKey:          stepKey,
+						StepKind:         domain.StepKindAgent,
+						AttemptNumber:    1,
+						AgreementVersion: task.AgreementVersion,
+						HeadCommit:       seed.HeadCommit,
+						ResolvedProvider: "import",
+						ResolvedModel:    "markdown",
+						Status:           domain.NodeStatusWaitingHuman,
+						GateTool:         "submit_clarify_result",
+						GateVerdict:      "need_human",
+						GatePayloadJSON:  seed.GatePayloadJSON,
+						StartedAt:        now,
+						FinishedAt:       &now,
+					}
+					if err := tx.CreateNodeAttempt(ctx, newSeed); err != nil {
+						return err
+					}
+					if err := upsertStageHumanGate(ctx, tx, domain.StageClarify, task, run, newSeed, json.RawMessage(seed.GatePayloadJSON)); err != nil {
+						return err
+					}
+					run.Status = domain.RunStatusWaitingHuman
+					task.Status = domain.TaskStatusWaitingHuman
+				} else {
+					newAct := domain.NodeActivation{
+						ID:            uuid.NewString(),
+						RunID:         run.ID,
+						NodeKey:       string(entryStage.Key),
+						StageKey:      entryStage.Key,
+						SOPSnapshot:   sopPtr,
+						BranchKey:     "main",
+						WorkspacePath: run.WorkspacePath,
+						Round:         1,
+						Status:        domain.NodeStatusPending,
+						TriggeredBy:   "initial",
+						CreatedAt:     now,
+						UpdatedAt:     now,
+					}
+					if err := tx.CreateNodeActivation(ctx, newAct); err != nil {
+						return err
+					}
+					run.Status = domain.RunStatusPending
+					task.Status = domain.TaskStatusDraft
+				}
+				task.UpdatedAt = now
+				if err := tx.UpdateTask(ctx, task); err != nil {
+					return err
+				}
+			}
+		}
+
+		if err := tx.UpdateRun(ctx, run); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return domain.Run{}, err
 	}
 	e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
@@ -950,6 +995,7 @@ func (e *Engine) SwitchRunWorkflow(ctx context.Context, runID, workflowTemplateI
 
 // ExecuteNodeInput controls execution of a single node activation/attempt.
 type ExecuteNodeInput struct {
+	PreferredMemberID      string `json:"-"`
 	UnresolvedReworkSource string
 	UnresolvedReworkItems  []string
 	PriorReviewAttemptNum  int
@@ -984,7 +1030,7 @@ type ExecuteNodeInput struct {
 
 // ExecuteNode acquires the per-Run lock and executes one node attempt.
 func (e *Engine) ExecuteNode(ctx context.Context, in ExecuteNodeInput) (domain.NodeAttempt, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return domain.NodeAttempt{}, err
 	}
 	defer e.releaseRunLock(in.RunID)
@@ -1110,7 +1156,7 @@ func (e *Engine) TriggerDistill(ctx context.Context, runID string, async bool) (
 		}
 	}
 
-	if err := e.acquireRunLock(run.ID, ""); err != nil {
+	if err := e.acquireRunLock(run.ID, &ctx); err != nil {
 		// If background distill just claimed the Run lock, return running idempotently if attempt is present.
 		attemptsNow, _ := e.store.ListNodeAttempts(ctx, run.ID)
 		if latest := latestDistillAttempt(attemptsNow); latest != nil && latest.Status == domain.NodeStatusRunning {
@@ -1146,7 +1192,7 @@ func (e *Engine) TriggerDistill(ctx context.Context, runID string, async bool) (
 	}
 
 	if async {
-		bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+		bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 		e.registerRunCancel(run.ID, cancel)
 		go e.runDistillInBackgroundLocked(bgCtx, cancel, run.ID)
 		return DistillTriggerResult{
@@ -1349,15 +1395,16 @@ func (e *Engine) executeDistillLocked(ctx context.Context, run domain.Run, nodeS
 		attemptTimeout = 45 * time.Minute
 	}
 	execRes, execErr := e.executor.Execute(ctx, runtime.ExecuteRequest{
-		AttemptTimeout:  attemptTimeout,
-		PromptBreakdown: &breakdown,
-		Knowledge:       knowledgeInput,
-		AttemptID:       attempt.ID,
-		ProjectID:       proj.ID,
-		WorkspacePath:   act.WorkspacePath,
-		Model:           resolved.Spec,
-		Prompt:          distillPrompt,
-		GateTool:        nodeSpec.GateTool,
+		AttemptTimeout:    attemptTimeout,
+		PromptBreakdown:   &breakdown,
+		Knowledge:         knowledgeInput,
+		AttemptID:         attempt.ID,
+		ProjectID:         proj.ID,
+		NoCodeAccess:      true,
+		PreferredMemberID: preferredMemberID(ctx),
+		Model:             resolved.Spec,
+		Prompt:            distillPrompt,
+		GateTool:          nodeSpec.GateTool,
 		InjectionMeta: &runtime.ExecutionInjectionMeta{
 			StageKey:       "distill",
 			StepKey:        nodeSpec.Key,
@@ -1434,6 +1481,7 @@ func (e *Engine) executeDistillLocked(ctx context.Context, run domain.Run, nodeS
 		} else {
 			items := make([]domain.KnowledgeItem, 0, len(parsed.Candidates))
 			createdIDs := make([]string, 0, len(parsed.Candidates))
+			seen := make(map[string]bool)
 			if parsed.Candidates == nil {
 				execErr = fmt.Errorf("candidates 必须为数组")
 			}
@@ -1471,7 +1519,10 @@ func (e *Engine) executeDistillLocked(ctx context.Context, run domain.Run, nodeS
 						if err != nil {
 							return fmt.Errorf("落库第 %d 条候选经验失败: %w", idx+1, err)
 						}
-						createdIDs = append(createdIDs, item.ID)
+						if item.Status == domain.KnowledgeStatusCandidate && item.SourceRunID == run.ID && !seen[item.ID] {
+							createdIDs = append(createdIDs, item.ID)
+							seen[item.ID] = true
+						}
 					}
 					return nil
 				})
@@ -1591,10 +1642,11 @@ func buildDistillPrompt(task domain.Task, run domain.Run, node domain.WorkflowNo
 
 // StartNodeAsync acquires the per-Run lock synchronously and launches ExecuteNode in a background goroutine.
 func (e *Engine) StartNodeAsync(in ExecuteNodeInput) error {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	ctx := WithPreferredMemberID(context.Background(), in.PreferredMemberID)
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return err
 	}
-	ctx, cancel := newRunContext(defaultRunSafetyTimeout)
+	ctx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -1613,10 +1665,11 @@ func (e *Engine) StartNodeAsync(in ExecuteNodeInput) error {
 
 // StartRetryAsync acquires the per-Run lock synchronously and launches RetryNode in a background goroutine.
 func (e *Engine) StartRetryAsync(in RetryNodeInput) error {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	ctx := WithPreferredMemberID(context.Background(), in.PreferredMemberID)
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return err
 	}
-	ctx, cancel := newRunContext(defaultRunSafetyTimeout)
+	ctx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -1643,21 +1696,22 @@ const (
 
 // RetryNodeInput specifies single-node flexible retry or cascade replay parameters.
 type RetryNodeInput struct {
-	RunID          string            `json:"runId"`
-	NodeKey        string            `json:"nodeKey"`
-	Mode           RetryMode         `json:"mode"` // retry_single | replay_from
-	ModelAlias     string            `json:"modelAlias,omitempty"`
-	ModelOverride  *domain.ModelSpec `json:"modelOverride,omitempty"`
-	PromptOverride string            `json:"promptOverride,omitempty"`
-	NewHeadCommit  string            `json:"newHeadCommit,omitempty"`
-	Async          bool              `json:"async,omitempty"`
+	PreferredMemberID string            `json:"-"`
+	RunID             string            `json:"runId"`
+	NodeKey           string            `json:"nodeKey"`
+	Mode              RetryMode         `json:"mode"` // retry_single | replay_from
+	ModelAlias        string            `json:"modelAlias,omitempty"`
+	ModelOverride     *domain.ModelSpec `json:"modelOverride,omitempty"`
+	PromptOverride    string            `json:"promptOverride,omitempty"`
+	NewHeadCommit     string            `json:"newHeadCommit,omitempty"`
+	Async             bool              `json:"async,omitempty"`
 }
 
 // RetryNode executes a target node again while keeping all historical attempts intact.
 // When headCommit changes or replay_from is requested, downstream attempts and prior receipts
 // are preserved for inspection and marked stale.
 func (e *Engine) RetryNode(ctx context.Context, in RetryNodeInput) (domain.NodeAttempt, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return domain.NodeAttempt{}, err
 	}
 	defer e.releaseRunLock(in.RunID)
@@ -1693,8 +1747,8 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 
 	contentChanged := false
 	if in.NewHeadCommit != "" && in.NewHeadCommit != run.CurrentHeadCommit {
-		in.NewHeadCommit = runtime.WithSnapshotTree(ctx, run.WorkspacePath, in.NewHeadCommit)
-		contentChanged = !runtime.SameWorkspaceContent(ctx, run.WorkspacePath, in.NewHeadCommit, run.CurrentHeadCommit)
+		in.NewHeadCommit = withSnapshotTree(ctx, run, run.WorkspacePath, in.NewHeadCommit)
+		contentChanged = !sameWorkspaceContent(ctx, run, run.WorkspacePath, in.NewHeadCommit, run.CurrentHeadCommit)
 		run.CurrentHeadCommit = in.NewHeadCommit
 		run.UpdatedAt = time.Now().UTC()
 		if err := e.store.UpdateRun(ctx, run); err != nil {
@@ -1711,7 +1765,7 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 	} else if mode == RetryModeReplayFrom && len(downstream) > 0 {
 		reason := fmt.Sprintf("上游节点 %s 已触发级联重跑（replay_from）", in.NodeKey)
 		_ = e.store.MarkAttemptsStale(ctx, run.ID, downstream, reason)
-		e.markRunReceiptsStale(ctx, run.ID, run.TaskID, reason)
+		markRunReceiptsStale(ctx, e.store, run.ID, run.TaskID, reason)
 	}
 
 	// Map legacy NodeKey retries onto clean 2-layer L1/L2 stage or step calls.
@@ -1725,7 +1779,7 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 			forceNew = true
 			if in.NewHeadCommit == "" {
 				// Keep history clean on rework/retry at implement stage level.
-				e.markRunReceiptsStale(ctx, run.ID, run.TaskID, "开发实现阶段已重新执行，旧回执已标为 stale")
+				markRunReceiptsStale(ctx, e.store, run.ID, run.TaskID, "开发实现阶段已重新执行，旧回执已标为 stale")
 			}
 		} else {
 			if act, ok := e.latestStageActivation(ctx, run.ID, sk); ok {
@@ -1807,8 +1861,8 @@ func (e *Engine) UpdateAgreement(ctx context.Context, in UpdateAgreementInput) (
 	return task, err
 }
 
-func updateAgreement(ctx context.Context, store repo.Store, in UpdateAgreementInput) (domain.Task, error) {
-	task, err := store.GetTaskForUpdate(ctx, in.TaskID)
+func updateAgreement(ctx context.Context, tx repo.Store, in UpdateAgreementInput) (domain.Task, error) {
+	task, err := tx.GetTaskForUpdate(ctx, in.TaskID)
 	if err != nil {
 		return domain.Task{}, err
 	}
@@ -1909,65 +1963,48 @@ func updateAgreement(ctx context.Context, store repo.Store, in UpdateAgreementIn
 		}
 	}
 	task.UpdatedAt = now
-	if err := store.UpdateTask(ctx, task); err != nil {
+	if err := tx.UpdateTask(ctx, task); err != nil {
 		return domain.Task{}, err
 	}
 
 	reason := fmt.Sprintf("工作约定已升级至 v%d，旧口径证据已标记为 stale", nextVersion)
-	runs, _ := store.ListRunsByTask(ctx, task.ID)
-	headCommit := ""
-	invalidated := false
-
-	if in.SourceNodeKey == "" {
-		for _, r := range runs {
-			if headCommit == "" {
-				headCommit = r.CurrentHeadCommit
-			}
-			_ = store.MarkAttemptsStale(ctx, r.ID, nil, reason)
-		}
-		_ = store.MarkDeliveryReceiptsStale(ctx, task.ID, nextVersion, headCommit, reason)
-		invalidated = true
-	} else {
-		for _, r := range runs {
-			if headCommit == "" {
-				headCommit = r.CurrentHeadCommit
-			}
-			attempts, listErr := store.ListNodeAttempts(ctx, r.ID)
-			if listErr != nil {
-				continue
-			}
-			for _, att := range attempts {
-				if att.ID != in.SourceAttemptID && !att.Stale && att.AgreementVersion < nextVersion {
-					att.Stale = true
-					att.StaleReason = reason
-					if err := store.UpdateNodeAttempt(ctx, att); err == nil {
-						invalidated = true
-					}
-				}
-			}
-		}
-		if receipts, listErr := store.ListDeliveryReceiptsByTask(ctx, task.ID); listErr == nil {
-			for _, rc := range receipts {
-				if !rc.Stale {
-					if st, _ := rc.EvaluateStale(nextVersion, headCommit); st {
-						invalidated = true
-						break
-					}
-				}
-			}
-		}
-		_ = store.MarkDeliveryReceiptsStale(ctx, task.ID, nextVersion, headCommit, reason)
+	runs, err := tx.ListRunsByTask(ctx, task.ID)
+	if err != nil {
+		return domain.Task{}, err
 	}
-
-	if invalidated {
-		_ = store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
+	invalidated, err := tx.MarkOlderAttemptsStale(ctx, task.ID, nextVersion, in.SourceAttemptID, reason)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	for _, r := range runs {
+		if err := tx.ResetCompletedPlanNodes(ctx, r.ID, reason); err != nil {
+			return domain.Task{}, err
+		}
+	}
+	receipts, err := tx.ListDeliveryReceiptsByTask(ctx, task.ID)
+	if err != nil {
+		return domain.Task{}, err
+	}
+	for _, rc := range receipts {
+		if !rc.Stale && rc.AgreementVersion < nextVersion {
+			rc.Stale, rc.StaleReason = true, reason
+			if err := tx.UpdateDeliveryReceipt(ctx, rc); err != nil {
+				return domain.Task{}, err
+			}
+			invalidated = true
+		}
+	}
+	if invalidated || in.SourceNodeKey == "" {
+		if err := tx.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
 			ID:        uuid.NewString(),
 			TaskID:    task.ID,
 			Kind:      domain.BreakpointStaleEvidence,
 			Summary:   fmt.Sprintf("工作约定升级至 v%d，旧证据自动标灰（stale）", nextVersion),
 			Detail:    reason,
 			CreatedAt: now,
-		})
+		}); err != nil {
+			return domain.Task{}, err
+		}
 	}
 
 	return task, nil
@@ -2000,7 +2037,7 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 		return initialGate, nil
 	}
 	if initialGate.RunID != "" {
-		if err := e.acquireRunLock(initialGate.RunID, ""); err != nil {
+		if err := e.acquireRunLock(initialGate.RunID, &ctx); err != nil {
 			return domain.HumanGate{}, err
 		}
 		defer e.releaseRunLock(initialGate.RunID)
@@ -2014,8 +2051,18 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 		return gate, fmt.Errorf("human gate %s is already %s", gate.ID, gate.Status)
 	}
 
+	run, err := e.store.GetRun(ctx, gate.RunID)
+	if err != nil {
+		return domain.HumanGate{}, err
+	}
+	if run.IsHumanTakeoverActive() {
+		return domain.HumanGate{}, ErrHumanTakeoverActive
+	}
+	task, err := e.store.GetTask(ctx, gate.TaskID)
+	if err != nil {
+		return domain.HumanGate{}, err
+	}
 	now := time.Now().UTC()
-	var decisions []domain.DecisionRecord
 	for i := range gate.Questions {
 		q := &gate.Questions[i]
 		if ans, ok := in.Answers[q.ID]; ok {
@@ -2024,59 +2071,56 @@ func (e *Engine) ResolveHumanGate(ctx context.Context, in ResolveHumanGateInput)
 		if q.Required && strings.TrimSpace(q.Answer) == "" {
 			return gate, fmt.Errorf("required question %q must be answered", q.ID)
 		}
-		if q.Answer != "" {
-			decisions = append(decisions, domain.DecisionRecord{
-				GateID:     gate.ID,
-				QuestionID: q.ID,
-				Prompt:     q.Prompt,
-				Answer:     q.Answer,
-				DecidedAt:  now,
-			})
+	}
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		fresh, err := tx.GetTask(ctx, task.ID)
+		if err != nil {
+			return err
 		}
-	}
-	gate.Status = domain.HumanGateResolved
-	gate.ResolvedAt = &now
-	if err := e.store.UpdateHumanGate(ctx, gate); err != nil {
-		return domain.HumanGate{}, err
-	}
+		if fresh.AgreementVersion != task.AgreementVersion {
+			return ErrStageConflict
+		}
+		current, err := tx.GetHumanGate(ctx, gate.ID)
+		if err != nil {
+			return err
+		}
+		if current.Status != domain.HumanGatePending {
+			return ErrStageConflict
+		}
+		gate.Status = domain.HumanGateResolved
+		gate.ResolvedAt = &now
+		gate.ResolvedBy = in.ActorUserID
+		if err := tx.UpdateHumanGate(ctx, gate); err != nil {
+			return err
+		}
 
-	if run, err := e.store.GetRun(ctx, gate.RunID); err == nil {
-		run.Status = domain.RunStatusPending
-		run.UpdatedAt = now
-		_ = e.store.UpdateRun(ctx, run)
+		run.Status, run.UpdatedAt = domain.RunStatusPending, now
+		if err := tx.UpdateRun(ctx, run); err != nil {
+			return err
+		}
 		if gate.AttemptID != "" {
-			if att, attErr := e.store.GetNodeAttempt(ctx, gate.AttemptID); attErr == nil {
-				att.Status = domain.NodeStatusSucceeded
-				att.Stale = false
-				att.StaleReason = ""
-				_ = e.store.UpdateNodeAttempt(ctx, att)
-				if act, actErr := e.store.GetNodeActivation(ctx, att.ActivationID); actErr == nil {
-					act.Status = domain.NodeStatusSucceeded
-					act.UpdatedAt = now
-					_ = e.store.UpdateNodeActivation(ctx, act)
-				}
+			att, err := tx.GetNodeAttempt(ctx, gate.AttemptID)
+			if err != nil {
+				return err
+			}
+			att.Status, att.Stale, att.StaleReason = domain.NodeStatusSucceeded, false, ""
+			if err := tx.UpdateNodeAttempt(ctx, att); err != nil {
+				return err
+			}
+			act, err := tx.GetNodeActivation(ctx, att.ActivationID)
+			if err != nil {
+				return err
+			}
+			act.Status, act.UpdatedAt = domain.NodeStatusSucceeded, now
+			if err := tx.UpdateNodeActivation(ctx, act); err != nil {
+				return err
 			}
 		}
-		raw, _ := json.Marshal(map[string]any{
-			"event":   "human_gate_resolved",
-			"gateId":  gate.ID,
-			"nodeKey": gate.NodeKey,
-			"message": fmt.Sprintf("人工拍板已提交并冻结工作约定（%d 项决定）", len(decisions)),
-		})
-		ev := domain.AttemptEvent{
-			ID:          uuid.NewString(),
-			AttemptID:   gate.AttemptID,
-			RunID:       gate.RunID,
-			Seq:         e.eventSeq.Add(1),
-			Type:        domain.EventTypeSystem,
-			PayloadJSON: string(raw),
-			CreatedAt:   now,
-		}
-		if gate.AttemptID != "" {
-			_ = e.store.AppendAttemptEvent(ctx, ev)
-		}
-		e.hub.Publish(ev)
+		return nil
+	}); err != nil {
+		return domain.HumanGate{}, err
 	}
+	e.emitRunSystemEvent(ctx, run.ID, gate.AttemptID, map[string]any{"event": "human_gate_resolved", "gateId": gate.ID, "nodeKey": gate.NodeKey, "message": "人工拍板已提交"})
 	return gate, nil
 }
 
@@ -2121,7 +2165,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 	if err != nil {
 		return domain.AcceptanceDecision{}, err
 	}
-	if err := e.acquireRunLock(initialReceipt.RunID, ""); err != nil {
+	if err := e.acquireRunLock(initialReceipt.RunID, &ctx); err != nil {
 		return domain.AcceptanceDecision{}, err
 	}
 	releaseLockOnReturn := true
@@ -2155,25 +2199,38 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 
 	now := time.Now().UTC()
 	if in.Outcome == domain.AcceptanceOutcomeAccepted {
+		originalReceipt := receipt
 		receipt = receiptForComparison(ctx, run, receipt)
 		// Real-time git workspace snapshot check at the exact moment of clicking "Accept":
 		// detects manual edits in IDE or untracked files added after review!
 		effectiveHead := run.CurrentHeadCommit
-		snap, snapErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath)
+		primaryDir := run.WorkspacePath
+		if len(receipt.RepoSnapshots) > 0 {
+			proj, err := e.store.GetProject(ctx, run.ProjectID)
+			if err != nil {
+				return domain.AcceptanceDecision{}, err
+			}
+			if rw, ok := run.RepoWorkspaces[receiptHeadRepo(proj, run, receipt.RepoSnapshots)]; ok && projectContainer(proj, run) {
+				primaryDir = rw.WorkspacePath
+			}
+		}
+		snap, snapErr := e.workspace(run).Snapshot(ctx, primaryDir)
+		if run.RunnerID != "" && snapErr != nil {
+			return domain.AcceptanceDecision{}, fmt.Errorf("读取执行机验收快照: %w", snapErr)
+		}
 		if receipt.HeadCommit != "" && run.WorkspacePath != "" && (snapErr != nil || !snap.IsGitRepo || snap.Token == "") {
 			receipt.Stale = true
 			receipt.StaleReason = "当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收"
-			_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+
 		}
 		if snapErr == nil && snap.IsGitRepo && snap.Token != "" {
 			effectiveHead = snap.Token
 			if stale, staleReason := receipt.EvaluateStale(task.AgreementVersion, snap.Token); stale && !receipt.Stale {
 				receipt.Stale = true
 				receipt.StaleReason = staleReason
-				_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
 				run.CurrentHeadCommit = snap.Token
 				run.UpdatedAt = now
-				_ = e.store.UpdateRun(ctx, run)
+
 			}
 		}
 		if len(receipt.RepoSnapshots) > 0 || len(run.RepoWorkspaces) > 0 {
@@ -2181,11 +2238,14 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			if pErr != nil {
 				return domain.AcceptanceDecision{}, pErr
 			}
-			liveSnaps := e.captureRunRepoSnapshots(ctx, proj, run)
+			liveSnaps, err := e.captureRunRepoSnapshots(ctx, proj, run)
+			if err != nil {
+				return domain.AcceptanceDecision{}, err
+			}
 			if stale, reason := receipt.EvaluateRepoSnapshotsStale(liveSnaps); stale && !receipt.Stale {
 				receipt.Stale = true
 				receipt.StaleReason = reason
-				_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
+
 				for k, tok := range liveSnaps {
 					if rw, ok := run.RepoWorkspaces[k]; ok {
 						rw.HeadCommit = tok
@@ -2194,10 +2254,22 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 				}
 				run.CurrentHeadCommit = effectiveHead
 				run.UpdatedAt = now
-				_ = e.store.UpdateRun(ctx, run)
+
 			}
 		}
 
+		if receipt.Stale {
+			if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+				originalReceipt.Stale, originalReceipt.StaleReason = true, receipt.StaleReason
+				if err := tx.UpdateDeliveryReceipt(ctx, originalReceipt); err != nil {
+					return err
+				}
+				return tx.UpdateRun(ctx, run)
+			}); err != nil {
+				return domain.AcceptanceDecision{}, err
+			}
+			return domain.AcceptanceDecision{}, fmt.Errorf("%w: %s", ErrStaleReceipt, receipt.StaleReason)
+		}
 		var pendingIDs []string
 		for _, ac := range receipt.ACCoverage {
 			if ac.Status == domain.ACStatusPendingVerification {
@@ -2253,7 +2325,6 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		}); err != nil {
 			return domain.AcceptanceDecision{}, err
 		}
-
 		e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 			"event":   "acceptance_passed",
 			"message": fmt.Sprintf("业务验收已通过（口径 v%d @ %s）", task.AgreementVersion, runtime.FormatSnapshotShort(effectiveHead)),
@@ -2262,7 +2333,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 
 		if run.EffectiveFlow().DistillAfterAccept {
 			releaseLockOnReturn = false
-			bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+			bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 			e.registerRunCancel(run.ID, cancel)
 			go e.runDistillInBackgroundLocked(bgCtx, cancel, run.ID)
 		}
@@ -2287,12 +2358,16 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		}
 
 		// Compute next round properly across L1 StageActivations.
+		var previous domain.NodeActivation
 		nextRound := 1
-		if acts, listErr := e.store.ListNodeActivations(ctx, run.ID); listErr == nil {
-			for _, a := range acts {
-				if a.EffectiveStageKey() == targetStage && a.Round >= nextRound {
-					nextRound = a.Round + 1
-				}
+		acts, err := e.store.ListNodeActivations(ctx, run.ID)
+		if err != nil {
+			return domain.AcceptanceDecision{}, err
+		}
+		for _, a := range acts {
+			if a.EffectiveStageKey() == targetStage && a.Round >= nextRound {
+				nextRound = a.Round + 1
+				previous = a
 			}
 		}
 
@@ -2332,7 +2407,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		}
 		var prevImplAct *domain.NodeActivation
 		if targetStage == domain.StageImplement {
-			if prev, ok := e.latestStageActivation(ctx, run.ID, domain.StageImplement); ok && prev.ExecutionPlan != nil && len(prev.ExecutionPlan.Nodes) > 0 {
+			if prev := previous; prev.ExecutionPlan != nil && len(prev.ExecutionPlan.Nodes) > 0 {
 				prevImplAct = &prev
 				reworkAct.ExecutionPlan = prev.ExecutionPlan
 				reworkAct.SubSOPSnapshots = prev.SubSOPSnapshots
@@ -2415,6 +2490,16 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			if err != nil {
 				return err
 			}
+			if current.Status == domain.TaskStatusAccepted || current.AgreementVersion != task.AgreementVersion {
+				return ErrStaleReceipt
+			}
+			currentReceipt, err := tx.GetDeliveryReceipt(ctx, receipt.ID)
+			if err != nil {
+				return err
+			}
+			if currentReceipt.Stale {
+				return ErrStaleReceipt
+			}
 			task = current
 			owner := firstOwner(task.StageOwners[targetStage], proj.DefaultStageOwners[targetStage], task.StageOwners[domain.StageImplement], task.StageOwners[domain.StagePlan])
 			if err := validateAssignee(ctx, tx, owner); err != nil {
@@ -2441,7 +2526,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			if err := tx.UpdateRun(ctx, run); err != nil {
 				return err
 			}
-			if err := invalidateDownstream(ctx, tx, run, targetStage, reason, true); err != nil {
+			if err := invalidateDownstreamLocked(ctx, tx, run, targetStage, reason, true); err != nil {
 				return err
 			}
 			if err := tx.CreateNodeActivation(ctx, reworkAct); err != nil {
@@ -2452,7 +2537,10 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 					return err
 				}
 			}
-			return tx.AppendBreakpointEvent(ctx, breakpoint)
+			if err := tx.AppendBreakpointEvent(ctx, breakpoint); err != nil {
+				return err
+			}
+			return recordRework(ctx, tx, run, string(targetStage), decision.Reason)
 		}); err != nil {
 			return domain.AcceptanceDecision{}, err
 		}
@@ -2487,7 +2575,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 				ConversationContext: convCtx,
 			}
 			releaseLockOnReturn = false
-			bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+			bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 			e.registerRunCancel(run.ID, cancel)
 			go func() {
 				defer e.releaseRunLock(run.ID)
@@ -2538,57 +2626,59 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 	// For non-DAG single-SOP runs where a review step was waived (possibly followed by another step),
 	// collect any active waived review attempts in the same activation so the receipt stays transparent.
 	if len(parsed.WaivedReviews) == 0 && attempt.ActivationID != "" {
-		if attempts, listErr := store.ListNodeAttempts(ctx, run.ID); listErr == nil {
-			latestByStep := make(map[string]domain.NodeAttempt)
-			var order []string
-			for _, a := range attempts {
-				if a.ActivationID != attempt.ActivationID || a.Stale {
-					continue
-				}
-				k := a.PlanNodeID + ":" + a.EffectiveStepKey()
-				prev, ok := latestByStep[k]
-				if !ok {
-					order = append(order, k)
-					latestByStep[k] = a
-				} else if a.AttemptNumber > prev.AttemptNumber || (a.AttemptNumber == prev.AttemptNumber && !a.StartedAt.Before(prev.StartedAt)) {
-					latestByStep[k] = a
-				}
+		attempts, err := store.ListNodeAttempts(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		latestByStep := make(map[string]domain.NodeAttempt)
+		var order []string
+		for _, a := range attempts {
+			if a.ActivationID != attempt.ActivationID || a.Stale {
+				continue
 			}
-			for _, k := range order {
-				a := latestByStep[k]
-				if a.StepKind == domain.StepKindReview && a.GateVerdict == "waived" {
-					if wRec, ok := parseWaivedReviewRecord(a, "", "", a.EffectiveStepKey()); ok {
-						parsed.WaivedReviews = append(parsed.WaivedReviews, wRec)
+			k := a.PlanNodeID + ":" + a.EffectiveStepKey()
+			prev, ok := latestByStep[k]
+			if !ok {
+				order = append(order, k)
+				latestByStep[k] = a
+			} else if a.AttemptNumber > prev.AttemptNumber || (a.AttemptNumber == prev.AttemptNumber && !a.StartedAt.Before(prev.StartedAt)) {
+				latestByStep[k] = a
+			}
+		}
+		for _, k := range order {
+			a := latestByStep[k]
+			if a.StepKind == domain.StepKindReview && a.GateVerdict == "waived" {
+				if wRec, ok := parseWaivedReviewRecord(a, "", "", a.EffectiveStepKey()); ok {
+					parsed.WaivedReviews = append(parsed.WaivedReviews, wRec)
+				}
+				if parsed.ReviewSummary == "" && a.GatePayloadJSON != "" {
+					var wp struct {
+						ReviewSummary      string                        `json:"review_summary"`
+						VerifiableVersion  string                        `json:"verifiable_version"`
+						ExperienceEntry    string                        `json:"experience_entry"`
+						ACCoverage         []domain.ACVerificationItem   `json:"ac_coverage"`
+						SecurityChecks     []domain.SecurityRedlineCheck `json:"security_checks"`
+						FoundButUntouched  []string                      `json:"found_but_untouched"`
+						ManualConfirmItems []string                      `json:"manual_confirm_items"`
 					}
-					if parsed.ReviewSummary == "" && a.GatePayloadJSON != "" {
-						var wp struct {
-							ReviewSummary      string                        `json:"review_summary"`
-							VerifiableVersion  string                        `json:"verifiable_version"`
-							ExperienceEntry    string                        `json:"experience_entry"`
-							ACCoverage         []domain.ACVerificationItem   `json:"ac_coverage"`
-							SecurityChecks     []domain.SecurityRedlineCheck `json:"security_checks"`
-							FoundButUntouched  []string                      `json:"found_but_untouched"`
-							ManualConfirmItems []string                      `json:"manual_confirm_items"`
+					if json.Unmarshal([]byte(a.GatePayloadJSON), &wp) == nil {
+						parsed.ReviewSummary = wp.ReviewSummary
+						if parsed.VerifiableVersion == "" {
+							parsed.VerifiableVersion = wp.VerifiableVersion
 						}
-						if json.Unmarshal([]byte(a.GatePayloadJSON), &wp) == nil {
-							parsed.ReviewSummary = wp.ReviewSummary
-							if parsed.VerifiableVersion == "" {
-								parsed.VerifiableVersion = wp.VerifiableVersion
-							}
-							if parsed.ExperienceEntry == "" {
-								parsed.ExperienceEntry = wp.ExperienceEntry
-							}
-							if len(parsed.ACCoverage) == 0 {
-								parsed.ACCoverage = wp.ACCoverage
-							}
-							if len(parsed.SecurityChecks) == 0 {
-								parsed.SecurityChecks = wp.SecurityChecks
-							}
-							if len(parsed.FoundButUntouched) == 0 {
-								parsed.FoundButUntouched = wp.FoundButUntouched
-							}
-							parsed.ManualConfirmItems = append(parsed.ManualConfirmItems, wp.ManualConfirmItems...)
+						if parsed.ExperienceEntry == "" {
+							parsed.ExperienceEntry = wp.ExperienceEntry
 						}
+						if len(parsed.ACCoverage) == 0 {
+							parsed.ACCoverage = wp.ACCoverage
+						}
+						if len(parsed.SecurityChecks) == 0 {
+							parsed.SecurityChecks = wp.SecurityChecks
+						}
+						if len(parsed.FoundButUntouched) == 0 {
+							parsed.FoundButUntouched = wp.FoundButUntouched
+						}
+						parsed.ManualConfirmItems = append(parsed.ManualConfirmItems, wp.ManualConfirmItems...)
 					}
 				}
 			}
@@ -2598,33 +2688,35 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 	// If published from a deterministic check node (no review JSON), inherit summary/untouched/entry
 	// from the latest fresh implement agent step so the acceptance receipt stays informative.
 	if parsed.ReviewSummary == "" {
-		if attempts, listErr := store.ListNodeAttempts(ctx, run.ID); listErr == nil {
-			for i := len(attempts) - 1; i >= 0; i-- {
-				a := attempts[i]
-				isImplAgent := a.EffectiveStageKey() == domain.StageImplement && (a.StepKind == domain.StepKindAgent || a.EffectiveStepKey() == "implement")
-				if isImplAgent && !a.Stale && a.GatePayloadJSON != "" {
-					var implParsed struct {
-						Summary           string   `json:"summary"`
-						VerifiableVersion string   `json:"verifiable_version"`
-						ExperienceEntry   string   `json:"experience_entry"`
-						FoundButUntouched []string `json:"found_but_untouched"`
-					}
-					if json.Unmarshal([]byte(a.GatePayloadJSON), &implParsed) == nil {
-						if parsed.Summary == "" {
-							parsed.Summary = implParsed.Summary
-						}
-						if parsed.VerifiableVersion == "" {
-							parsed.VerifiableVersion = implParsed.VerifiableVersion
-						}
-						if parsed.ExperienceEntry == "" {
-							parsed.ExperienceEntry = implParsed.ExperienceEntry
-						}
-						if len(parsed.FoundButUntouched) == 0 {
-							parsed.FoundButUntouched = implParsed.FoundButUntouched
-						}
-					}
-					break
+		attempts, err := store.ListNodeAttempts(ctx, run.ID)
+		if err != nil {
+			return err
+		}
+		for i := len(attempts) - 1; i >= 0; i-- {
+			a := attempts[i]
+			isImplAgent := a.EffectiveStageKey() == domain.StageImplement && (a.StepKind == domain.StepKindAgent || a.EffectiveStepKey() == "implement")
+			if isImplAgent && !a.Stale && a.GatePayloadJSON != "" {
+				var implParsed struct {
+					Summary           string   `json:"summary"`
+					VerifiableVersion string   `json:"verifiable_version"`
+					ExperienceEntry   string   `json:"experience_entry"`
+					FoundButUntouched []string `json:"found_but_untouched"`
 				}
+				if json.Unmarshal([]byte(a.GatePayloadJSON), &implParsed) == nil {
+					if parsed.Summary == "" {
+						parsed.Summary = implParsed.Summary
+					}
+					if parsed.VerifiableVersion == "" {
+						parsed.VerifiableVersion = implParsed.VerifiableVersion
+					}
+					if parsed.ExperienceEntry == "" {
+						parsed.ExperienceEntry = implParsed.ExperienceEntry
+					}
+					if len(parsed.FoundButUntouched) == 0 {
+						parsed.FoundButUntouched = implParsed.FoundButUntouched
+					}
+				}
+				break
 			}
 		}
 	}
@@ -2655,30 +2747,20 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 		headCommit = verifiedSnapshots.HeadCommit
 	} else {
 		if len(run.RepoWorkspaces) > 0 && run.WorkspacePath != "" {
-			if pSnap, pErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); pErr == nil && pSnap.IsGitRepo && pSnap.Token != "" {
+			if pSnap, pErr := e.workspace(run).Snapshot(ctx, run.WorkspacePath); pErr == nil && pSnap.IsGitRepo && pSnap.Token != "" {
 				headCommit = pSnap.Token
 			} else {
 				headCommit = run.CurrentHeadCommit
 			}
 		}
-		repoSnaps = e.captureRunRepoSnapshots(ctx, proj, run)
-	}
-	if verifiedSnapshots == nil && headCommit == "" && len(repoSnaps) > 0 {
-		if pk := strings.TrimSpace(proj.PrimaryRepoName()); pk != "" && repoSnaps[pk] != "" {
-			headCommit = repoSnaps[pk]
-		} else {
-			rKeys := make([]string, 0, len(repoSnaps))
-			for k := range repoSnaps {
-				rKeys = append(rKeys, k)
-			}
-			sort.Strings(rKeys)
-			for _, k := range rKeys {
-				if repoSnaps[k] != "" {
-					headCommit = repoSnaps[k]
-					break
-				}
-			}
+		var err error
+		repoSnaps, err = e.captureRunRepoSnapshots(ctx, proj, run)
+		if err != nil {
+			return err
 		}
+	}
+	if headCommit == "" {
+		headCommit = repoSnaps[receiptHeadRepo(proj, run, repoSnaps)]
 	}
 
 	verifiable := parsed.VerifiableVersion
@@ -2799,14 +2881,17 @@ func (e *Engine) publishDeliveryReceiptWithReport(
 	return store.CreateDeliveryReceipt(ctx, receipt)
 }
 
-func (e *Engine) captureRunRepoSnapshots(ctx context.Context, proj domain.Project, run domain.Run) map[string]string {
+func (e *Engine) captureRunRepoSnapshots(ctx context.Context, proj domain.Project, run domain.Run) (map[string]string, error) {
+	if run.RunnerID != "" {
+		return e.captureStrictRepoSnapshots(ctx, proj, run)
+	}
 	if len(run.RepoWorkspaces) == 0 {
-		return nil
+		return nil, nil
 	}
 	snaps := make(map[string]string, len(run.RepoWorkspaces)+1)
 	var primaryTok string
 	if run.WorkspacePath != "" {
-		if pSnap, err := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); err == nil && pSnap.IsGitRepo && pSnap.Token != "" {
+		if pSnap, err := e.workspace(run).Snapshot(ctx, run.WorkspacePath); err == nil && pSnap.IsGitRepo && pSnap.Token != "" {
 			primaryTok = pSnap.Token
 		}
 	}
@@ -2820,7 +2905,7 @@ func (e *Engine) captureRunRepoSnapshots(ctx context.Context, proj domain.Projec
 			primaryCovered = true
 			continue
 		}
-		if snap, err := runtime.SnapshotWorkspace(ctx, rw.WorkspacePath); err == nil && snap.IsGitRepo && snap.Token != "" {
+		if snap, err := e.workspace(run).Snapshot(ctx, rw.WorkspacePath); err == nil && snap.IsGitRepo && snap.Token != "" {
 			snaps[k] = snap.Token
 		}
 	}
@@ -2834,9 +2919,9 @@ func (e *Engine) captureRunRepoSnapshots(ctx context.Context, proj domain.Projec
 		}
 	}
 	if len(snaps) == 0 {
-		return nil
+		return nil, nil
 	}
-	return snaps
+	return snaps, nil
 }
 
 func writeReworkItems(b *strings.Builder, in ExecuteNodeInput) {

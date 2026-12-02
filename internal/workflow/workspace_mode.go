@@ -7,12 +7,131 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ScWen7/AgentPlatform/internal/checker"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
-	"github.com/ScWen7/AgentPlatform/internal/runtime"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 )
+
+type preferredMemberKey struct{}
+
+// WithPreferredMemberID carries the authenticated member into host selection and execution.
+func WithPreferredMemberID(ctx context.Context, memberID string) context.Context {
+	return context.WithValue(ctx, preferredMemberKey{}, memberID)
+}
+
+// PreferredMemberID extracts the authenticated member carried by ctx, if any.
+func PreferredMemberID(ctx context.Context) string {
+	return preferredMemberID(ctx)
+}
+
+func preferredMemberID(ctx context.Context) string {
+	id, _ := ctx.Value(preferredMemberKey{}).(string)
+	return id
+}
+
+func (e *Engine) SetRunnerHub(hub *runner.Hub) { e.runnerHub = hub }
+
+func (e *Engine) workspace(run domain.Run) runner.Workspace {
+	if run.RunnerID != "" {
+		// RemoteWorkspace returns ErrRunnerOffline for a missing hub, too.
+		return runner.NewRemoteWorkspace(e.runnerHub, run.RunnerID)
+	}
+	return runner.LocalWorkspace{WorktreeRoot: e.WorktreeRoot, CheckFunc: checker.Run}
+}
+
+func (e *Engine) collectWorkspaceDiff(ctx context.Context, run domain.Run, dir, base string) (domain.CheckerReport, string, error) {
+	if run.RunnerID == "" {
+		return checker.CollectDiff(ctx, dir, base)
+	}
+	return e.workspace(run).Check(ctx, dir, checker.Spec{ID: "workspace-snapshot", Name: "工作区变更快照"}, base, 0)
+}
+
+func (e *Engine) boundRunnerProject(run domain.Run, proj domain.Project) (domain.Project, error) {
+	if run.RunnerID == "" {
+		return proj, nil
+	}
+	if e.runnerHub != nil {
+		for _, online := range e.runnerHub.ListOnlineRunners() {
+			if online.RunnerID == run.RunnerID {
+				// Project paths belong to the center. An absent mapping on reconnect must
+				// never turn one of them into an execution path on the member's machine.
+				proj.RepoPath = ""
+				proj.Repos = slices.Clone(proj.Repos)
+				for i := range proj.Repos {
+					proj.Repos[i].Path = ""
+				}
+				paths := make(map[string]string)
+				for key, path := range online.Repos {
+					if key == proj.ID || strings.HasPrefix(key, proj.ID+":") {
+						paths[key] = path
+					}
+				}
+				mapped := proj.WithRunnerPaths(paths)
+				if mapped.PrimaryGitRepoPath() == "" {
+					return proj, fmt.Errorf("runner %s 缺少项目 %s 的仓库映射", run.RunnerID, proj.ID)
+				}
+				for _, r := range mapped.Repos {
+					if r.Path == "" {
+						return proj, fmt.Errorf("runner %s 缺少仓库 %s 的映射", run.RunnerID, r.Name)
+					}
+				}
+				return mapped, nil
+			}
+		}
+	}
+	return proj, fmt.Errorf("runner %s: %w", run.RunnerID, runner.ErrRunnerOffline)
+}
+
+func (e *Engine) ensureRunWorkspaceBound(ctx context.Context, run *domain.Run, proj *domain.Project) error {
+	if run.RunnerID != "" {
+		mapped, err := e.boundRunnerProject(*run, *proj)
+		*proj = mapped
+		return err
+	}
+	dir := run.WorkspacePath
+	if e.runnerHub != nil {
+		var keys []string
+		for _, r := range proj.Repos {
+			keys = append(keys, r.Name)
+		}
+		if id, paths, ok := e.runnerHub.ResolveRunnerForProject(preferredMemberID(ctx), proj.ID, keys); ok {
+			if dir == proj.RepoPath || dir == defaultProjectWorkspacePath(*proj) {
+				dir = ""
+			}
+			*proj = proj.WithRunnerPaths(paths)
+			run.RunnerID = id
+		} else if dir != "" && run.BaseCommit != "" {
+			return nil
+		}
+	} else if dir != "" {
+		return nil
+	}
+	if dir == "" {
+		dir = strings.TrimSpace(proj.RepoPath)
+	}
+	if dir == "" {
+		return ErrRepoRequired
+	}
+	if e.runnerHub != nil {
+		path, branch, base, err := e.resolveWorkspaceSelection(ctx, *run, *proj, run.WorkspaceMode, dir)
+		if err != nil {
+			return err
+		}
+		dir = path
+		if run.WorktreeBranch == "" {
+			run.WorktreeBranch = branch
+		}
+		if run.BaseCommit == "" {
+			run.BaseCommit, run.CurrentHeadCommit = base, base
+		}
+	}
+	run.WorkspacePath, run.UpdatedAt = dir, time.Now().UTC()
+	return e.store.UpdateRun(ctx, *run)
+}
 
 // resolveDisableWorktree unifies Run.WorkspaceMode with call-level overrides while preserving
 // legacy compatibility for existing callers that omit WorkspaceMode.
@@ -47,8 +166,8 @@ func defaultProjectWorkspacePath(proj domain.Project) string {
 
 // resolveWorkspaceSelection validates a user's workspace mode/path selection against the project
 // and computes the resolved directory, branch (when binding directly), and base commit.
-func resolveWorkspaceSelection(
-	ctx context.Context,
+func (e *Engine) resolveWorkspaceSelection(
+	ctx context.Context, run domain.Run,
 	proj domain.Project,
 	mode domain.WorkspaceMode,
 	requestedPath string,
@@ -62,20 +181,20 @@ func resolveWorkspaceSelection(
 		if requestedPath == "" {
 			return "", "", "", fmt.Errorf("选择「已有 worktree」时必须指定目录路径")
 		}
-		absPath, absErr := filepath.Abs(requestedPath)
-		if absErr == nil {
-			requestedPath = absPath
+		if run.RunnerID == "" {
+			if absPath, err := filepath.Abs(requestedPath); err == nil {
+				requestedPath = absPath
+			}
+			if st, err := os.Stat(requestedPath); err != nil || !st.IsDir() {
+				return "", "", "", fmt.Errorf("指定的已有 worktree 目录不存在：%s", requestedPath)
+			}
 		}
-		st, statErr := os.Stat(requestedPath)
-		if statErr != nil || !st.IsDir() {
-			return "", "", "", fmt.Errorf("指定的已有 worktree 目录不存在：%s", requestedPath)
-		}
-		snap, snapErr := runtime.SnapshotWorkspace(ctx, requestedPath)
+		snap, snapErr := e.workspace(run).Snapshot(ctx, requestedPath)
 		if snapErr != nil || !snap.IsGitRepo {
 			return "", "", "", fmt.Errorf("指定目录不是有效的 Git worktree：%s", requestedPath)
 		}
 		// Ensure the selected worktree belongs to one of this project's Git repositories when possible.
-		if !belongsToProjectGitRepo(ctx, proj, requestedPath) {
+		if !belongsToProjectGitRepo(ctx, e.workspace(run), proj, requestedPath) {
 			return "", "", "", fmt.Errorf("所选 worktree 不属于当前项目的 Git 仓库：%s", requestedPath)
 		}
 		return requestedPath, snap.Branch, snap.HeadCommit, nil
@@ -86,7 +205,11 @@ func resolveWorkspaceSelection(
 		resolvedPath = defaultProjectWorkspacePath(proj)
 	}
 	if resolvedPath != "" {
-		if snap, snapErr := runtime.SnapshotWorkspace(ctx, resolvedPath); snapErr == nil && snap.IsGitRepo {
+		snap, snapErr := e.workspace(run).Snapshot(ctx, resolvedPath)
+		if snapErr != nil && run.RunnerID != "" {
+			return "", "", "", snapErr
+		}
+		if snapErr == nil && snap.IsGitRepo {
 			baseCommit = snap.HeadCommit
 			if mode == domain.WorkspaceModeLocal {
 				branch = snap.Branch
@@ -96,8 +219,8 @@ func resolveWorkspaceSelection(
 	return resolvedPath, branch, baseCommit, nil
 }
 
-func belongsToProjectGitRepo(ctx context.Context, proj domain.Project, candidateDir string) bool {
-	candCommon, err := runtime.GitCommonDir(ctx, candidateDir)
+func belongsToProjectGitRepo(ctx context.Context, ws runner.Workspace, proj domain.Project, candidateDir string) bool {
+	candCommon, err := ws.GitCommonDir(ctx, candidateDir)
 	if err != nil || candCommon == "" {
 		return false
 	}
@@ -115,7 +238,7 @@ func belongsToProjectGitRepo(ctx context.Context, proj domain.Project, candidate
 	}
 	checkedAnyGit := false
 	for _, root := range roots {
-		rootCommon, rErr := runtime.GitCommonDir(ctx, root)
+		rootCommon, rErr := ws.GitCommonDir(ctx, root)
 		if rErr != nil || rootCommon == "" {
 			continue
 		}
@@ -140,7 +263,7 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 	if mode == "" && strings.TrimSpace(requestedPath) == "" {
 		return nil
 	}
-	if err := prepareRunWorkspaceOverride(ctx, run, proj, mode, requestedPath); err != nil {
+	if err := e.prepareRunWorkspaceOverride(ctx, run, proj, mode, requestedPath); err != nil {
 		return err
 	}
 	run.UpdatedAt = time.Now().UTC()
@@ -148,7 +271,7 @@ func (e *Engine) applyRunWorkspaceOverrideLocked(
 }
 
 // prepareRunWorkspaceOverride validates the selection and only updates the in-memory run.
-func prepareRunWorkspaceOverride(ctx context.Context, run *domain.Run, proj domain.Project, mode domain.WorkspaceMode, requestedPath string) error {
+func (e *Engine) prepareRunWorkspaceOverride(ctx context.Context, run *domain.Run, proj domain.Project, mode domain.WorkspaceMode, requestedPath string) error {
 	if mode == "" && strings.TrimSpace(requestedPath) == "" {
 		return nil
 	}
@@ -160,6 +283,10 @@ func prepareRunWorkspaceOverride(ctx context.Context, run *domain.Run, proj doma
 		effectiveMode = run.WorkspaceMode
 	}
 
+	proj, err := e.boundRunnerProject(*run, proj)
+	if err != nil {
+		return err
+	}
 	targetPath := strings.TrimSpace(requestedPath)
 	if effectiveMode == domain.WorkspaceModeLocal && targetPath == "" {
 		targetPath = defaultProjectWorkspacePath(proj)
@@ -168,19 +295,19 @@ func prepareRunWorkspaceOverride(ctx context.Context, run *domain.Run, proj doma
 		targetPath = defaultProjectWorkspacePath(proj)
 	}
 
-	resolvedPath, branch, baseCommit, err := resolveWorkspaceSelection(ctx, proj, effectiveMode, targetPath)
+	resolvedPath, branch, baseCommit, err := e.resolveWorkspaceSelection(ctx, *run, proj, effectiveMode, targetPath)
 	if err != nil {
 		return err
 	}
 
-	if effectiveMode == domain.WorkspaceModeLocal || effectiveMode == domain.WorkspaceModeNewWorktree {
+	if run.RunnerID == "" && (effectiveMode == domain.WorkspaceModeLocal || effectiveMode == domain.WorkspaceModeNewWorktree) {
 		st, statErr := os.Stat(resolvedPath)
 		if statErr != nil || !st.IsDir() {
 			return fmt.Errorf("所选工作目录不存在：%s", resolvedPath)
 		}
 	}
 	if effectiveMode == domain.WorkspaceModeNewWorktree {
-		snap, snapErr := runtime.SnapshotWorkspace(ctx, resolvedPath)
+		snap, snapErr := e.workspace(*run).Snapshot(ctx, resolvedPath)
 		if snapErr != nil || (!snap.IsGitRepo && len(proj.Repos) < 2) {
 			return fmt.Errorf("所选目录无法创建独立 Git Worktree：%s", resolvedPath)
 		}
@@ -215,7 +342,7 @@ func (e *Engine) SwitchQueuedRunToWorktree(ctx context.Context, runID string) (d
 	if err != nil {
 		return domain.Run{}, err
 	}
-	if err := e.acquireRunLock(runID, ""); err != nil {
+	if err := e.acquireRunLock(runID, &ctx); err != nil {
 		return domain.Run{}, err
 	}
 	async := false
@@ -249,7 +376,7 @@ func (e *Engine) SwitchQueuedRunToWorktree(ctx context.Context, runID string) (d
 		"event": "workspace_switched_to_worktree", "message": "已退出本地目录排队，切换为独立 Git Worktree 立即并行执行",
 	})
 	e.notifyEntityChanged("run", runID, proj.ID, "updated")
-	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+	bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(runID, cancel)
 	async = true
 	go func() {

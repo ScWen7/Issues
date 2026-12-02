@@ -127,6 +127,7 @@ func checkIssueCounts(t *testing.T, prompt string, n int) {
 }
 
 func TestInterruptedReworkContinuesThroughIndependentReview(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	started := make(chan struct{})
 	r := startContinuityRun(t, func(ctx context.Context, req runtime.ExecuteRequest, n int) (runtime.ExecuteResult, error) {
@@ -218,8 +219,10 @@ func TestInterruptedReworkContinuesThroughIndependentReview(t *testing.T) {
 }
 
 func TestDirectReworkRetries(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"step", "work-package", "switch-model", "new-agreement"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			r := startContinuityRun(t, nil)
 			ctx := t.Context()
 			in := r.retryInput()
@@ -318,6 +321,7 @@ func (b *missingCodingSession) Execute(_ context.Context, _ string, prompt strin
 }
 
 func TestReworkResumeFailureReplaysApprovedPlan(t *testing.T) {
+	t.Parallel()
 	backend := &missingCodingSession{}
 	exec := runtime.NewGateEnforcingExecutor(backend, "agentplatform")
 	r := startContinuityRun(t, func(ctx context.Context, req runtime.ExecuteRequest, _ int) (runtime.ExecuteResult, error) {
@@ -336,6 +340,7 @@ func TestReworkResumeFailureReplaysApprovedPlan(t *testing.T) {
 }
 
 func TestInterruptedReviewDoesNotErasePriorChecklist(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	started := make(chan struct{})
 	failNextReview := true
@@ -399,6 +404,7 @@ func TestInterruptedReviewDoesNotErasePriorChecklist(t *testing.T) {
 }
 
 func TestReReviewUsesExactInterRoundTreeDiff(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 
@@ -585,6 +591,7 @@ func TestReReviewUsesExactInterRoundTreeDiff(t *testing.T) {
 }
 
 func TestReReviewStripsAgentPromptTemplateAndResetsSessionAfterCircuitBreak(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 

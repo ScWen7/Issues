@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,22 +20,39 @@ type receiptVerifiedSnapshots struct {
 	RepoSnapshots map[string]string
 }
 
+func withSnapshotTree(ctx context.Context, run domain.Run, dir, token string) string {
+	if run.RunnerID != "" {
+		return token
+	}
+	return runtime.WithSnapshotTree(ctx, dir, token)
+}
+
+func sameWorkspaceContent(ctx context.Context, run domain.Run, dir, a, b string) bool {
+	if run.RunnerID != "" {
+		return domain.SameSnapshotContent(a, b)
+	}
+	return runtime.SameWorkspaceContent(ctx, dir, a, b)
+}
+
 // Resolve legacy clean receipts on a copy. Keep the original evidence for storage and display.
 func receiptForComparison(ctx context.Context, run domain.Run, r domain.DeliveryReceipt) domain.DeliveryReceipt {
-	r.HeadCommit = runtime.WithSnapshotTree(ctx, run.WorkspacePath, r.HeadCommit)
+	r.HeadCommit = withSnapshotTree(ctx, run, run.WorkspacePath, r.HeadCommit)
 	r.RepoSnapshots = maps.Clone(r.RepoSnapshots)
 	for key, token := range r.RepoSnapshots {
 		dir := run.WorkspacePath
 		if rw, ok := run.RepoWorkspaces[key]; ok {
 			dir = rw.WorkspacePath
 		}
-		r.RepoSnapshots[key] = runtime.WithSnapshotTree(ctx, dir, token)
+		r.RepoSnapshots[key] = withSnapshotTree(ctx, run, dir, token)
 	}
 	return r
 }
 
 // verifyReceiptSnapshots preserves the snapshots taken when validation completed.
 func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project, task domain.Task, run domain.Run, act domain.NodeActivation, planNodes []domain.StagePlanNode, attempts []domain.NodeAttempt, workDir func(domain.NodeAttempt) string) (*receiptVerifiedSnapshots, error) {
+	resolveDir := workDir
+	workDir = func(a domain.NodeAttempt) string { return workspaceDir(run.RunnerID, resolveDir(a)) }
+	primaryDir := workspaceDir(run.RunnerID, run.WorkspacePath)
 	// Check carried evidence independently even when a rerun shares its workspace.
 	type verificationGroup struct{ dir, sourceNode string }
 	verifiedGroups := make(map[verificationGroup]domain.NodeAttempt)
@@ -59,8 +78,6 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 			commitChecks[group] = append(commitChecks[group], art.CheckerReport.CommitChecks...)
 		}
 		prev, exists := verifiedGroups[group]
-		validation := a.StepKind == domain.StepKindCheck || a.StepKind == domain.StepKindReview
-		prevValidation := prev.StepKind == domain.StepKindCheck || prev.StepKind == domain.StepKindReview
 		completed, prevCompleted := a.StartedAt, prev.StartedAt
 		if a.FinishedAt != nil {
 			completed = *a.FinishedAt
@@ -68,7 +85,7 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 		if prev.FinishedAt != nil {
 			prevCompleted = *prev.FinishedAt
 		}
-		if !exists || (validation && !prevValidation) || (validation == prevValidation && !completed.Before(prevCompleted)) {
+		if !exists || !completed.Before(prevCompleted) {
 			verifiedGroups[group] = a
 		}
 	}
@@ -80,7 +97,7 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 		var live runtime.WorkspaceSnapshot
 		var snapErr error
 		if strings.TrimSpace(wd) != "" {
-			live, snapErr = runtime.SnapshotWorkspace(ctx, wd)
+			live, snapErr = e.workspace(run).Snapshot(ctx, wd)
 		}
 		waiverChanged := false
 		for _, a := range attempts {
@@ -95,19 +112,19 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 				break
 			}
 		}
-		hasGitBinding := wd == run.WorkspacePath && (run.CurrentHeadCommit != "" || run.BaseCommit != "")
+		hasGitBinding := wd == primaryDir && (run.CurrentHeadCommit != "" || run.BaseCommit != "")
 		for _, rw := range run.RepoWorkspaces {
-			if rw.WorkspacePath == wd && (rw.HeadCommit != "" || rw.BaseCommit != "") {
+			if workspaceDir(run.RunnerID, rw.WorkspacePath) == wd && (rw.HeadCommit != "" || rw.BaseCommit != "") {
 				hasGitBinding = true
 			}
 		}
 		if strings.TrimSpace(wd) != "" && snapErr == nil && !live.IsGitRepo && verified.HeadCommit == "" && !hasGitBinding && !waiverChanged && commitDrift == "" {
 			continue
 		}
-		if strings.TrimSpace(wd) == "" || snapErr != nil || !live.IsGitRepo || live.Token == "" || verified.HeadCommit == "" || !runtime.SameWorkspaceContent(ctx, wd, live.Token, verified.HeadCommit) || waiverChanged || commitDrift != "" {
+		if strings.TrimSpace(wd) == "" || snapErr != nil || !live.IsGitRepo || live.Token == "" || verified.HeadCommit == "" || !sameWorkspaceContent(ctx, run, wd, live.Token, verified.HeadCommit) || waiverChanged || commitDrift != "" {
 			repoKey := primaryRepoKeyForRun(proj, run)
 			for key, rw := range run.RepoWorkspaces {
-				if rw.WorkspacePath == wd {
+				if workspaceDir(run.RunnerID, rw.WorkspacePath) == wd {
 					repoKey = key
 					break
 				}
@@ -148,18 +165,21 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 			e.emitRunSystemEvent(ctx, run.ID, verified.ID, map[string]any{"event": "workspace_drifted", "stageKey": domain.StageImplement, "message": reason})
 			continue
 		}
-		if wd == run.WorkspacePath {
+		if wd == primaryDir {
 			headCommit = verified.HeadCommit
 			snaps[primaryRepoKeyForRun(proj, run)] = verified.HeadCommit
 		}
 		for key, rw := range run.RepoWorkspaces {
-			if rw.WorkspacePath == wd {
+			if workspaceDir(run.RunnerID, rw.WorkspacePath) == wd {
 				snaps[key] = verified.HeadCommit
 			}
 		}
 	}
 	if len(driftReasons) > 0 {
 		return nil, fmt.Errorf("%s", strings.Join(driftReasons, "；"))
+	}
+	if headCommit == "" {
+		headCommit = snaps[receiptHeadRepo(proj, run, snaps)]
 	}
 	if len(run.RepoWorkspaces) == 0 {
 		snaps = nil
@@ -195,4 +215,21 @@ func (e *Engine) invalidateChangedReviewWorkspace(ctx context.Context, inv Stage
 		}
 		return nil
 	})
+}
+
+// A project can bind the parent container while materializing only a subset of its repositories.
+func projectContainer(proj domain.Project, run domain.Run) bool {
+	return len(proj.Repos) > 1 && filepath.Clean(run.WorkspacePath) == filepath.Clean(proj.RepoPath) && filepath.Clean(proj.RepoPath) != filepath.Clean(proj.PrimaryGitRepoPath())
+}
+
+func receiptHeadRepo(proj domain.Project, run domain.Run, snapshots map[string]string) string {
+	if key := primaryRepoKeyForRun(proj, run); snapshots[key] != "" {
+		return key
+	}
+	for _, key := range slices.Sorted(maps.Keys(snapshots)) {
+		if snapshots[key] != "" {
+			return key
+		}
+	}
+	return ""
 }

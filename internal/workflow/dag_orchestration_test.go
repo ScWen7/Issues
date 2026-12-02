@@ -14,6 +14,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 	"github.com/ScWen7/AgentPlatform/internal/repo/postgres"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
@@ -98,6 +99,7 @@ func driveClarifyAndPlan(t *testing.T, ctx context.Context, engine *workflow.Eng
 }
 
 func TestDAGOrchestrationNeedsWhenCheckpointFinalGateRetryAndRework(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -303,6 +305,7 @@ func TestDAGOrchestrationNeedsWhenCheckpointFinalGateRetryAndRework(t *testing.T
 }
 
 func TestDAGForEachStaticAfterAndExprPlusBoundedLoopAndExhausted(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -372,7 +375,7 @@ func TestDAGForEachStaticAfterAndExprPlusBoundedLoopAndExhausted(t *testing.T) {
 				},
 			},
 			{
-				ID: "empty_fe", Title: "空列表跳过", SOPKey: "frontend", Needs: []string{"mods"}, Objective: "跳过",
+				ID: "empty_fe", Title: "空列表跳过", ContinueOnFailure: true, SOPKey: "frontend", Needs: []string{"mods"}, Objective: "跳过",
 				ForEach: &domain.PlanForEachSpec{
 					ItemsExpr: `filter(nodes.mods.results, item.missingFlag == true)`,
 				},
@@ -493,6 +496,7 @@ func TestDAGForEachStaticAfterAndExprPlusBoundedLoopAndExhausted(t *testing.T) {
 }
 
 func TestDAGStepLevelRetryMultiPackageCascadeSingleAndIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -731,6 +735,7 @@ func TestDAGStepLevelRetryMultiPackageCascadeSingleAndIsolation(t *testing.T) {
 }
 
 func TestDAGSingleStepRetryHardStopContinueOnFailureAndReturnIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -823,6 +828,10 @@ func TestDAGSingleStepRetryHardStopContinueOnFailureAndReturnIsolation(t *testin
 	}
 	pnA1, _ := store.GetStagePlanNodeByKey(ctx, act1ID, "pkg-a")
 	pnB1, _ := store.GetStagePlanNodeByKey(ctx, act1ID, "pkg-b")
+	pendingRun, err := store.GetRun(ctx, created1.Run.ID)
+	if err != nil || pendingRun.Status != domain.RunStatusPending {
+		t.Fatalf("single step run=%s err=%v", pendingRun.Status, err)
+	}
 	if pnA1.Status != domain.PlanNodeStatusPending || pnB1.Status != domain.PlanNodeStatusPending {
 		t.Fatalf("expected pkg-a=pending and pkg-b=pending after non-final single-step retry, got a=%s b=%s", pnA1.Status, pnB1.Status)
 	}
@@ -952,6 +961,7 @@ func TestDAGSingleStepRetryHardStopContinueOnFailureAndReturnIsolation(t *testin
 }
 
 func TestRetryPlanNodeRefreshesDownstreamStaleReason(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -1196,5 +1206,150 @@ func TestBuildRunProgressPrioritizesRunningNodeAndStep(t *testing.T) {
 	)
 	if prog.ActiveStageKey != domain.StageImplement || prog.ActiveStepKey != "review" {
 		t.Fatalf("expected active implement/review (running step over failed sibling/package), got %s/%s", prog.ActiveStageKey, prog.ActiveStepKey)
+	}
+}
+
+func TestForEachChildRetryWaiverAndParentExpansion(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	proj := seedProjectSubSOPs(t, ctx, store, initTempGitRepo(t))
+	mock := &runtime.MockExecutor{Handler: func(ctx context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		if req.GateTool == "submit_review_result" && strings.Contains(req.Prompt, "packages[0]") {
+			payload := json.RawMessage(`{"verdict":"rework","review_summary":"manual review","blocking_issues":["arbitrate"]}`)
+			return runtime.ExecuteResult{GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "rework", Payload: payload}}, nil
+		}
+		return (&runtime.MockExecutor{}).Execute(ctx, req)
+	}}
+	engine := workflow.NewEngine(store, mock, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "packages", BusinessSymptom: "arbitration", WorkspaceMode: domain.WorkspaceModeLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveClarifyAndPlan(t, ctx, engine, created.Run.ID, &domain.ExecutionPlan{Version: 1, Nodes: []domain.PlanNodeSpec{{ID: "packages", Title: "packages", SOPKey: "backend", Objective: "work", ForEach: &domain.PlanForEachSpec{Items: []any{"one"}}}}})
+	retried, err := engine.RetryStageStep(ctx, workflow.RetryStageStepInput{RunID: created.Run.ID, StageKey: domain.StageImplement, PlanNodeKey: "packages[0]", StepKey: "review"})
+	if err != nil || retried.Status != domain.NodeStatusWaitingHuman {
+		t.Fatalf("child retry: %+v err=%v", retried, err)
+	}
+	res, err := engine.WaiveStageStep(ctx, workflow.WaiveStageStepInput{RunID: created.Run.ID, StageKey: domain.StageImplement, PlanNodeKey: "packages[0]", StepKey: "review", ExpectedAttemptID: retried.ID, Reason: "approved"})
+	if err != nil || !res.Continued {
+		t.Fatalf("child waiver: %+v err=%v", res, err)
+	}
+	live, err := store.GetRun(ctx, created.Run.ID)
+	if err != nil || live.Status != domain.RunStatusReadyForAccept {
+		t.Fatalf("after waiver: %s err=%v", live.Status, err)
+	}
+	if _, err = engine.RetryPlanNode(ctx, workflow.RetryPlanNodeInput{RunID: live.ID, NodeKey: "packages"}); err != nil {
+		t.Fatal(err)
+	}
+	child, err := store.GetStagePlanNodeByKey(ctx, retried.ActivationID, "packages[0]")
+	if err != nil || child.ID == retried.PlanNodeID || child.Status != domain.PlanNodeStatusFailed {
+		t.Fatalf("freshly expanded child: %+v err=%v", child, err)
+	}
+}
+
+func TestOptionalFailedCheckCanPublishAndReworkFrozenPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	proj := seedProjectSubSOPs(t, ctx, store, initTempGitRepo(t))
+	sop := domain.StageSOP{ProjectID: proj.ID, StageKey: domain.StageImplement, SOPKey: "optional", Name: "optional", Steps: []domain.StepSpec{{Key: "implement", Name: "code", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"}, {Key: "check", Name: "optional check", Kind: domain.StepKindCheck, Commands: []string{"false"}}}}
+	if err := store.UpsertStageSOP(ctx, sop); err != nil {
+		t.Fatal(err)
+	}
+	engine := workflow.NewEngine(store, nil, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "optional check", BusinessSymptom: "receipt", WorkspaceMode: domain.WorkspaceModeLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveClarifyAndPlan(t, ctx, engine, created.Run.ID, &domain.ExecutionPlan{Version: 1, Nodes: []domain.PlanNodeSpec{{ID: "optional", Title: "optional", SOPKey: "optional", Objective: "inspect", ContinueOnFailure: true}}})
+	first, err := store.GetTask(ctx, created.Task.ID)
+	if err != nil || first.ReadyForAcceptAt == nil || first.FirstReadyForAcceptAt == nil || !first.FirstReadyForAcceptAt.Equal(*first.ReadyForAcceptAt) {
+		t.Fatalf("first delivery: %+v err=%v", first, err)
+	}
+	sop.Steps = sop.Steps[:1]
+	if err := store.UpsertStageSOP(ctx, sop); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ReworkStage(ctx, workflow.ReworkStageInput{RunID: created.Run.ID, StageKey: domain.StageImplement}); err != nil {
+		t.Fatal(err)
+	}
+	acts, err := store.ListNodeActivations(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rework := acts[len(acts)-1]
+	if rework.ExecutionPlan == nil || rework.ExecutionPlan.Nodes[0].ID != "optional" || len(rework.SubSOPSnapshots["optional"].Steps) != 2 {
+		t.Fatalf("lost frozen package: %+v", rework)
+	}
+	receipts, err := store.ListDeliveryReceiptsByTask(ctx, first.ID)
+	if err != nil || len(receipts) != 2 || receipts[0].Stale || !receipts[0].CheckerPassed || !strings.Contains(strings.Join(receipts[0].ManualConfirmItems, " "), "optional") {
+		t.Fatalf("receipts=%+v err=%v", receipts, err)
+	}
+	latest, err := store.GetTask(ctx, first.ID)
+	if err != nil || latest.FirstReadyForAcceptAt == nil || !latest.FirstReadyForAcceptAt.Equal(*first.ReadyForAcceptAt) || latest.ReadyForAcceptAt == nil || !latest.ReadyForAcceptAt.After(*first.ReadyForAcceptAt) {
+		t.Fatalf("unexpected first or latest ready timestamp: %+v err=%v", latest, err)
+	}
+}
+
+type failRequiredReviewStore struct {
+	repo.Store
+	writeErr error
+	injected bool
+}
+
+func (s *failRequiredReviewStore) UpdateStagePlanNode(ctx context.Context, n domain.StagePlanNode) error {
+	if !s.injected && n.NodeKey == "required" && n.Status == domain.PlanNodeStatusFailed {
+		s.injected = true
+		return s.writeErr
+	}
+	return s.Store.UpdateStagePlanNode(ctx, n)
+}
+
+func TestRequiredPackageReviewWriteFailureStopsDelivery(t *testing.T) {
+	ctx := t.Context()
+	db := pgtest.Open(t)
+	proj := seedProjectSubSOPs(t, ctx, db, initTempGitRepo(t))
+	store := &failRequiredReviewStore{Store: db, writeErr: errors.New("injected work package write failure")}
+	executor := &runtime.MockExecutor{Handler: func(ctx context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		if req.GateTool == "submit_review_result" {
+			return runtime.ExecuteResult{GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "rework", Payload: json.RawMessage(`{"verdict":"rework","review_summary":"fix implementation","blocking_issues":["missing change"]}`)}}, nil
+		}
+		return (&runtime.MockExecutor{}).Execute(ctx, req)
+	}}
+	engine := workflow.NewEngine(store, executor, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "required review", WorkspaceMode: domain.WorkspaceModeLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	plan := &domain.ExecutionPlan{Version: 1, Nodes: []domain.PlanNodeSpec{
+		{ID: "required", Title: "required", SOPKey: "backend", Objective: "fix"},
+	}}
+	_, err = engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "plan", ExecutionPlan: plan})
+	if !errors.Is(err, store.writeErr) || !store.injected {
+		t.Fatalf("review persistence: %v", err)
+	}
+	run, err := db.GetRun(ctx, created.Run.ID)
+	if err != nil || run.Status != domain.RunStatusFailed {
+		t.Fatalf("run=%s, %v", run.Status, err)
+	}
+	receipts, err := db.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if err != nil || len(receipts) != 0 {
+		t.Fatalf("receipts=%+v, %v", receipts, err)
+	}
+	nodes, err := db.ListStagePlanNodesByRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if n.NodeKey == domain.SOPKeyFinalGate && n.StartedAt != nil {
+			t.Fatalf("final gate dispatched after failed write: %+v", n)
+		}
 	}
 }

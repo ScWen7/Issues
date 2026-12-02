@@ -69,28 +69,30 @@ type ConfirmStageResult struct {
 // ReplyStage synchronously executes one conversational refinement turn on clarify or plan,
 // reusing the same NodeActivation and attempting to resume the prior CLI session when provider matches.
 func (e *Engine) ReplyStage(ctx context.Context, in ReplyStageInput) (domain.NodeAttempt, error) {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
+		return domain.NodeAttempt{}, err
+	}
+	defer e.releaseRunLock(in.RunID)
+
 	prep, err := e.prepareReplyStage(ctx, in)
 	if err != nil {
 		return domain.NodeAttempt{}, err
 	}
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
-		return domain.NodeAttempt{}, err
-	}
-	defer e.releaseRunLock(in.RunID)
 
 	return e.executePreparedReplyLocked(ctx, prep)
 }
 
 // StartReplyStageAsync validates the reply and acquires the per-Run lock synchronously BEFORE returning 202.
 func (e *Engine) StartReplyStageAsync(ctx context.Context, in ReplyStageInput) error {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
+		return err
+	}
 	prep, err := e.prepareReplyStage(ctx, in)
 	if err != nil {
+		e.releaseRunLock(in.RunID)
 		return err
 	}
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
-		return err
-	}
-	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+	bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -131,6 +133,9 @@ func (e *Engine) prepareReplyStage(ctx context.Context, in ReplyStageInput) (pre
 	if err != nil {
 		return preparedReply{}, err
 	}
+	if run.IsHumanTakeoverActive() {
+		return preparedReply{}, ErrHumanTakeoverActive
+	}
 	stageKey := domain.StageKey(in.NodeKey)
 	if !run.EffectiveFlow().HasStage(stageKey) {
 		return preparedReply{}, fmt.Errorf("当前研发流程不包含阶段 %q", in.NodeKey)
@@ -140,7 +145,7 @@ func (e *Engine) prepareReplyStage(ctx context.Context, in ReplyStageInput) (pre
 		return preparedReply{}, err
 	}
 	if stageKey == domain.StagePlan {
-		if err := e.ensureRunWorkspaceBound(ctx, &run, proj); err != nil {
+		if err := e.ensureRunWorkspaceBound(ctx, &run, &proj); err != nil {
 			return preparedReply{}, err
 		}
 		if err := e.enforceStagePreconditionsLocked(ctx, run, domain.Task{}, domain.StagePlan); err != nil {
@@ -149,8 +154,8 @@ func (e *Engine) prepareReplyStage(ctx context.Context, in ReplyStageInput) (pre
 	}
 
 	latestAct, hasLatestAct := e.latestStageActivation(ctx, run.ID, stageKey)
-	if hasLatestAct && !in.ReopenClarify && latestAct.Status == domain.NodeStatusSkipped {
-		return preparedReply{}, fmt.Errorf("%w: 当前阶段已跳过，如需修改请先点击重新进入本阶段", ErrStageConflict)
+	if hasLatestAct && !(in.ReopenClarify && in.NodeKey == "clarify") && (latestAct.Status == domain.NodeStatusSkipped || latestAct.Status == domain.NodeStatusSucceeded) {
+		return preparedReply{}, fmt.Errorf("%w: 当前阶段已结束，请先重新进入本阶段", ErrStageConflict)
 	}
 
 	attempts, _ := e.store.ListNodeAttempts(ctx, run.ID)
@@ -209,7 +214,7 @@ func (e *Engine) prepareReplyStage(ctx context.Context, in ReplyStageInput) (pre
 func (e *Engine) executePreparedReplyLocked(ctx context.Context, prep preparedReply) (domain.NodeAttempt, error) {
 	if prep.markDownstreamStale {
 		reason := "产品需求已重新进入修订，下游技术方案与交付证据已标为过期"
-		e.invalidateDownstreamLocked(ctx, prep.run, domain.StageClarify, reason, true)
+		invalidateDownstreamLocked(ctx, e.store, prep.run, domain.StageClarify, reason, true)
 	}
 
 	trig := "reply"
@@ -248,7 +253,7 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 		return ConfirmStageResult{}, fmt.Errorf("confirm is only supported on clarify and plan, got %q", in.NodeKey)
 	}
 
-	lockErr := e.acquireRunLock(in.RunID, "")
+	lockErr := e.acquireRunLock(in.RunID, &ctx)
 	if lockErr != nil && (!errors.Is(lockErr, ErrRunBusy) || card != nil) {
 		return ConfirmStageResult{}, lockErr
 	}
@@ -273,6 +278,9 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 	}
 
 	disableWT := resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
+	if run.IsHumanTakeoverActive() {
+		return ConfirmStageResult{}, ErrHumanTakeoverActive
+	}
 	targetStage := domain.StageKey(in.NodeKey)
 	latestAct, hasLatestAct := e.latestStageActivation(ctx, run.ID, targetStage)
 	if !hasLatestAct {
@@ -326,6 +334,7 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 	if err != nil {
 		return ConfirmStageResult{}, err
 	}
+	gate.ResolvedBy = in.ActorUserID
 	commitGate := func(tx repo.Store) error {
 		if gate.ID == "" {
 			if len(gate.Questions) == 0 {
@@ -484,39 +493,45 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 			actsAfter, _ := e.store.ListNodeActivations(ctx, run.ID)
 			skippedMap := skippedStageSet(actsAfter)
 			if nextStage, hasNext := nextActiveStageInFlow(flow, domain.StageClarify, skippedMap); hasNext && nextStage.Key != domain.StageAccept {
-				if (nextStage.Key != domain.StagePlan && nextStage.Key != domain.StageImplement) || e.ensureRunWorkspaceBound(ctx, &run, proj) == nil {
-					nextIn := RunStageInput{
-						RunID:           run.ID,
-						StageKey:        nextStage.Key,
-						TriggeredBy:     "edge",
-						Action:          StageActionStart,
-						ModelAlias:      in.ModelAlias,
-						PromptOverride:  in.PromptOverride,
-						DisableWorktree: disableWT,
-					}
-					res.NextStarted = true
-					res.NextNodeKey = string(nextStage.Key)
-					if in.Async {
-						releaseLockOnReturn = false
-						bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
-						e.registerRunCancel(run.ID, cancel)
-						go func() {
-							defer e.releaseRunLock(run.ID)
-							defer func() {
-								if r := recover(); r != nil {
-									slog.Error("panic in clarify autoAdvance", "runId", run.ID, "next", nextStage.Key, "panic", r)
-								}
-							}()
-							defer cancel(nil)
-							_, _ = e.runStageLocked(bgCtx, nextIn)
-						}()
-					} else {
-						nextAtt, nextErr := e.runStageLocked(ctx, nextIn)
-						if nextErr != nil {
-							return res, nextErr
+				if nextStage.Key == domain.StagePlan || nextStage.Key == domain.StageImplement {
+					if err := e.ensureRunWorkspaceBound(ctx, &run, &proj); err != nil {
+						if errors.Is(err, ErrRepoRequired) {
+							return res, nil
 						}
-						res.Attempt = &nextAtt
+						return res, err
 					}
+				}
+				nextIn := RunStageInput{
+					RunID:           run.ID,
+					StageKey:        nextStage.Key,
+					TriggeredBy:     "edge",
+					Action:          StageActionStart,
+					ModelAlias:      in.ModelAlias,
+					PromptOverride:  in.PromptOverride,
+					DisableWorktree: disableWT,
+				}
+				res.NextStarted = true
+				res.NextNodeKey = string(nextStage.Key)
+				if in.Async {
+					releaseLockOnReturn = false
+					bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
+					e.registerRunCancel(run.ID, cancel)
+					go func() {
+						defer e.releaseRunLock(run.ID)
+						defer func() {
+							if r := recover(); r != nil {
+								slog.Error("panic in clarify autoAdvance", "runId", run.ID, "next", nextStage.Key, "panic", r)
+							}
+						}()
+						defer cancel(nil)
+						_, _ = e.runStageLocked(bgCtx, nextIn)
+					}()
+				} else {
+					nextAtt, nextErr := e.runStageLocked(ctx, nextIn)
+					if nextErr != nil {
+						return res, nextErr
+					}
+					res.Attempt = &nextAtt
 				}
 			}
 		}
@@ -534,6 +549,11 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 		return ConfirmStageResult{}, err
 	}
 	// Prepare every fallible read and workspace check before committing approval.
+	if run.RunnerID != "" {
+		if err := e.ensureRunWorkspaceBound(ctx, &run, &proj); err != nil {
+			return ConfirmStageResult{}, err
+		}
+	}
 	if strings.TrimSpace(run.WorkspacePath) == "" {
 		if strings.TrimSpace(proj.RepoPath) == "" {
 			return ConfirmStageResult{}, ErrRepoRequired
@@ -541,7 +561,7 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 		run.WorkspacePath = strings.TrimSpace(proj.RepoPath)
 	}
 	if in.WorkspaceMode != "" || strings.TrimSpace(in.WorkspacePath) != "" {
-		if err := prepareRunWorkspaceOverride(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
+		if err := e.prepareRunWorkspaceOverride(ctx, &run, proj, in.WorkspaceMode, in.WorkspacePath); err != nil {
 			return ConfirmStageResult{}, err
 		}
 		disableWT = resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, in.UseWorktree)
@@ -664,7 +684,7 @@ func (e *Engine) confirmAlignment(ctx context.Context, in ConfirmStageInput, car
 
 	if in.Async {
 		releaseLockOnReturn = false
-		bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+		bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 		e.registerRunCancel(run.ID, cancel)
 		go func() {
 			defer e.releaseRunLock(run.ID)
@@ -779,18 +799,6 @@ func applyClarifyHistory(questions []domain.DecisionQuestion, history []domain.D
 	}
 }
 
-func (e *Engine) ensureRunWorkspaceBound(ctx context.Context, run *domain.Run, proj domain.Project) error {
-	if strings.TrimSpace(run.WorkspacePath) != "" {
-		return nil
-	}
-	if strings.TrimSpace(proj.RepoPath) != "" {
-		run.WorkspacePath = strings.TrimSpace(proj.RepoPath)
-		run.UpdatedAt = time.Now().UTC()
-		return e.store.UpdateRun(ctx, *run)
-	}
-	return ErrRepoRequired
-}
-
 func (e *Engine) resolvePendingGatesForNode(ctx context.Context, runID, nodeKey string, now time.Time) {
 	_ = resolvePendingGatesForNode(ctx, e.store, runID, nodeKey, now)
 }
@@ -827,7 +835,9 @@ func upsertStageHumanGate(ctx context.Context, store repo.Store, stageKey domain
 		Summary        string                    `json:"summary"`
 		Questions      []domain.DecisionQuestion `json:"questions"`
 	}
-	_ = json.Unmarshal(raw, &parsed)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return err
+	}
 	summary := strings.TrimSpace(parsed.AssistantReply)
 	if summary == "" {
 		summary = strings.TrimSpace(parsed.Restatement)
@@ -855,12 +865,16 @@ func upsertStageHumanGate(ctx context.Context, store repo.Store, stageKey domain
 	if stageKeyStr == "" {
 		stageKeyStr = attempt.NodeKey
 	}
-	if existing, err := store.ListHumanGatesByRun(ctx, run.ID); err == nil {
-		for _, g := range existing {
-			if g.NodeKey == stageKeyStr && g.Status == domain.HumanGatePending {
-				g.Status = domain.HumanGateCancelled
-				g.ResolvedAt = &now
-				_ = store.UpdateHumanGate(ctx, g)
+	existing, err := store.ListHumanGatesByRun(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	for _, g := range existing {
+		if g.NodeKey == stageKeyStr && g.Status == domain.HumanGatePending {
+			g.Status = domain.HumanGateCancelled
+			g.ResolvedAt = &now
+			if err := store.UpdateHumanGate(ctx, g); err != nil {
+				return err
 			}
 		}
 	}
@@ -1040,8 +1054,6 @@ func buildConversationContext(priorAttempts []domain.NodeAttempt, nodeKey string
 	return b.String()
 }
 
-// Re-export FormatSnapshotShort helper cleanly for internal callers.
-
 func (e *Engine) resolveAndFreezeImplementPlan(
 	ctx context.Context,
 	proj domain.Project,
@@ -1183,5 +1195,3 @@ func (e *Engine) prepareFrozenImplementActivation(
 	}
 	return act, nodes, nil
 }
-
-var _ = runtime.FormatSnapshotShort

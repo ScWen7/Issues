@@ -50,14 +50,12 @@ func initGitRepoForStopTest(t *testing.T) string {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 	}
-	runGit("init")
-	runGit("config", "user.email", "test@agentplatform.local")
-	runGit("config", "user.name", "Test")
+	runGit("init", "--template=")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", "README.md")
-	runGit("commit", "-m", "init")
+	runGit("-c", "user.name=Test", "-c", "user.email=test@agentplatform.local", "commit", "-m", "init")
 	return dir
 }
 
@@ -116,6 +114,7 @@ func startBlockingClarify(t *testing.T) (*workflow.Engine, *postgres.Store, stri
 }
 
 func TestStopAllRuns_ReportsServerShutdownNotManualStop(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	engine, store, runID, _ := startBlockingClarify(t)
 	engine.StopAllRuns(4 * time.Second)
@@ -158,6 +157,7 @@ func TestStopAllRuns_ReportsServerShutdownNotManualStop(t *testing.T) {
 }
 
 func TestStopRunWait_ClarifyCancellationAndRetry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	engine, store, runID, allowComplete := startBlockingClarify(t)
 
@@ -321,6 +321,7 @@ func TestStopRunWait_CheckCommandProcessGroupCancellation(t *testing.T) {
 }
 
 func TestStopRunWait_And_ReconcileOrphanedRuns_AfterRestart(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -407,6 +408,10 @@ func TestStopRunWait_And_ReconcileOrphanedRuns_AfterRestart(t *testing.T) {
 	if !stopped {
 		t.Fatal("expected StopRunWait to reconcile orphan run and return stopped=true")
 	}
+	taskA, err := store.GetTask(ctx, runA.TaskID)
+	if err != nil || taskA.Status != domain.TaskStatusCancelled {
+		t.Fatalf("orphan task=%s err=%v", taskA.Status, err)
+	}
 	// Second call is idempotent -> false.
 	stoppedAgain, err := engine.StopRunWait(ctx, runA.ID)
 	if err != nil || stoppedAgain {
@@ -420,9 +425,25 @@ func TestStopRunWait_And_ReconcileOrphanedRuns_AfterRestart(t *testing.T) {
 
 	// Case B: ReconcileOrphanedRuns recovers stuck run B on simulated server startup.
 	runB := seedStuckRun("孤儿任务 B")
+	// A newer run of the same task must not hide the orphan or lose its task status.
+	newer := runB
+	newer.ID += "-newer"
+	newer.CreatedAt = newer.CreatedAt.Add(time.Minute)
+	newer.Status = domain.RunStatusPending
+	if err := store.CreateRun(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	taskBefore, err := store.GetTask(ctx, newer.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	count := engine.ReconcileOrphanedRuns(ctx)
 	if count != 1 {
 		t.Fatalf("expected ReconcileOrphanedRuns=1, got %d", count)
+	}
+	taskAfter, err := store.GetTask(ctx, newer.TaskID)
+	if err != nil || taskAfter.Status != taskBefore.Status {
+		t.Fatalf("historical recovery changed current task: %+v err=%v", taskAfter, err)
 	}
 	runBGot, _ := store.GetRun(ctx, runB.ID)
 	if runBGot.Status != domain.RunStatusCancelled {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 )
 
 func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -116,6 +118,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	}
 
 	engine := workflow.NewEngine(store, mockExec, kSvc, runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
 
 	// 1. Minimalist task creation inherits Project defaults.
 	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
@@ -270,6 +273,7 @@ func TestEngineStaleEvidenceAndAcceptanceGuard(t *testing.T) {
 	if err != nil || dec.Outcome != domain.AcceptanceOutcomeAccepted {
 		t.Fatalf("expected acceptance to succeed: dec=%+v err=%v", dec, err)
 	}
+	engine.WaitForRun(t, created.Run.ID, 8*time.Second)
 	finalTask, _ := store.GetTask(ctx, created.Task.ID)
 	if finalTask.Status != domain.TaskStatusAccepted || finalTask.AcceptedAt == nil || finalTask.ReadyForAcceptAt == nil {
 		t.Fatalf("expected task accepted with timestamps, got %+v", finalTask)
@@ -284,7 +288,7 @@ func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	proj := domain.Project{
 		ID:                "reporthub",
 		Name:              "ReportHub",
-		RepoPath:          "/tmp/reporthub",
+		RepoPath:          t.TempDir(),
 		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
 		DefaultModelAlias: "fast",
 		CreatedAt:         now,
@@ -425,5 +429,75 @@ func TestStep1ClarifyHumanGateAndRetryCarriesDecisions(t *testing.T) {
 	att2V3, _ := store.GetNodeAttempt(ctx, att2.ID)
 	if !att1V3.Stale || !att2V3.Stale {
 		t.Fatalf("expected manual agreement bump to v3 to mark att1 & att2 stale, got att1=%v att2=%v", att1V3.Stale, att2V3.Stale)
+	}
+}
+
+func TestConcurrentAgreementEditsSurviveRunningDAG(t *testing.T) {
+	t.Parallel()
+	p := newLocalPilot(t, false)
+	run := p.start(t, "concurrent changes")
+	writer := receive(t, p.calls)
+	before, err := p.store.GetTask(t.Context(), run.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const edits = 6
+	done := make(chan error, edits)
+	start := make(chan struct{})
+	for i := range edits {
+		go func() {
+			<-start
+			label := fmt.Sprintf("change-%d", i)
+			_, err := p.eng.UpdateAgreement(t.Context(), workflow.UpdateAgreementInput{TaskID: run.TaskID, AddACs: []domain.AcceptanceCriterion{{Text: label}}, AddDecisions: []domain.DecisionRecord{{Prompt: label, Answer: label}}})
+			done <- err
+		}()
+	}
+	close(start)
+	for range edits {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	writer.write <- "changed.txt"
+	requireQueueEvents(t, p.events[run.ID], "attempt_failed")
+	after, err := p.store.GetTask(t.Context(), run.TaskID)
+	if err != nil || after.AgreementVersion != before.AgreementVersion+edits || len(after.Agreement.ACs) != len(before.Agreement.ACs)+edits || len(after.Agreement.Decisions) != len(before.Agreement.Decisions)+edits {
+		t.Fatalf("lost edits: %+v err=%v", after, err)
+	}
+	receipts, err := p.store.ListDeliveryReceiptsByTask(t.Context(), run.TaskID)
+	if err != nil || len(receipts) != 0 {
+		t.Fatalf("obsolete delivery: %v %v", receipts, err)
+	}
+}
+
+func TestRestartRunEventCursor(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	proj := seedStopTestProject(t, ctx, store, t.TempDir())
+	engine := workflow.NewEngine(store, nil, nil, runtime.DefaultAliasConfig(), nil)
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "cursor", BusinessSymptom: "restart"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	advance := func(e *workflow.Engine) {
+		t.Helper()
+		_, err := e.SwitchRunWorkflow(ctx, created.Run.ID, domain.TemplateIDStandardDelivery)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	advance(engine)
+	history, err := store.ListRunEvents(ctx, created.Run.ID, 0)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history=%v err=%v", history, err)
+	}
+	restarted := workflow.NewEngine(store, nil, nil, runtime.DefaultAliasConfig(), nil)
+	live, unsubscribe := restarted.Hub().Subscribe(created.Run.ID)
+	defer unsubscribe()
+	advance(restarted)
+	event := receive(t, live)
+	delta, err := store.ListRunEvents(ctx, created.Run.ID, history[0].Seq)
+	if err != nil || len(delta) != 1 || delta[0].ID != event.ID || delta[0].Seq != event.Seq || delta[0].Seq <= history[0].Seq {
+		t.Fatalf("replay=%v live=%v err=%v", delta, event, err)
 	}
 }

@@ -2,7 +2,10 @@ package chat_test
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,5 +382,217 @@ func TestChatAgentModelAliasResolutionAndProjectOverride(t *testing.T) {
 	}
 	if len(calls) != 2 || calls[1].Model.Provider != "codex" || calls[1].Model.Model != "gpt-6.2-astra" || calls[1].Model.ThinkingLevel != "high" {
 		t.Fatalf("expected project alias override codex/gpt-6.2-astra/high, got %+v", calls[1].Model)
+	}
+}
+
+type inspectChatBackend func(runtime.BackendExecOptions)
+
+func (inspect inspectChatBackend) Execute(_ context.Context, _, _ string, opts runtime.BackendExecOptions) (*runtime.BackendSession, error) {
+	inspect(opts)
+	messages := make(chan runtime.BackendMessage)
+	close(messages)
+	result := make(chan runtime.BackendResult, 1)
+	result <- runtime.BackendResult{Status: "completed", Output: "ok"}
+	close(result)
+	return &runtime.BackendSession{Messages: messages, Result: result}, nil
+}
+
+func TestChatWorkspaceIsolation(t *testing.T) {
+	ctx := t.Context()
+	foreign := t.TempDir()
+	if err := exec.Command("git", "init", "--quiet", foreign).Run(); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(foreign)
+	if err := os.WriteFile("AGENTS.md", []byte("foreign project instructions"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	executor := runtime.NewGateEnforcingExecutor(inspectChatBackend(func(opts runtime.BackendExecOptions) {
+		if opts.NoCodeAccess {
+			files, err := os.ReadDir(opts.Cwd)
+			if opts.Cwd == "" || opts.Cwd == foreign || err != nil || len(files) != 0 {
+				t.Fatalf("expected empty sandbox, got %q: %v (%v)", opts.Cwd, files, err)
+			}
+			seen = append(seen, "sandbox")
+		} else {
+			seen = append(seen, opts.Cwd)
+		}
+	}), "")
+	svc, store, sess := chatFixture(t, executor)
+	proj, err := store.GetProject(ctx, sess.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj.RepoPath = ""
+	if err := store.UpdateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+	send := func(path string) error {
+		reply, err := svc.SendMessage(ctx, chat.SendMessageInput{SessionID: sess.ID, Content: "inspect", Provider: "claude", WorkspacePath: path})
+		if err == nil && reply.AssistantMessage.Status != domain.ChatMessageCompleted {
+			t.Fatalf("turn failed: %s", reply.AssistantMessage.ErrorMessage)
+		}
+		return err
+	}
+	if err := send(""); err != nil || len(seen) != 1 || seen[0] != "sandbox" {
+		t.Fatalf("unbound chat: %v, %v", seen, err)
+	}
+	if err := send(foreign); err == nil {
+		t.Fatal("accepted foreign workspace")
+	}
+	if _, err := svc.RegenerateLastAssistant(ctx, chat.RegenerateInput{SessionID: sess.ID, WorkspacePath: foreign}); err == nil {
+		t.Fatal("regenerated in foreign workspace")
+	}
+	bound, worktree := t.TempDir(), t.TempDir()
+	proj.Repos = []domain.ProjectRepo{{Name: "backend", Path: bound}}
+	if err := store.UpdateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTask(ctx, domain.Task{ID: "task", ProjectID: proj.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRun(ctx, domain.Run{ID: "run", TaskID: "task", ProjectID: proj.ID, WorkflowTemplateID: domain.TemplateIDStandardDelivery, WorkspacePath: worktree}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{bound, worktree} {
+		if err := send(path); err != nil || seen[len(seen)-1] != path {
+			t.Fatalf("project workspace %q: %v, %v", path, seen, err)
+		}
+	}
+}
+
+func TestChatPromptAdvertisesOnlyMountedCopilot(t *testing.T) {
+	var calls []runtime.ExecuteRequest
+	svc, _, sess := chatFixture(t, &runtime.MockExecutor{Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		calls = append(calls, req)
+		return runtime.ExecuteResult{RawOutput: "ok"}, nil
+	}})
+	svc.SetCopilotBridge("http://localhost", func(_, _ string) (string, func()) { return "test", func() {} })
+	for _, provider := range []string{"claude", "http-llm"} {
+		if _, err := svc.SendMessage(t.Context(), chat.SendMessageInput{SessionID: sess.ID, Content: "help", Provider: provider}); err != nil {
+			t.Fatal(err)
+		}
+		req := calls[len(calls)-1]
+		want := provider == "claude"
+		if (req.CopilotMCP != nil) != want || strings.Contains(req.Prompt, "`task_create`") != want {
+			t.Fatalf("tool availability mismatch for %s", provider)
+		}
+	}
+}
+
+func TestChatMessagePairRollsBackBeforeDispatch(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	svc, store, sess := chatFixture(t, &runtime.MockExecutor{Handler: func(_ context.Context, _ runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		calls.Add(1)
+		return runtime.ExecuteResult{RawOutput: "ok"}, nil
+	}})
+	if _, err := store.Pool().Exec(ctx, "ALTER TABLE chat_messages ADD CONSTRAINT fail_assistant CHECK (role <> 'assistant')"); err != nil {
+		t.Fatal(err)
+	}
+	in := chat.SendMessageInput{SessionID: sess.ID, Content: "question", Provider: "mock", Async: true}
+	if _, err := svc.SendMessage(ctx, in); err == nil {
+		t.Fatal("expected assistant insert failure")
+	}
+	if rows, err := store.ListChatMessages(ctx, sess.ID); err != nil || len(rows) != 0 || calls.Load() != 0 {
+		t.Fatalf("partial turn: %d messages, %d calls, %v", len(rows), calls.Load(), err)
+	}
+	if _, err := store.Pool().Exec(ctx, "ALTER TABLE chat_messages DROP CONSTRAINT fail_assistant"); err != nil {
+		t.Fatal(err)
+	}
+	in.Async = false
+	if _, err := svc.SendMessage(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := store.ListChatMessages(ctx, sess.ID); err != nil || len(rows) != 2 || calls.Load() != 1 {
+		t.Fatalf("retry: %d messages, %d calls, %v", len(rows), calls.Load(), err)
+	}
+}
+
+func TestConcurrentChatPromotionDispatchesOnce(t *testing.T) {
+	ctx := workflow.WithPreferredMemberID(t.Context(), "promoter")
+	_, store, sess := chatFixture(t, nil)
+	if err := store.CreateUser(ctx, domain.User{ID: "promoter", Username: "promoter", Role: domain.UserRoleMember, CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	started := make(chan string, 2)
+	executor := &runtime.MockExecutor{Handler: func(ctx context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		calls.Add(1)
+		started <- req.PreferredMemberID
+		<-ctx.Done()
+		return runtime.ExecuteResult{}, ctx.Err()
+	}}
+	aliases := runtime.DefaultAliasConfig()
+	engine := workflow.NewEngine(store, executor, knowledge.NewService(store), aliases, nil)
+	defer engine.StopAllRuns(5 * time.Second)
+	svc := chat.NewService(store, executor, engine, aliases)
+	type result struct {
+		created workflow.CreateTaskResult
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			<-start
+			created, _, err := svc.PromoteToTask(ctx, sess.ID, "promoted", "", true)
+			results <- result{created, err}
+		}()
+	}
+	close(start)
+	a, b := awaitChat(t, results), awaitChat(t, results)
+	if a.err != nil || b.err != nil || a.created.Task.ID == "" || a.created.Task.ID != b.created.Task.ID || a.created.Run.ID != b.created.Run.ID {
+		t.Fatalf("promotion mismatch: %s %s %v %v", a.created.Task.ID, b.created.Task.ID, a.err, b.err)
+	}
+	if id := awaitChat(t, started); id != "promoter" || a.created.Task.CreatedBy != id || a.created.Task.CurrentAssigneeID != id {
+		t.Fatalf("promoted task creator=%q assignee=%q runner preference=%q", a.created.Task.CreatedBy, a.created.Task.CurrentAssigneeID, id)
+	}
+	tasks, err := store.ListTasks(ctx, sess.ProjectID)
+	if err != nil || len(tasks) != 1 || calls.Load() != 1 {
+		t.Fatalf("%d tasks, %d dispatches: %v", len(tasks), calls.Load(), err)
+	}
+}
+
+func TestChatSnapshotCursorSeparatesSameVersionDeltas(t *testing.T) {
+	ctx := t.Context()
+	ready := make(chan func(runtime.StreamEvent), 1)
+	end := make(chan struct{})
+	executor := &runtime.MockExecutor{Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		ready <- req.OnEvent
+		<-end
+		return runtime.ExecuteResult{RawOutput: "first second"}, nil
+	}}
+	svc, store, sess := chatFixture(t, executor)
+	events, unsubscribe := svc.Hub().Subscribe(sess.ID)
+	defer unsubscribe()
+	finished := make(chan error, 1)
+	go func() {
+		_, err := svc.SendMessage(ctx, chat.SendMessageInput{SessionID: sess.ID, Content: "stream", Provider: "mock"})
+		finished <- err
+	}()
+	defer func() {
+		close(end)
+		if err := awaitChat(t, finished); err != nil {
+			t.Error(err)
+		}
+	}()
+	emit := awaitChat(t, ready)
+	// Let the first delta trigger the regular 350ms database flush; the next delta shares its version.
+	time.Sleep(360 * time.Millisecond)
+	emit(runtime.StreamEvent{Type: domain.EventTypeStdout, Payload: map[string]any{"content": "first"}})
+	rows, err := store.ListChatMessages(ctx, sess.ID)
+	if err != nil || len(rows) != 2 || rows[1].Content != "first" {
+		t.Fatalf("expected first delta persisted before snapshot: %+v, %v", rows, err)
+	}
+	snap, err := svc.GetSessionDetail(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit(runtime.StreamEvent{Type: domain.EventTypeStdout, Payload: map[string]any{"content": " second"}})
+	a, b := awaitChat(t, events), awaitChat(t, events)
+	if a.Version != b.Version || a.Seq == 0 || a.Seq != snap.SnapshotSeq || b.Seq <= snap.SnapshotSeq || snap.Messages[1].Content+b.Content != "first second" {
+		t.Fatalf("snapshot %d: events %+v, %+v", snap.SnapshotSeq, a, b)
 	}
 }

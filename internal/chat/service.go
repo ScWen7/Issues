@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ var ErrSessionBusy = errors.New("该会话正在生成回复，请稍候或点�
 type StreamEvent struct {
 	SessionID string           `json:"sessionId"`
 	MessageID string           `json:"messageId"`
+	Seq       int64            `json:"seq"`
 	Version   int              `json:"version,omitempty"`
 	Type      string           `json:"type"` // snapshot | delta | step | done | error
 	Content   string           `json:"content,omitempty"`
@@ -86,7 +88,27 @@ type Service struct {
 	copilotAPIURL string
 	mintToken     func(sessionID, projectID string) (string, func())
 	mu            sync.Mutex
-	activeCancels map[string]context.CancelFunc
+	streams       sync.Map // session ID -> *sessionStream
+	activeTurns   map[string]activeTurn
+	deleting      map[string]bool
+}
+
+// A snapshot reads the messages and their persisted event cursor under the same session lock.
+type sessionStream struct {
+	mu          sync.Mutex
+	seq         int64
+	snapshotSeq int64
+	flush       func() error
+}
+
+func (s *Service) sessionStream(id string) *sessionStream {
+	stream, _ := s.streams.LoadOrStore(id, &sessionStream{})
+	return stream.(*sessionStream)
+}
+
+type activeTurn struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func NewService(
@@ -98,13 +120,17 @@ func NewService(
 	if executor == nil {
 		executor = &runtime.MockExecutor{}
 	}
+	if engine == nil {
+		engine = workflow.NewEngine(store, executor, nil, aliases, nil)
+	}
 	return &Service{
-		store:         store,
-		executor:      executor,
-		engine:        engine,
-		aliases:       aliases,
-		hub:           NewEventHub(),
-		activeCancels: make(map[string]context.CancelFunc),
+		store:       store,
+		executor:    executor,
+		engine:      engine,
+		aliases:     aliases,
+		hub:         NewEventHub(),
+		activeTurns: make(map[string]activeTurn),
+		deleting:    make(map[string]bool),
 	}
 }
 
@@ -181,15 +207,25 @@ func (s *Service) ListSessions(ctx context.Context, projectID string) ([]domain.
 
 // SessionDetail bundles a session with its ordered messages and live running status.
 type SessionDetail struct {
-	Session  domain.ChatSession   `json:"session"`
-	Messages []domain.ChatMessage `json:"messages"`
-	Running  bool                 `json:"running"`
+	SnapshotSeq int64                `json:"snapshotSeq"`
+	Session     domain.ChatSession   `json:"session"`
+	Messages    []domain.ChatMessage `json:"messages"`
+	Running     bool                 `json:"running"`
 }
 
 func (s *Service) GetSessionDetail(ctx context.Context, sessionID string) (SessionDetail, error) {
 	sess, err := s.store.GetChatSession(ctx, sessionID)
 	if err != nil {
 		return SessionDetail{}, err
+	}
+	stream := s.sessionStream(sessionID)
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	// Include buffered text emitted before the subscriber connected.
+	if stream.flush != nil && stream.seq > stream.snapshotSeq {
+		if err := stream.flush(); err != nil {
+			return SessionDetail{}, err
+		}
 	}
 	msgs, err := s.store.ListChatMessages(ctx, sessionID)
 	if err != nil {
@@ -199,23 +235,52 @@ func (s *Service) GetSessionDetail(ctx context.Context, sessionID string) (Sessi
 		msgs = []domain.ChatMessage{}
 	}
 	s.mu.Lock()
-	_, running := s.activeCancels[sessionID]
+	_, running := s.activeTurns[sessionID]
 	s.mu.Unlock()
 	return SessionDetail{
-		Session:  sess,
-		Messages: msgs,
-		Running:  running,
+		Session:     sess,
+		SnapshotSeq: stream.snapshotSeq,
+		Messages:    msgs,
+		Running:     running,
 	}, nil
 }
 
 func (s *Service) DeleteSession(ctx context.Context, sessionID string) error {
-	s.StopSession(sessionID)
-	return s.store.DeleteChatSession(ctx, sessionID)
+	s.mu.Lock()
+	if s.deleting[sessionID] {
+		s.mu.Unlock()
+		return ErrSessionBusy
+	}
+	s.deleting[sessionID] = true
+	turn, active := s.activeTurns[sessionID]
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.deleting, sessionID)
+		s.mu.Unlock()
+	}()
+	if active {
+		turn.cancel()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-turn.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return ErrSessionBusy
+		}
+	}
+	if err := s.store.DeleteChatSession(ctx, sessionID); err != nil {
+		return err
+	}
+	s.streams.Delete(sessionID)
+	return nil
 }
 
 func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string) error {
 	s.mu.Lock()
-	_, busy := s.activeCancels[sessionID]
+	_, busy := s.activeTurns[sessionID]
 	s.mu.Unlock()
 	if busy {
 		return ErrSessionBusy
@@ -226,13 +291,69 @@ func (s *Service) DeleteMessage(ctx context.Context, sessionID, messageID string
 // StopSession cancels an in-flight streaming turn for sessionID.
 func (s *Service) StopSession(sessionID string) bool {
 	s.mu.Lock()
-	cancel, ok := s.activeCancels[sessionID]
+	turn, ok := s.activeTurns[sessionID]
 	s.mu.Unlock()
-	if ok && cancel != nil {
-		cancel()
+	if ok {
+		turn.cancel()
 		return true
 	}
 	return false
+}
+
+// StopAllSessions cancels all current turns and waits up to timeout for their final writes.
+func (s *Service) StopAllSessions(timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	s.mu.Lock()
+	turns := make([]activeTurn, 0, len(s.activeTurns))
+	for _, turn := range s.activeTurns {
+		turn.cancel()
+		turns = append(turns, turn)
+	}
+	s.mu.Unlock()
+	for _, turn := range turns {
+		select {
+		case <-turn.done:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// ReconcileOrphanedMessages finalizes interrupted turns at startup, before serving requests.
+func (s *Service) ReconcileOrphanedMessages(ctx context.Context) int {
+	sessions, err := s.store.ListChatSessions(ctx, "")
+	if err != nil {
+		slog.Error("List chat sessions for startup recovery", "err", err)
+		return 0
+	}
+	count := 0
+	for _, session := range sessions {
+		messages, err := s.store.ListChatMessages(ctx, session.ID)
+		if err != nil {
+			slog.Error("List messages for startup recovery", "sessionId", session.ID, "err", err)
+			continue
+		}
+		for _, msg := range messages {
+			if msg.Status != domain.ChatMessageRunning {
+				continue
+			}
+			msg.Status = domain.ChatMessageFailed
+			msg.ErrorMessage = "服务重启中断了本次回复，可重新生成。"
+			msg.Version++
+			for i := range msg.Steps {
+				if msg.Steps[i].Status == "running" {
+					msg.Steps[i].Status = "error"
+				}
+			}
+			if err := s.store.UpdateChatMessage(ctx, msg); err != nil {
+				slog.Error("Recover interrupted chat message", "messageId", msg.ID, "err", err)
+				continue
+			}
+			count++
+		}
+	}
+	return count
 }
 
 // SendMessageInput sends a user turn to a Platform Copilot ChatSession.
@@ -273,12 +394,17 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) (SendMes
 		return SendMessageResult{}, err
 	}
 
+	proj.RepoPath, err = s.chatWorkspace(ctx, proj, in.WorkspacePath)
+	if err != nil {
+		return SendMessageResult{}, err
+	}
+
 	resolved, activeAgent, err := s.resolveChatExecution(ctx, proj, sess, in.Provider, in.Model, in.ThinkingLevel, in.AgentID, in.ModelAlias)
 	if err != nil {
 		return SendMessageResult{}, err
 	}
 
-	turnCtx, cancel, err := s.acquireSessionLock(sess.ID)
+	turnCtx, release, err := s.acquireSessionLock(ctx, sess.ID, in.Async)
 	if err != nil {
 		return SendMessageResult{}, err
 	}
@@ -307,17 +433,14 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) (SendMes
 	}
 
 	userMsg := domain.ChatMessage{
-		ID:        uuid.NewString(),
-		SessionID: sess.ID,
-		Role:      "user",
-		Content:   content,
-		Status:    domain.ChatMessageCompleted,
-		Version:   1,
-		CreatedAt: now,
-	}
-	if err := s.store.CreateChatMessage(ctx, userMsg); err != nil {
-		s.releaseSessionLock(sess.ID, cancel)
-		return SendMessageResult{}, err
+		ID:            uuid.NewString(),
+		SessionID:     sess.ID,
+		Role:          "user",
+		WorkspacePath: proj.RepoPath,
+		Content:       content,
+		Status:        domain.ChatMessageCompleted,
+		Version:       1,
+		CreatedAt:     now,
 	}
 
 	assistantMsg := domain.ChatMessage{
@@ -333,8 +456,13 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) (SendMes
 		Version:    1,
 		CreatedAt:  now.Add(time.Millisecond),
 	}
-	if err := s.store.CreateChatMessage(ctx, assistantMsg); err != nil {
-		s.releaseSessionLock(sess.ID, cancel)
+	if err := s.store.WithTransaction(ctx, func(tx repo.Store) error {
+		if err := tx.CreateChatMessage(ctx, userMsg); err != nil {
+			return err
+		}
+		return tx.CreateChatMessage(ctx, assistantMsg)
+	}); err != nil {
+		release()
 		return SendMessageResult{}, err
 	}
 
@@ -351,17 +479,19 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) (SendMes
 			break
 		}
 	}
-	if !agentChanged && !modelChanged && sess.CLISessionID != "" && sess.CLIProvider == resolved.Spec.Provider {
+	sameWorkspace := false
+	for i := len(priorMsgs) - 1; i >= 0; i-- {
+		if priorMsgs[i].Role == "user" {
+			sameWorkspace = priorMsgs[i].WorkspacePath == proj.RepoPath && proj.RepoPath != ""
+			break
+		}
+	}
+	if sameWorkspace && !agentChanged && !modelChanged && sess.CLISessionID != "" && sess.CLIProvider == resolved.Spec.Provider {
 		resumeID = sess.CLISessionID
 	}
 
 	runTurn := func(execCtx context.Context) domain.ChatMessage {
-		defer s.releaseSessionLock(sess.ID, cancel)
-		pCopy := proj
-		if wp := strings.TrimSpace(in.WorkspacePath); wp != "" {
-			pCopy.RepoPath = wp
-		}
-		return s.executeAssistantTurn(execCtx, pCopy, sess, activeAgent, in.AllowPlatformTools, priorMsgs, content, resolved, resumeID, assistantMsg, nil)
+		return s.executeAssistantTurn(execCtx, release, proj, sess, activeAgent, in.AllowPlatformTools, priorMsgs, content, resolved, resumeID, assistantMsg, nil)
 	}
 
 	if in.Async {
@@ -373,7 +503,7 @@ func (s *Service) SendMessage(ctx context.Context, in SendMessageInput) (SendMes
 		}, nil
 	}
 
-	finalAssistant := runTurn(ctx)
+	finalAssistant := runTurn(turnCtx)
 	sess, _ = s.store.GetChatSession(ctx, sess.ID)
 	return SendMessageResult{
 		Session:          sess,
@@ -393,6 +523,7 @@ type RegenerateInput struct {
 	AgentID            string `json:"agentId,omitempty"`
 	ModelAlias         string `json:"modelAlias,omitempty"`
 	Async              bool   `json:"async,omitempty"`
+	WorkspacePath      string `json:"workspacePath,omitempty"`
 }
 
 // RegenerateLastAssistant shares the per-session lock, verifies the target is still the latest assistant
@@ -412,25 +543,25 @@ func (s *Service) RegenerateLastAssistant(ctx context.Context, in RegenerateInpu
 		return domain.ChatMessage{}, err
 	}
 
-	turnCtx, cancel, err := s.acquireSessionLock(sess.ID)
+	turnCtx, release, err := s.acquireSessionLock(ctx, sess.ID, in.Async)
 	if err != nil {
 		return domain.ChatMessage{}, err
 	}
 
 	msgs, err := s.store.ListChatMessages(ctx, sess.ID)
 	if err != nil || len(msgs) < 2 {
-		s.releaseSessionLock(sess.ID, cancel)
+		release()
 		return domain.ChatMessage{}, fmt.Errorf("当前会话尚无可重新生成的助手回复")
 	}
 
 	lastIdx := len(msgs) - 1
 	target := msgs[lastIdx]
 	if target.Role != "assistant" {
-		s.releaseSessionLock(sess.ID, cancel)
+		release()
 		return domain.ChatMessage{}, fmt.Errorf("仅支持重新生成最后一条助手回复")
 	}
 	if in.MessageID != "" && target.ID != in.MessageID {
-		s.releaseSessionLock(sess.ID, cancel)
+		release()
 		return domain.ChatMessage{}, fmt.Errorf("仅支持重新生成最新一条助手回复（目标消息已不是末条）")
 	}
 
@@ -440,12 +571,21 @@ func (s *Service) RegenerateLastAssistant(ctx context.Context, in RegenerateInpu
 		userIdx--
 	}
 	if userIdx < 0 {
-		s.releaseSessionLock(sess.ID, cancel)
+		release()
 		return domain.ChatMessage{}, fmt.Errorf("未找到对应的原始用户提问")
 	}
 
 	priorHistory := msgs[:userIdx]
 	userPrompt := msgs[userIdx].Content
+	workspace := strings.TrimSpace(in.WorkspacePath)
+	if workspace == "" {
+		workspace = msgs[userIdx].WorkspacePath
+	}
+	proj.RepoPath, err = s.chatWorkspace(ctx, proj, workspace)
+	if err != nil {
+		release()
+		return domain.ChatMessage{}, err
+	}
 	fallbackBackup := target // preserved if regeneration fails!
 
 	working := target
@@ -464,20 +604,77 @@ func (s *Service) RegenerateLastAssistant(ctx context.Context, in RegenerateInpu
 	_, _ = s.store.UpdateChatSessionMeta(ctx, sess.ID, nil, nil, &alias, nil)
 
 	runTurn := func(execCtx context.Context) domain.ChatMessage {
-		defer s.releaseSessionLock(sess.ID, cancel)
 		// Regenerate always starts a fresh CLI session (resumeID = "") so the discarded reply never taints it.
-		return s.executeAssistantTurn(execCtx, proj, sess, activeAgent, in.AllowPlatformTools, priorHistory, userPrompt, resolved, "", working, &fallbackBackup)
+		return s.executeAssistantTurn(execCtx, release, proj, sess, activeAgent, in.AllowPlatformTools, priorHistory, userPrompt, resolved, "", working, &fallbackBackup)
 	}
 
 	if in.Async {
 		go runTurn(turnCtx)
 		return working, nil
 	}
-	return runTurn(ctx), nil
+	return runTurn(turnCtx), nil
+}
+
+// chatWorkspace returns only a configured project root or a workspace recorded on a local project run.
+func (s *Service) chatWorkspace(ctx context.Context, proj domain.Project, requested string) (string, error) {
+	path := strings.TrimSpace(requested)
+	if path == "" {
+		path = strings.TrimSpace(proj.RepoPath)
+		if path == "" {
+			path = strings.TrimSpace(proj.PrimaryGitRepoPath())
+		}
+		if path == "" {
+			return "", nil
+		}
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	matches := func(root string) bool {
+		if strings.TrimSpace(root) == "" {
+			return false
+		}
+		bound, err := filepath.Abs(strings.TrimSpace(root))
+		return err == nil && bound == path
+	}
+	if matches(proj.RepoPath) {
+		return path, nil
+	}
+	for _, r := range proj.Repos {
+		if matches(r.Path) {
+			return path, nil
+		}
+	}
+	tasks, err := s.store.ListTasks(ctx, proj.ID)
+	if err != nil {
+		return "", err
+	}
+	for _, task := range tasks {
+		runs, err := s.store.ListRunsByTask(ctx, task.ID)
+		if err != nil {
+			return "", err
+		}
+		for _, run := range runs {
+			if run.ProjectID != proj.ID || run.RunnerID != "" {
+				continue
+			}
+			if matches(run.WorkspacePath) {
+				return path, nil
+			}
+			for _, workspace := range run.RepoWorkspaces {
+				if matches(workspace.WorkspacePath) {
+					return path, nil
+				}
+			}
+		}
+	}
+	return "", errors.New("所选工作区未绑定到当前项目")
 }
 
 func (s *Service) executeAssistantTurn(
 	execCtx context.Context,
+	release func(),
 	proj domain.Project,
 	sess domain.ChatSession,
 	activeAgent *domain.Agent,
@@ -489,7 +686,15 @@ func (s *Service) executeAssistantTurn(
 	assistantMsg domain.ChatMessage,
 	restoreOnFailure *domain.ChatMessage,
 ) domain.ChatMessage {
+	stream := s.sessionStream(sess.ID)
+	endTurn := sync.OnceFunc(func() {
+		stream.flush = nil
+		release()
+	})
 	defer func() {
+		stream.mu.Lock()
+		endTurn()
+		stream.mu.Unlock()
 		if r := recover(); r != nil {
 			slog.Error("panic in chat turn", "sessionId", sess.ID, "panic", r)
 		}
@@ -500,7 +705,7 @@ func (s *Service) executeAssistantTurn(
 	if allowPlatformToolsOverride != nil {
 		allowPlatformTools = *allowPlatformToolsOverride
 	}
-	if allowPlatformTools && s.copilotAPIURL != "" && s.mintToken != nil {
+	if allowPlatformTools && !strings.EqualFold(strings.TrimSpace(resolved.Spec.Provider), "http-llm") && s.copilotAPIURL != "" && s.mintToken != nil {
 		tok, revoke := s.mintToken(sess.ID, proj.ID)
 		defer revoke()
 		copilotCfg = &runtime.CopilotMCPConfig{
@@ -520,46 +725,49 @@ func (s *Service) executeAssistantTurn(
 		steps       []domain.ChatStep
 		stepStartAt = make(map[string]time.Time)
 		lastFlushAt = time.Now()
-		stateMu     sync.Mutex
 	)
 	start := time.Now()
 
-	flushLocked := func(force bool) {
-		if !force && time.Since(lastFlushAt) < 350*time.Millisecond {
-			return
+	flushLocked := func() error {
+		msg := assistantMsg
+		msg.Content = streamed.String()
+		msg.Steps = append([]domain.ChatStep(nil), steps...)
+		msg.Version++
+		if err := s.store.UpdateChatMessage(context.Background(), msg); err != nil {
+			return err
 		}
-		assistantMsg.Content = streamed.String()
-		assistantMsg.Steps = append([]domain.ChatStep(nil), steps...)
-		assistantMsg.Version++
-		_ = s.store.UpdateChatMessage(context.Background(), assistantMsg)
+		assistantMsg = msg
+		stream.snapshotSeq = stream.seq
 		lastFlushAt = time.Now()
+		return nil
+	}
+	stream.mu.Lock()
+	stream.flush = flushLocked
+	stream.mu.Unlock()
+
+	publishLocked := func(ev StreamEvent, forceFlush bool) {
+		stream.seq++
+		if forceFlush || time.Since(lastFlushAt) >= 350*time.Millisecond {
+			if err := flushLocked(); err != nil {
+				slog.Error("Persist chat stream", "messageId", assistantMsg.ID, "err", err)
+			}
+		}
+		ev.SessionID, ev.MessageID = sess.ID, assistantMsg.ID
+		ev.Seq, ev.Version = stream.seq, assistantMsg.Version
+		s.hub.Publish(ev)
 	}
 
 	closeOpenThinkingLocked := func(forceFlush bool) {
-		closedAny := false
 		for i := range steps {
 			if steps[i].Kind == "thinking" && steps[i].Status == "running" {
 				steps[i].Status = "done"
 				if t0, ok := stepStartAt[steps[i].ID]; ok {
 					steps[i].DurationMS = time.Since(t0).Milliseconds()
 				}
-				closedAny = true
 				stepCopy := steps[i]
-				if forceFlush {
-					flushLocked(true)
-				} else {
-					flushLocked(false)
-				}
-				s.hub.Publish(StreamEvent{
-					SessionID: sess.ID,
-					MessageID: assistantMsg.ID,
-					Version:   assistantMsg.Version,
-					Type:      "step",
-					Step:      &stepCopy,
-				})
+				publishLocked(StreamEvent{Type: "step", Step: &stepCopy}, forceFlush)
 			}
 		}
-		_ = closedAny
 	}
 
 	res, execErr := s.executor.Execute(execCtx, runtime.ExecuteRequest{
@@ -571,25 +779,18 @@ func (s *Service) executeAssistantTurn(
 		GateTool:      "",
 		CopilotMCP:    copilotCfg,
 		ReadOnly:      true,
-		NoCodeAccess:  false,
+		NoCodeAccess:  proj.RepoPath == "",
 		ResumeSession: resumeID,
 		OnEvent: func(se runtime.StreamEvent) {
-			stateMu.Lock()
-			defer stateMu.Unlock()
+			stream.mu.Lock()
+			defer stream.mu.Unlock()
 
 			switch se.Type {
 			case domain.EventTypeStdout:
 				if chunk, ok := se.Payload["content"].(string); ok && chunk != "" {
 					closeOpenThinkingLocked(false)
 					streamed.WriteString(chunk)
-					flushLocked(false)
-					s.hub.Publish(StreamEvent{
-						SessionID: sess.ID,
-						MessageID: assistantMsg.ID,
-						Version:   assistantMsg.Version,
-						Type:      "delta",
-						Content:   chunk,
-					})
+					publishLocked(StreamEvent{Type: "delta", Content: chunk}, false)
 				}
 			case domain.EventTypeThinking:
 				chunk, _ := se.Payload["content"].(string)
@@ -616,14 +817,7 @@ func (s *Service) executeAssistantTurn(
 					steps = append(steps, st)
 				}
 				stepCopy := steps[len(steps)-1]
-				flushLocked(false)
-				s.hub.Publish(StreamEvent{
-					SessionID: sess.ID,
-					MessageID: assistantMsg.ID,
-					Version:   assistantMsg.Version,
-					Type:      "step",
-					Step:      &stepCopy,
-				})
+				publishLocked(StreamEvent{Type: "step", Step: &stepCopy}, false)
 			case domain.EventTypeToolCall:
 				closeOpenThinkingLocked(false)
 				toolName, _ := se.Payload["tool"].(string)
@@ -643,14 +837,7 @@ func (s *Service) executeAssistantTurn(
 				}
 				stepStartAt[callID] = time.Now()
 				steps = append(steps, st)
-				flushLocked(true)
-				s.hub.Publish(StreamEvent{
-					SessionID: sess.ID,
-					MessageID: assistantMsg.ID,
-					Version:   assistantMsg.Version,
-					Type:      "step",
-					Step:      &st,
-				})
+				publishLocked(StreamEvent{Type: "step", Step: &st}, true)
 			case domain.EventTypeToolResult:
 				callID, _ := se.Payload["callId"].(string)
 				toolName, _ := se.Payload["tool"].(string)
@@ -675,20 +862,14 @@ func (s *Service) executeAssistantTurn(
 						steps[idx].DurationMS = time.Since(t0).Milliseconds()
 					}
 					stepCopy := steps[idx]
-					flushLocked(true)
-					s.hub.Publish(StreamEvent{
-						SessionID: sess.ID,
-						MessageID: assistantMsg.ID,
-						Version:   assistantMsg.Version,
-						Type:      "step",
-						Step:      &stepCopy,
-					})
+					publishLocked(StreamEvent{Type: "step", Step: &stepCopy}, true)
 				}
 			}
 		},
 	})
 
-	stateMu.Lock()
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
 	for i := range steps {
 		if steps[i].Status == "running" {
 			steps[i].Status = "done"
@@ -703,11 +884,24 @@ func (s *Service) executeAssistantTurn(
 	}
 	finalSteps := append([]domain.ChatStep(nil), steps...)
 	streamedText := strings.TrimSpace(streamed.String())
-	stateMu.Unlock()
 
 	durMS := res.DurationMS
 	if durMS <= 0 {
 		durMS = time.Since(start).Milliseconds()
+	}
+
+	finish := func(msg domain.ChatMessage, ev StreamEvent) {
+		stream.seq++
+		if err := s.store.UpdateChatMessage(context.Background(), msg); err != nil {
+			slog.Error("Finalize chat message", "messageId", msg.ID, "err", err)
+		} else {
+			stream.snapshotSeq = stream.seq
+		}
+		// Release before the terminal event and cursor are visible to a reconnecting client.
+		endTurn()
+		ev.SessionID, ev.MessageID = sess.ID, msg.ID
+		ev.Seq, ev.Version = stream.seq, msg.Version
+		s.hub.Publish(ev)
 	}
 
 	if execErr != nil {
@@ -715,14 +909,7 @@ func (s *Service) executeAssistantTurn(
 			// Preserve original answer when regeneration fails or is stopped!
 			restored := *restoreOnFailure
 			restored.Version = assistantMsg.Version + 1
-			_ = s.store.UpdateChatMessage(context.Background(), restored)
-			s.hub.Publish(StreamEvent{
-				SessionID: sess.ID,
-				MessageID: restored.ID,
-				Version:   restored.Version,
-				Type:      "error",
-				Error:     "重新生成未完成，已保留原回答：" + execErr.Error(),
-			})
+			finish(restored, StreamEvent{Type: "error", Error: "重新生成未完成，已保留原回答：" + execErr.Error()})
 			return restored
 		}
 		assistantMsg.Status = domain.ChatMessageFailed
@@ -734,14 +921,7 @@ func (s *Service) executeAssistantTurn(
 			assistantMsg.Content = streamedText
 		}
 		assistantMsg.Version++
-		_ = s.store.UpdateChatMessage(context.Background(), assistantMsg)
-		s.hub.Publish(StreamEvent{
-			SessionID: sess.ID,
-			MessageID: assistantMsg.ID,
-			Version:   assistantMsg.Version,
-			Type:      "error",
-			Error:     execErr.Error(),
-		})
+		finish(assistantMsg, StreamEvent{Type: "error", Error: execErr.Error()})
 		return assistantMsg
 	}
 
@@ -759,34 +939,87 @@ func (s *Service) executeAssistantTurn(
 	assistantMsg.Status = domain.ChatMessageCompleted
 	assistantMsg.ErrorMessage = ""
 	assistantMsg.Version++
-	_ = s.store.UpdateChatMessage(context.Background(), assistantMsg)
 
 	// Persist provider + sessionId via column-level update (never clobbering title/pinned!).
 	if res.SessionID != "" {
 		_ = s.store.UpdateChatSessionCLI(context.Background(), sess.ID, resolved.Spec.Provider, res.SessionID)
 	}
 
-	s.hub.Publish(StreamEvent{
-		SessionID: sess.ID,
-		MessageID: assistantMsg.ID,
-		Version:   assistantMsg.Version,
-		Type:      "done",
-		Content:   finalText,
-	})
+	finish(assistantMsg, StreamEvent{Type: "done", Content: finalText})
 	return assistantMsg
 }
 
 // PromoteToTask converts a read-only ChatSession directly into a deterministic SOP Task + Run.
 func (s *Service) PromoteToTask(ctx context.Context, sessionID, customTitle, workflowTemplateID string, autoStart bool) (workflow.CreateTaskResult, domain.ChatSession, error) {
-	sess, err := s.store.GetChatSession(ctx, sessionID)
-	if err != nil {
-		return workflow.CreateTaskResult{}, domain.ChatSession{}, err
-	}
-	msgs, err := s.store.ListChatMessages(ctx, sessionID)
+	var created workflow.CreateTaskResult
+	var sess domain.ChatSession
+	var publishCreation func()
+	err := s.store.WithTransaction(ctx, func(tx repo.Store) error {
+		// GetChatSession locks this session row until the task, run and association commit.
+		var err error
+		sess, err = tx.GetChatSession(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		if sess.PromotedTaskID != "" {
+			created.Task, err = tx.GetTask(ctx, sess.PromotedTaskID)
+			if err != nil {
+				return err
+			}
+			runs, err := tx.ListRunsByTask(ctx, created.Task.ID)
+			if err != nil {
+				return err
+			}
+			if len(runs) == 0 {
+				return repo.ErrNotFound
+			}
+			created.Run = runs[0]
+			return nil
+		}
+		msgs, err := tx.ListChatMessages(ctx, sessionID)
+		if err != nil {
+			return err
+		}
+		input := promotionInput(sess, msgs, customTitle, workflowTemplateID)
+		input.PreferredMemberID = workflow.PreferredMemberID(ctx)
+		input.CreatedBy = input.PreferredMemberID
+		created, publishCreation, err = s.engine.CreateTaskAndRunInTransaction(ctx, tx, input)
+		if err != nil {
+			return err
+		}
+		sess.PromotedTaskID = created.Task.ID
+		sess.UpdatedAt = time.Now().UTC()
+		return tx.UpdateChatSession(ctx, sess)
+	})
 	if err != nil {
 		return workflow.CreateTaskResult{}, domain.ChatSession{}, err
 	}
 
+	if publishCreation == nil {
+		return created, sess, nil
+	}
+	publishCreation()
+	if autoStart && len(created.Run.TemplateSnapshot.Nodes) > 0 {
+		entry := created.Run.TemplateSnapshot.Nodes[0]
+		if entry.Kind == "implement" {
+			_, _ = s.engine.StartAdvanceAsync(ctx, workflow.AdvanceRunInput{
+				RunID: created.Run.ID,
+				Async: true,
+			})
+		} else {
+			_ = s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
+				PreferredMemberID: workflow.PreferredMemberID(ctx),
+				RunID:             created.Run.ID,
+				NodeKey:           entry.Key,
+				TriggeredBy:       "initial",
+			})
+		}
+	}
+
+	return created, sess, nil
+}
+
+func promotionInput(sess domain.ChatSession, msgs []domain.ChatMessage, customTitle, workflowTemplateID string) workflow.CreateTaskInput {
 	var transcript strings.Builder
 	transcript.WriteString("【来源：只读对话助手沉淀上下文】\n")
 	if len(msgs) == 0 {
@@ -821,7 +1054,7 @@ func (s *Service) PromoteToTask(ctx context.Context, sessionID, customTitle, wor
 		}
 	}
 
-	created, err := s.engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+	return workflow.CreateTaskInput{
 		ProjectID:          sess.ProjectID,
 		Title:              title,
 		BusinessSymptom:    strings.TrimSpace(transcript.String()),
@@ -831,33 +1064,8 @@ func (s *Service) PromoteToTask(ctx context.Context, sessionID, customTitle, wor
 			ExternalID:  sess.ID,
 			ExternalKey: title,
 		},
-		AutoStart: autoStart,
-	})
-	if err != nil {
-		return workflow.CreateTaskResult{}, sess, err
 	}
 
-	if autoStart && len(created.Run.TemplateSnapshot.Nodes) > 0 {
-		entry := created.Run.TemplateSnapshot.Nodes[0]
-		if entry.Kind == "implement" {
-			_, _ = s.engine.StartAdvanceAsync(ctx, workflow.AdvanceRunInput{
-				RunID: created.Run.ID,
-				Async: true,
-			})
-		} else {
-			_ = s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
-				RunID:       created.Run.ID,
-				NodeKey:     entry.Key,
-				TriggeredBy: "initial",
-			})
-		}
-	}
-
-	sess.PromotedTaskID = created.Task.ID
-	sess.UpdatedAt = time.Now().UTC()
-	_ = s.store.UpdateChatSession(ctx, sess)
-
-	return created, sess, nil
 }
 
 func (s *Service) resolveChatExecution(
@@ -942,26 +1150,25 @@ func (s *Service) resolveChatExecution(
 	return res, nil, err
 }
 
-func (s *Service) acquireSessionLock(sessionID string) (context.Context, context.CancelFunc, error) {
-	turnCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+func (s *Service) acquireSessionLock(ctx context.Context, sessionID string, async bool) (context.Context, func(), error) {
 	s.mu.Lock()
-	if _, busy := s.activeCancels[sessionID]; busy {
-		s.mu.Unlock()
-		cancel()
+	defer s.mu.Unlock()
+	if _, busy := s.activeTurns[sessionID]; busy || s.deleting[sessionID] {
 		return nil, nil, ErrSessionBusy
 	}
-	s.activeCancels[sessionID] = cancel
-	s.mu.Unlock()
-	return turnCtx, cancel, nil
-}
-
-func (s *Service) releaseSessionLock(sessionID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	delete(s.activeCancels, sessionID)
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if async {
+		ctx = context.WithoutCancel(ctx)
 	}
+	turnCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	turn := activeTurn{cancel: cancel, done: make(chan struct{})}
+	s.activeTurns[sessionID] = turn
+	return turnCtx, func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.activeTurns, sessionID)
+		close(turn.done)
+		s.mu.Unlock()
+	}, nil
 }
 
 func extractPlatformAction(raw string) (string, *domain.PlatformAction) {
@@ -1005,7 +1212,11 @@ func buildCopilotPrompt(
 	}
 
 	b.WriteString("## 你的定位与能力边界\n")
-	b.WriteString("1. **代码仓库安全只读**：你可以自由阅读、检索代码库、梳理调用链和诊断问题，但严禁直接修改本机代码文件；真正的代码修改一律通过创建 SOP 需求任务在隔离 Git Worktree 中完成。\n")
+	if proj.RepoPath == "" {
+		b.WriteString("1. 当前项目尚未绑定仓库，本轮仅使用对话和平台上下文。\n")
+	} else {
+		b.WriteString("1. **代码仓库安全只读**：你可以自由阅读、检索代码库、梳理调用链和诊断问题，但严禁直接修改本机代码文件；真正的代码修改一律通过创建 SOP 需求任务在隔离 Git Worktree 中完成。\n")
+	}
 	if hasCopilotMCP {
 		b.WriteString("2. **研发平台全权编排（内置 `agentplatform-copilot` MCP 工具）**：你**不是**只读问答机器人！你拥有直接操作 AgentPlatform 平台的原生 MCP 工具，当用户需要时应主动调用对应工具直接落地，而不是只口头建议：\n")
 		b.WriteString("   - **项目管理**：`project_list`、`project_git_status`、`project_create`、`project_update`\n")

@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -9,10 +10,13 @@ import (
 	"time"
 )
 
-func canonicalWorkspacePath(path string) string {
+func workspaceDir(runnerID, path string) string {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return ""
+	}
+	if runnerID != "" {
+		return filepath.Clean(path)
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
@@ -25,12 +29,20 @@ func canonicalWorkspacePath(path string) string {
 }
 
 type WorkspaceLockHolder struct {
+	RunnerID      string    `json:"runnerId,omitempty"`
 	RunID         string    `json:"runId"`
 	TaskID        string    `json:"taskId"`
 	TaskTitle     string    `json:"taskTitle,omitempty"`
 	WorkspacePath string    `json:"workspacePath"`
 	CanonicalPath string    `json:"canonicalPath"`
 	AcquiredAt    time.Time `json:"acquiredAt"`
+}
+
+func (h WorkspaceLockHolder) lockKey() string {
+	if h.RunnerID != "" {
+		return h.RunnerID + "\x00" + h.CanonicalPath
+	}
+	return h.CanonicalPath
 }
 
 type WorkspaceWaitState struct {
@@ -65,11 +77,12 @@ type WorkspaceLocker struct {
 }
 
 func (l *WorkspaceLocker) Acquire(ctx context.Context, path string, holder WorkspaceLockHolder, onWait func(WorkspaceWaitState)) (func(), bool, error) {
-	key := canonicalWorkspacePath(path)
-	if key == "" {
+	dir := workspaceDir(holder.RunnerID, path)
+	if dir == "" {
 		return func() {}, false, nil
 	}
-	holder.WorkspacePath, holder.CanonicalPath = path, key
+	holder.WorkspacePath, holder.CanonicalPath = path, dir
+	key := holder.lockKey()
 	l.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		l.mu.Unlock()
@@ -96,6 +109,12 @@ func (l *WorkspaceLocker) Acquire(ctx context.Context, path string, holder Works
 		return release, false, nil
 	}
 
+	// Retaining completed repositories until publication means two DAGs may request
+	// their next repositories in opposite orders. Fail the closing edge of a cycle.
+	if l.wouldCycleLocked(holder.RunID, q) {
+		l.mu.Unlock()
+		return nil, false, fmt.Errorf("%w: 多仓任务互相等待目录 %s，请重试", ErrWorkspaceBusy, key)
+	}
 	w := &workspaceWaiter{holder: holder, queuedAt: time.Now().UTC(), grantCh: make(chan struct{}, 1)}
 	q.waiters = append(q.waiters, w)
 	l.waitersByRun[holder.RunID] = append(l.waitersByRun[holder.RunID], w)
@@ -171,7 +190,7 @@ func (l *WorkspaceLocker) WaitState(runID string) *WorkspaceWaitState {
 	}
 
 	w := ws[0]
-	q := l.paths[w.holder.CanonicalPath]
+	q := l.paths[w.holder.lockKey()]
 	state := w.state(q.holder, slices.Index(q.waiters, w)+1)
 	return &state
 }
@@ -185,4 +204,42 @@ func (l *WorkspaceLocker) cancelWait(runID string, cancel context.CancelCauseFun
 	}
 	cancel(errSwitchToWorktree)
 	return true
+}
+
+func (l *WorkspaceLocker) wouldCycleLocked(runID string, queue *pathQueue) bool {
+	seen := make(map[string]bool)
+	var waitsForRun func(string) bool
+	waitsForRun = func(id string) bool {
+		if id == runID {
+			return true
+		}
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		for _, w := range l.waitersByRun[id] {
+			q := l.paths[w.holder.lockKey()]
+			if waitsForRun(q.holder.RunID) {
+				return true
+			}
+			for _, earlier := range q.waiters {
+				if earlier == w {
+					break
+				}
+				if waitsForRun(earlier.holder.RunID) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if waitsForRun(queue.holder.RunID) {
+		return true
+	}
+	for _, w := range queue.waiters {
+		if waitsForRun(w.holder.RunID) {
+			return true
+		}
+	}
+	return false
 }

@@ -29,20 +29,19 @@ func initTempGitRepo(t *testing.T) string {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
 	}
-	runGit("init")
-	runGit("config", "user.name", "Test Bot")
-	runGit("config", "user.email", "test@example.com")
+	runGit("init", "--template=")
 
-	// Seed a baseline file (no hidden .agentplatform/checker.yaml required!).
+	// Seed the Git baseline for the SOP check.
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Pilot Repo\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
-	runGit("commit", "-m", "chore: initial commit")
+	runGit("-c", "user.name=Test Bot", "-c", "user.email=test@example.com", "commit", "-m", "chore: initial commit")
 	return dir
 }
 
 func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
 
@@ -129,7 +128,7 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 					"verdict": "pass",
 					"summary": "新增 OrderService.java 与 migration.sql",
 					"steps": []map[string]any{
-						{"title": "新增 OrderService 与建表 SQL", "files": []string{"OrderService.java", "migration.sql"}, "checkpoint": "红线扫描通过"},
+						{"title": "新增 OrderService 与建表 SQL", "files": []string{"OrderService.java", "migration.sql"}, "checkpoint": "订单服务检查通过"},
 					},
 					"adversarial_self_review": []string{"DDL 变更需人工确认"},
 				})
@@ -320,6 +319,7 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 	if err != nil || dec.Outcome != domain.AcceptanceOutcomeAccepted {
 		t.Fatalf("expected final acceptance to pass: dec=%+v err=%v", dec, err)
 	}
+	engine.WaitForRun(t, created.Run.ID, 8*time.Second)
 
 	// Duplicate acceptance verdict must be rejected.
 	if _, dupErr := engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
@@ -332,6 +332,7 @@ func TestStep2FullDeliveryPipelineAutoFixAndWorkspaceDriftGuard(t *testing.T) {
 }
 
 func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
 	store := pgtest.Open(t)
@@ -518,6 +519,7 @@ func TestStep2ReviewReworkAndAcceptanceRejectRoundIncrement(t *testing.T) {
 }
 
 func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
 	store := pgtest.Open(t)
@@ -736,6 +738,7 @@ func TestMultiTurnProductNoCodeAndTechConflictReopen(t *testing.T) {
 }
 
 func TestExternalMarkdownImportDirectFreezeAndCleansing(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repoDir := initTempGitRepo(t)
 	store := pgtest.Open(t)
@@ -811,6 +814,7 @@ func TestExternalMarkdownImportDirectFreezeAndCleansing(t *testing.T) {
 	}
 
 	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
 
 	importedPRD := `# 报表分页空态改造
 

@@ -14,7 +14,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
-	"github.com/ScWen7/AgentPlatform/internal/runtime"
+	"github.com/google/uuid"
 )
 
 // TakeoverRunInput transfers active control of an implement Run to a human engineer.
@@ -42,12 +42,14 @@ const (
 
 // HandbackRunInput returns control from human takeover back to the platform workflow engine.
 type HandbackRunInput struct {
-	RunID       string       `json:"runId"`
-	Mode        HandbackMode `json:"mode,omitempty"` // resubmit (default) | continue_agent
-	Note        string       `json:"note,omitempty"`
-	PlanNodeKey string       `json:"planNodeKey,omitempty"`
-	ModelAlias  string       `json:"modelAlias,omitempty"`
-	Async       bool         `json:"async,omitempty"`
+	RunID           string               `json:"runId"`
+	Mode            HandbackMode         `json:"mode,omitempty"` // resubmit (default) | continue_agent
+	Note            string               `json:"note,omitempty"`
+	PlanNodeKey     string               `json:"planNodeKey,omitempty"`
+	ModelAlias      string               `json:"modelAlias,omitempty"`
+	Async           bool                 `json:"async,omitempty"`
+	WorkspaceMode   domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	DisableWorktree bool                 `json:"disableWorktree,omitempty"`
 }
 
 // HandbackRunResult describes the post-handback snapshot comparison and next scheduled action.
@@ -63,12 +65,14 @@ type HandbackRunResult struct {
 // SteerRunInput injects a mid-flight correction instruction into an implement Run,
 // stopping any active agent turn while preserving worktree edits and re-running the target step.
 type SteerRunInput struct {
-	RunID       string `json:"runId"`
-	Instruction string `json:"instruction"`
-	PlanNodeKey string `json:"planNodeKey,omitempty"`
-	StepKey     string `json:"stepKey,omitempty"`
-	ModelAlias  string `json:"modelAlias,omitempty"`
-	Async       bool   `json:"async,omitempty"`
+	RunID           string               `json:"runId"`
+	Instruction     string               `json:"instruction"`
+	PlanNodeKey     string               `json:"planNodeKey,omitempty"`
+	StepKey         string               `json:"stepKey,omitempty"`
+	ModelAlias      string               `json:"modelAlias,omitempty"`
+	Async           bool                 `json:"async,omitempty"`
+	WorkspaceMode   domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	DisableWorktree bool                 `json:"disableWorktree,omitempty"`
 }
 
 // SteerRunResult reports the targeted step/package that received the mid-flight correction.
@@ -82,13 +86,14 @@ type SteerRunResult struct {
 // stopAndAcquireRunLock cancels any active execution for runID and waits until the Run lock
 // is cleanly acquired by this caller. If stopping times out, it returns an error rather than
 // proceeding without holding the lock.
-func (e *Engine) stopAndAcquireRunLock(ctx context.Context, runID string, waitTimeout time.Duration) (wasRunning bool, err error) {
+func (e *Engine) stopAndAcquireRunLock(caller *context.Context, runID string, waitTimeout time.Duration) (wasRunning bool, err error) {
 	if waitTimeout <= 0 {
 		waitTimeout = 6 * time.Second
 	}
+	ctx := *caller
 	deadline := time.Now().Add(waitTimeout)
 	for {
-		lockErr := e.acquireRunLock(runID, "")
+		lockErr := e.acquireRunLock(runID, caller)
 		if lockErr == nil {
 			return wasRunning, nil
 		}
@@ -164,11 +169,12 @@ func (e *Engine) captureStrictRepoSnapshots(ctx context.Context, proj domain.Pro
 		if dir == "" {
 			return fmt.Errorf("仓库 %q 尚未初始化工作目录", repoKey)
 		}
-		st, err := os.Stat(dir)
-		if err != nil || !st.IsDir() {
-			return fmt.Errorf("仓库 %q 工作目录不可访问（%s）", repoKey, dir)
+		if run.RunnerID == "" {
+			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+				return fmt.Errorf("仓库 %q 工作目录不可访问（%s）", repoKey, dir)
+			}
 		}
-		snap, err := runtime.SnapshotWorkspace(ctx, dir)
+		snap, err := e.workspace(run).Snapshot(ctx, dir)
 		if err != nil {
 			return fmt.Errorf("采集仓库 %q 快照失败: %w", repoKey, err)
 		}
@@ -227,7 +233,7 @@ func diffRepoSnapshots(ctx context.Context, run domain.Run, before, after map[st
 		if rw, ok := run.RepoWorkspaces[k]; ok {
 			dir = rw.WorkspacePath
 		}
-		if !runtime.SameWorkspaceContent(ctx, dir, before[k], after[k]) {
+		if !sameWorkspaceContent(ctx, run, dir, before[k], after[k]) {
 			changed = append(changed, k)
 		}
 	}
@@ -342,7 +348,7 @@ func (e *Engine) TakeoverRun(ctx context.Context, in TakeoverRunInput) (Takeover
 		prePlanNodeKey, preStepKey, _ = e.inferActiveImplementTarget(ctx, in.RunID, preAct, in.PlanNodeKey)
 	}
 
-	wasRunning, err := e.stopAndAcquireRunLock(ctx, in.RunID, 6*time.Second)
+	wasRunning, err := e.stopAndAcquireRunLock(&ctx, in.RunID, 6*time.Second)
 	if err != nil {
 		return TakeoverRunResult{}, err
 	}
@@ -416,6 +422,17 @@ func (e *Engine) TakeoverRun(ctx context.Context, in TakeoverRunInput) (Takeover
 	}
 
 	err = e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		task, err := tx.GetTask(ctx, run.TaskID)
+		if err != nil {
+			return err
+		}
+		task.Status, task.UpdatedAt = domain.TaskStatusWaitingHuman, now
+		if err := tx.UpdateTask(ctx, task); err != nil {
+			return err
+		}
+		if err := tx.AppendBreakpointEvent(ctx, domain.BreakpointEvent{ID: uuid.NewString(), TaskID: task.ID, RunID: run.ID, NodeKey: targetPlanNodeKey, Kind: domain.BreakpointManualHandoff, Summary: "人工接手开发实现", Detail: state.Reason, CreatedAt: now}); err != nil {
+			return err
+		}
 		run.HumanTakeover = &state
 		run.Status = domain.RunStatusWaitingHuman
 		run.UpdatedAt = now
@@ -464,7 +481,7 @@ type handbackPlan struct {
 
 // HandbackRun completes human takeover synchronously (or prepares and runs the next verification/coding step).
 func (e *Engine) HandbackRun(ctx context.Context, in HandbackRunInput) (HandbackRunResult, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return HandbackRunResult{}, err
 	}
 	defer e.releaseRunLock(in.RunID)
@@ -474,7 +491,7 @@ func (e *Engine) HandbackRun(ctx context.Context, in HandbackRunInput) (Handback
 		return HandbackRunResult{}, err
 	}
 	if plan.refreshReceipt {
-		if _, err := e.refreshDeliveryReceiptLocked(ctx, in.RunID); err != nil {
+		if _, err := e.refreshHandbackReceipt(ctx, plan.res.Run); err != nil {
 			return plan.res, err
 		}
 		if refreshed, err := e.store.GetRun(ctx, in.RunID); err == nil {
@@ -496,7 +513,7 @@ func (e *Engine) HandbackRun(ctx context.Context, in HandbackRunInput) (Handback
 // StartHandbackRunAsync atomically clears takeover state under the Run lock and executes
 // re-verification / receipt refresh / continued coding asynchronously.
 func (e *Engine) StartHandbackRunAsync(ctx context.Context, in HandbackRunInput) (HandbackRunResult, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return HandbackRunResult{}, err
 	}
 	plan, err := e.prepareHandbackLocked(ctx, in)
@@ -506,7 +523,7 @@ func (e *Engine) StartHandbackRunAsync(ctx context.Context, in HandbackRunInput)
 	}
 
 	if plan.refreshReceipt {
-		_, err := e.refreshDeliveryReceiptLocked(ctx, in.RunID)
+		_, err := e.refreshHandbackReceipt(ctx, plan.res.Run)
 		if refreshed, rErr := e.store.GetRun(ctx, in.RunID); rErr == nil {
 			plan.res.Run = refreshed
 		}
@@ -521,7 +538,7 @@ func (e *Engine) StartHandbackRunAsync(ctx context.Context, in HandbackRunInput)
 		return plan.res, nil
 	}
 
-	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+	bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	stageIn := *plan.runStage
 	go func() {
@@ -645,6 +662,9 @@ func (e *Engine) prepareHandbackLocked(ctx context.Context, in HandbackRunInput)
 		}
 	}
 
+	if plan.runStage != nil {
+		plan.runStage.DisableWorktree = resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false)
+	}
 	// Commit takeover clearance, snapshot refresh, receipt invalidation, and any PlanNode resets atomically.
 	now := time.Now().UTC()
 	err = e.store.WithTransaction(ctx, func(tx repo.Store) error {
@@ -661,6 +681,9 @@ func (e *Engine) prepareHandbackLocked(ctx context.Context, in HandbackRunInput)
 			}
 		}
 		run.Status = domain.RunStatusRunning
+		if plan.refreshReceipt {
+			run.Status = domain.RunStatusPending
+		}
 		run.UpdatedAt = now
 		if err := tx.UpdateRun(ctx, run); err != nil {
 			return err
@@ -679,14 +702,15 @@ func (e *Engine) prepareHandbackLocked(ctx context.Context, in HandbackRunInput)
 		// Mark non-stale receipts stale whenever code drifted or we're re-running steps.
 		if len(changedRepos) > 0 || receiptDrifted || plan.runStage != nil {
 			rcs, rErr := tx.ListDeliveryReceiptsByTask(ctx, task.ID)
-			if rErr == nil {
-				for _, rc := range rcs {
-					if rc.RunID == run.ID && !rc.Stale {
-						rc.Stale = true
-						rc.StaleReason = staleReason
-						if err := tx.UpdateDeliveryReceipt(ctx, rc); err != nil {
-							return err
-						}
+			if rErr != nil {
+				return rErr
+			}
+			for _, rc := range rcs {
+				if rc.RunID == run.ID && !rc.Stale {
+					rc.Stale = true
+					rc.StaleReason = staleReason
+					if err := tx.UpdateDeliveryReceipt(ctx, rc); err != nil {
+						return err
 					}
 				}
 			}
@@ -1009,7 +1033,12 @@ func (e *Engine) planDAGHandback(
 			if pn.Status != domain.PlanNodeStatusSucceeded && !changedRepoSet[effectiveRepoForPN(pn)] {
 				return fmt.Errorf("%w: 工作包 %q 尚未完成编码且无人工代码改动，请选择「交还让 AI 继续」", ErrInvalidAdvance, pn.NodeKey)
 			}
-			// Mark it succeeded if it was only pending/failed after manual repo edit and has no check/review step.
+			if len(run.RepoWorkspaces) > 1 && changedRepoSet[effectiveRepoForPN(pn)] {
+				plan.stalePlanNodeID = append(plan.stalePlanNodeID, pn.ID)
+				plan.resetPlanNodes = append(plan.resetPlanNodes, resetPlanNodeStruct(pn))
+				continue
+			}
+			// Preserve previously completed unchanged packages.
 			if pn.Status != domain.PlanNodeStatusSucceeded {
 				now := time.Now().UTC()
 				cp := pn
@@ -1092,7 +1121,7 @@ func (e *Engine) SteerRun(ctx context.Context, in SteerRunInput) (SteerRunResult
 		return SteerRunResult{}, fmt.Errorf("%w: 当前有多个工作包并行执行，请先选中要纠偏的具体工作包", ErrInvalidAdvance)
 	}
 
-	wasRunning, err := e.stopAndAcquireRunLock(ctx, in.RunID, 6*time.Second)
+	wasRunning, err := e.stopAndAcquireRunLock(&ctx, in.RunID, 6*time.Second)
 	if err != nil {
 		return SteerRunResult{}, err
 	}
@@ -1127,7 +1156,7 @@ func (e *Engine) StartSteerRunAsync(ctx context.Context, in SteerRunInput) (Stee
 		return SteerRunResult{}, fmt.Errorf("%w: 当前有多个工作包并行执行，请先选中要纠偏的具体工作包", ErrInvalidAdvance)
 	}
 
-	wasRunning, err := e.stopAndAcquireRunLock(ctx, in.RunID, 6*time.Second)
+	wasRunning, err := e.stopAndAcquireRunLock(&ctx, in.RunID, 6*time.Second)
 	if err != nil {
 		return SteerRunResult{}, err
 	}
@@ -1138,7 +1167,7 @@ func (e *Engine) StartSteerRunAsync(ctx context.Context, in SteerRunInput) (Stee
 		return SteerRunResult{}, err
 	}
 
-	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+	bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -1213,6 +1242,7 @@ func (e *Engine) prepareSteerLocked(
 
 	instruction := strings.TrimSpace(in.Instruction)
 	retryIn := RetryStageStepInput{
+		WorkspaceMode: in.WorkspaceMode, DisableWorktree: in.DisableWorktree,
 		RunID:          run.ID,
 		StageKey:       domain.StageImplement,
 		PlanNodeKey:    targetPlanNodeKey,
@@ -1247,4 +1277,21 @@ func (e *Engine) prepareSteerLocked(
 		TargetNode: stageIn.PlanNodeKey,
 		TargetStep: stageIn.TargetStepKey,
 	}, stageIn, nil
+}
+
+func (e *Engine) refreshHandbackReceipt(ctx context.Context, run domain.Run) (domain.NodeAttempt, error) {
+	attempt, err := e.refreshDeliveryReceiptLocked(ctx, run.ID)
+	if err == nil {
+		return attempt, nil
+	}
+	writeCtx, cancel := boundedWriteCtx(ctx)
+	defer cancel()
+	act, ok := e.latestStageActivation(writeCtx, run.ID, domain.StageImplement)
+	if !ok {
+		return attempt, errors.Join(err, repo.ErrNotFound)
+	}
+	now := time.Now().UTC()
+	run.Status, run.UpdatedAt = domain.RunStatusFailed, now
+	act.Status, act.UpdatedAt = domain.NodeStatusBlocked, now
+	return attempt, errors.Join(err, e.persistStageState(writeCtx, act, run, domain.TaskStatusWaitingHuman))
 }

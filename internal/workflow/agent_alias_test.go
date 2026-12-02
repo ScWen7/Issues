@@ -14,6 +14,7 @@ import (
 )
 
 func TestSOPStepAgentResolvesAbstractModelAlias(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 

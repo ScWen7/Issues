@@ -172,7 +172,7 @@ func newLocalPilot(t *testing.T, multi bool) *localPilot {
 	return p
 }
 
-// Start through both lock-exempt stages. No repo keys selects the non-DAG implement path.
+// Start through both lock-exempt stages. No repo keys approves the drafted plan through its human gate.
 func (p *localPilot) start(t *testing.T, title string, repoKeys ...string) domain.Run {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -237,21 +237,21 @@ func untilLocal(t *testing.T, ready func() bool) {
 
 func (p *localPilot) queued(t *testing.T, run, holder domain.Run) {
 	t.Helper()
-	untilLocal(t, func() bool { return p.eng.WorkspaceWaitState(run.ID) != nil })
+	requireQueueEvents(t, p.events[run.ID], "workspace_queued")
 	ws := p.eng.WorkspaceWaitState(run.ID)
 	live, err := p.store.GetRun(t.Context(), run.ID)
-	if err != nil || live.Status != domain.RunStatusRunning || ws.Position != 1 || ws.HolderRunID != holder.ID || ws.HolderTaskID != holder.TaskID {
+	if err != nil || live.Status != domain.RunStatusRunning || ws == nil || ws.Position != 1 || ws.HolderRunID != holder.ID || ws.HolderTaskID != holder.TaskID {
 		t.Fatalf("queued run: status=%s wait=%+v err=%v", live.Status, ws, err)
 	}
 }
 
 func (p *localPilot) finished(t *testing.T, run domain.Run) domain.Run {
 	t.Helper()
-	untilLocal(t, func() bool {
-		var err error
-		run, err = p.store.GetRun(t.Context(), run.ID)
-		return err == nil && run.Status != domain.RunStatusRunning
-	})
+	p.eng.WaitForRun(t, run.ID, 8*time.Second)
+	run, err := p.store.GetRun(t.Context(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if run.Status != domain.RunStatusReadyForAccept {
 		t.Fatalf("unexpected final status: %s", run.Status)
 	}
@@ -259,13 +259,14 @@ func (p *localPilot) finished(t *testing.T, run domain.Run) domain.Run {
 }
 
 func TestLocalDirectoryQueueDirtyBaselineAndStageExemption(t *testing.T) {
+	t.Parallel()
 	p := newLocalPilot(t, false)
 	a := p.start(t, "first")
 	ac := receive(t, p.calls)
 	b := p.start(t, "second") // clarify and plan finish while A is holding the directory.
 	p.queued(t, b, a)
-	requireQueueEvents(t, p.events[b.ID], "workspace_queued")
 	ac.write <- "first.txt"
+	requireQueueEvents(t, p.events[b.ID], "workspace_acquired", "workspace_dirty_notice")
 	bc := receive(t, p.calls)
 	snap, err := runtime.SnapshotWorkspace(t.Context(), bc.dir)
 	if err != nil || !snap.Dirty {
@@ -280,7 +281,6 @@ func TestLocalDirectoryQueueDirtyBaselineAndStageExemption(t *testing.T) {
 	if len(diff.Files) != 1 || diff.Files[0].Path != "second.txt" {
 		t.Fatalf("misattributed changes: %+v", diff.Files)
 	}
-	requireQueueEvents(t, p.events[b.ID], "workspace_acquired", "workspace_dirty_notice")
 }
 
 func requireQueueEvents(t *testing.T, events <-chan domain.AttemptEvent, names ...string) {
@@ -297,6 +297,7 @@ func requireQueueEvents(t *testing.T, events <-chan domain.AttemptEvent, names .
 }
 
 func TestLocalDirectoryPeerTakeoverWarning(t *testing.T) {
+	t.Parallel()
 	p := newLocalPilot(t, false)
 	a := p.start(t, "human editing")
 	receive(t, p.calls).write <- "first.txt"
@@ -318,6 +319,7 @@ func TestLocalDirectoryPeerTakeoverWarning(t *testing.T) {
 }
 
 func TestSwitchQueuedRunAndStop(t *testing.T) {
+	t.Parallel()
 	p := newLocalPilot(t, false)
 	a := p.start(t, "holder")
 	ac := receive(t, p.calls)
@@ -348,6 +350,7 @@ func TestSwitchQueuedRunAndStop(t *testing.T) {
 }
 
 func TestLocalDirectoryMultiRepoDAG(t *testing.T) {
+	t.Parallel()
 	p := newLocalPilot(t, true)
 	a := p.start(t, "hold backend", "backend")
 	ac := receive(t, p.calls)
@@ -381,6 +384,7 @@ func TestLocalDirectoryMultiRepoDAG(t *testing.T) {
 }
 
 func TestSwitchQueuedDAGReplaysCompletedLocalSibling(t *testing.T) {
+	t.Parallel()
 	p := newLocalPilot(t, true)
 	a := p.start(t, "hold backend", "backend")
 	ac := receive(t, p.calls)
@@ -397,6 +401,15 @@ func TestSwitchQueuedDAGReplaysCompletedLocalSibling(t *testing.T) {
 		}
 		return false
 	})
+	// The completed frontend remains owned by B while B waits for the backend.
+	c := p.start(t, "competing frontend", "frontend")
+	requireQueueEvents(t, p.events[c.ID], "workspace_queued")
+	if ws := p.eng.WorkspaceWaitState(c.ID); ws == nil || ws.HolderRunID != b.ID {
+		t.Fatalf("frontend released before receipt: %+v", ws)
+	}
+	if stopped, err := p.eng.StopRunWait(t.Context(), c.ID); err != nil || !stopped {
+		t.Fatalf("stop competing frontend: %v %v", stopped, err)
+	}
 	if _, err := p.eng.SwitchQueuedRunToWorktree(t.Context(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -415,4 +428,52 @@ func TestSwitchQueuedDAGReplaysCompletedLocalSibling(t *testing.T) {
 	}
 	ac.write <- "holder.txt"
 	p.finished(t, a)
+}
+
+func TestLocalWorkspaceCycleCanRetry(t *testing.T) {
+	t.Parallel()
+	var locker workflow.WorkspaceLocker
+	x, y := t.TempDir(), t.TempDir()
+	a, b := workflow.WorkspaceLockHolder{RunID: "A"}, workflow.WorkspaceLockHolder{RunID: "B"}
+	releaseA, _, err := locker.Acquire(t.Context(), x, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseA()
+	releaseB, _, err := locker.Acquire(t.Context(), y, b, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseB()
+	queued := make(chan bool, 1)
+	done := make(chan error, 1)
+	go func() {
+		release, _, err := locker.Acquire(t.Context(), y, a, func(workflow.WorkspaceWaitState) { queued <- true })
+		if err == nil {
+			release()
+		}
+		done <- err
+	}()
+	receive(t, queued)
+	_, _, err = locker.Acquire(t.Context(), x, b, nil)
+	if !errors.Is(err, workflow.ErrWorkspaceBusy) {
+		t.Fatalf("cycle error: %v", err)
+	}
+	releaseB()
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceLockerScopesSameDirectoryToRunner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var locker workflow.WorkspaceLocker
+	for _, id := range []string{"first", "second"} {
+		release, waited, err := locker.Acquire(ctx, "/project/src", workflow.WorkspaceLockHolder{RunID: id, RunnerID: id}, nil)
+		if err != nil || waited {
+			t.Fatalf("runner %s waited=%v, %v", id, waited, err)
+		}
+		defer release()
+	}
 }

@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
-	"github.com/ScWen7/AgentPlatform/internal/runtime"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
 
 var (
@@ -24,15 +24,17 @@ var (
 
 // WaiveStageStepInput describes an auditable human waiver/arbitration request for a blocked or waiting_human review step.
 type WaiveStageStepInput struct {
-	RunID             string          `json:"runId"`
-	StageKey          domain.StageKey `json:"stageKey"`
-	PlanNodeKey       string          `json:"planNodeKey,omitempty"`
-	StepKey           string          `json:"stepKey"`
-	ExpectedAttemptID string          `json:"expectedAttemptId"`
-	DecisionMode      string          `json:"decisionMode,omitempty"` // accept_non_blocking | waive
-	Reason            string          `json:"reason"`
-	WaivedBy          string          `json:"waivedBy,omitempty"`
-	Async             bool            `json:"async,omitempty"`
+	RunID             string               `json:"runId"`
+	StageKey          domain.StageKey      `json:"stageKey"`
+	PlanNodeKey       string               `json:"planNodeKey,omitempty"`
+	StepKey           string               `json:"stepKey"`
+	ExpectedAttemptID string               `json:"expectedAttemptId"`
+	DecisionMode      string               `json:"decisionMode,omitempty"` // accept_non_blocking | waive
+	Reason            string               `json:"reason"`
+	WaivedBy          string               `json:"waivedBy,omitempty"`
+	Async             bool                 `json:"async,omitempty"`
+	WorkspaceMode     domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	DisableWorktree   bool                 `json:"disableWorktree,omitempty"`
 }
 
 // WaiveStageStepResult summarizes the persisted human waiver attempt and whether execution continued.
@@ -51,7 +53,7 @@ type waivePrepResult struct {
 // WaiveStageStep records an auditable human waiver for a blocked review attempt under the Run lock
 // and synchronously continues execution of the same implement StageActivation.
 func (e *Engine) WaiveStageStep(ctx context.Context, in WaiveStageStepInput) (WaiveStageStepResult, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return WaiveStageStepResult{}, err
 	}
 	defer e.releaseRunLock(in.RunID)
@@ -73,7 +75,7 @@ func (e *Engine) WaiveStageStep(ctx context.Context, in WaiveStageStepInput) (Wa
 // StartWaiveStageStepAsync validates and persists the human waiver under the Run lock, then continues
 // the implement StageActivation asynchronously in a background goroutine.
 func (e *Engine) StartWaiveStageStepAsync(ctx context.Context, in WaiveStageStepInput) (WaiveStageStepResult, error) {
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return WaiveStageStepResult{}, err
 	}
 	prep, err := e.prepareWaiveStageStepLocked(ctx, in)
@@ -87,7 +89,7 @@ func (e *Engine) StartWaiveStageStepAsync(ctx context.Context, in WaiveStageStep
 	}
 
 	prep.res.Continued = true
-	bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+	bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 	e.registerRunCancel(in.RunID, cancel)
 	go func() {
 		defer e.releaseRunLock(in.RunID)
@@ -146,6 +148,10 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 	if err != nil {
 		return waivePrepResult{}, err
 	}
+	proj, err = e.boundRunnerProject(run, proj)
+	if err != nil {
+		return waivePrepResult{}, fmt.Errorf("%w: %w", ErrWaiveConflict, err)
+	}
 	if err := e.enforceStagePreconditionsLocked(ctx, run, task, domain.StageImplement); err != nil {
 		return waivePrepResult{}, err
 	}
@@ -198,7 +204,7 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 	// Idempotent handling if this exact expectedAttemptId was already waived.
 	if !latest.Stale && latest.Status == domain.NodeStatusSucceeded && latest.GateVerdict == "waived" {
 		if waivedRec, ok := parseWaivedReviewRecord(latest, planNodeKey, planNodeTitle, step.Name); ok && waivedRec.WaivedAttemptID == expectedAttemptID {
-			needsResume := false
+			needsResume := targetPN == nil && act.Status != domain.NodeStatusSucceeded
 			if targetPN != nil && targetPN.Status != domain.PlanNodeStatusSucceeded {
 				staleReason := fmt.Sprintf("工作包 %s 审查已人工放行，恢复执行下游", targetPN.NodeKey)
 				if err := e.resetPlanNodeAndDownstreamForStepRetryLocked(ctx, run, act, targetPN, allPNs, staleReason); err != nil {
@@ -212,11 +218,12 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 					AlreadyWaived: true,
 				},
 				stageIn: RunStageInput{
-					RunID:        run.ID,
-					StageKey:     domain.StageImplement,
-					ActivationID: act.ID,
-					TriggeredBy:  "review_waived",
-					Action:       StageActionStart,
+					RunID:           run.ID,
+					StageKey:        domain.StageImplement,
+					ActivationID:    act.ID,
+					TriggeredBy:     "review_waived",
+					DisableWorktree: resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false),
+					Action:          StageActionStart,
 				},
 				needsResume: needsResume,
 			}, nil
@@ -267,20 +274,21 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 
 	// Verify live workspace snapshot matches the waived review snapshot.
 	workDir := run.WorkspacePath
+	repoKey := ""
 	if targetPN != nil {
-		effRepo := effectivePlanNodeRepoKey(proj, act, targetPN.Spec)
-		wDir, _, wErr := e.resolvePlanNodeWorkspaceLocked(ctx, proj, &run, effRepo, false)
+		repoKey = effectivePlanNodeRepoKey(proj, act, targetPN.Spec)
+		wDir, _, wErr := e.resolvePlanNodeWorkspaceLocked(ctx, proj, &run, repoKey, resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false))
 		if wErr != nil {
 			return waivePrepResult{}, fmt.Errorf("%w: 无法定位工作包工作区: %v", ErrWaiveConflict, wErr)
 		}
 		workDir = wDir
 	}
-	curSnap, snapErr := runtime.SnapshotWorkspace(ctx, workDir)
+	curSnap, snapErr := e.workspace(run).Snapshot(ctx, workDir)
 	if snapErr != nil {
 		return waivePrepResult{}, fmt.Errorf("%w: 获取工作区快照失败: %v", ErrWaiveConflict, snapErr)
 	}
-	if curSnap.IsGitRepo {
-		if curSnap.Token == "" || strings.TrimSpace(latest.HeadCommit) == "" || !runtime.SameWorkspaceContent(ctx, workDir, curSnap.Token, latest.HeadCommit) {
+	if curSnap.IsGitRepo || hasWorkspaceAnchor(run, repoKey, sop.TargetRepo) || latest.HeadCommit != "" {
+		if curSnap.Token == "" || strings.TrimSpace(latest.HeadCommit) == "" || !sameWorkspaceContent(ctx, run, workDir, curSnap.Token, latest.HeadCommit) {
 			return waivePrepResult{}, fmt.Errorf("%w: 工作区代码相对被放行的审查快照已发生变化，请重新检查并审查", ErrWaiveConflict)
 		}
 	}
@@ -316,7 +324,7 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 				return waivePrepResult{}, fmt.Errorf("%w: %s", ErrWaiveConflict, check.DriftReason())
 			}
 		}
-		if curSnap.IsGitRepo && !runtime.SameWorkspaceContent(ctx, workDir, chkAtt.HeadCommit, curSnap.Token) {
+		if curSnap.IsGitRepo && !sameWorkspaceContent(ctx, run, workDir, chkAtt.HeadCommit, curSnap.Token) {
 			return waivePrepResult{}, fmt.Errorf("%w: 前置检查步骤「%s」的代码快照与当前工作区不一致，请重新检查", ErrWaiveConflict, prevStep.Name)
 		}
 		checkAttemptIDs = append(checkAttemptIDs, chkAtt.ID)
@@ -349,26 +357,26 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 	}
 
 	payloadMap := map[string]any{
-		"verdict":               "waived",
-		"decision_mode":         decisionMode,
-		"review_summary":        waivedSummary,
-		"plan_node_key":         planNodeKey,
-		"plan_node_title":       planNodeTitle,
-		"step_key":              step.Key,
-		"step_name":             stepLabel,
-		"waived_attempt_id":     latest.ID,
-		"waived_attempt_number": latest.AttemptNumber,
-		"waiver_reason":         reason,
-		"waived_by":             waivedBy,
-		"waived_at":             now.Format(time.RFC3339Nano),
+		"verdict":                "waived",
+		"decision_mode":          decisionMode,
+		"review_summary":         waivedSummary,
+		"plan_node_key":          planNodeKey,
+		"plan_node_title":        planNodeTitle,
+		"step_key":               step.Key,
+		"step_name":              stepLabel,
+		"waived_attempt_id":      latest.ID,
+		"waived_attempt_number":  latest.AttemptNumber,
+		"waiver_reason":          reason,
+		"waived_by":              waivedBy,
+		"waived_at":              now.Format(time.RFC3339Nano),
 		"waived_blocking_issues": blockingIssues,
-		"check_attempt_ids":     checkAttemptIDs,
-		"verifiable_version":    orig.VerifiableVersion,
-		"experience_entry":      orig.ExperienceEntry,
-		"ac_coverage":           orig.ACCoverage,
-		"security_checks":       orig.SecurityChecks,
-		"found_but_untouched":   orig.FoundButUntouched,
-		"manual_confirm_items":  orig.ManualConfirmItems,
+		"check_attempt_ids":      checkAttemptIDs,
+		"verifiable_version":     orig.VerifiableVersion,
+		"experience_entry":       orig.ExperienceEntry,
+		"ac_coverage":            orig.ACCoverage,
+		"security_checks":        orig.SecurityChecks,
+		"found_but_untouched":    orig.FoundButUntouched,
+		"manual_confirm_items":   orig.ManualConfirmItems,
 	}
 	if escalationReason != "" {
 		payloadMap["escalation_reason"] = escalationReason
@@ -401,29 +409,51 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 		StartedAt:        now,
 		FinishedAt:       &now,
 	}
-	if err := e.store.CreateNodeAttempt(ctx, waivedAttempt); err != nil {
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		fresh, err := tx.GetTask(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if fresh.AgreementVersion != task.AgreementVersion {
+			return ErrWaiveConflict
+		}
+		if err := tx.CreateNodeAttempt(ctx, waivedAttempt); err != nil {
+			return err
+		}
+
+		nodeTarget := step.Key
+		if planNodeKey != "" {
+			nodeTarget = planNodeKey + ":" + step.Key
+		}
+		detailIssues := strings.Join(blockingIssues, "\n- ")
+		if detailIssues == "" && escalationReason != "" {
+			detailIssues = escalationReason
+		}
+		if err := tx.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
+			ID:        uuid.NewString(),
+			TaskID:    task.ID,
+			RunID:     run.ID,
+			NodeKey:   nodeTarget,
+			Kind:      domain.BreakpointReviewWaived,
+			Summary:   breakpointSummary,
+			Detail:    fmt.Sprintf("裁决模式：%s\n说明理由：%s\n原审查尝试：#%d (%s)\n争议/阻塞项：\n- %s", decisionMode, reason, latest.AttemptNumber, latest.ID, detailIssues),
+			CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+
+		staleReason := fmt.Sprintf("工作包 %s 审查已人工放行，重置下游证据", planNodeKey)
+		if targetPN != nil {
+			if err := resetPlanNodeForStepRetry(ctx, tx, run, act, targetPN, allPNs, staleReason); err != nil {
+				return err
+			}
+		} else {
+			return markRunReceiptsStale(ctx, tx, run.ID, run.TaskID, "审查步骤已人工放行，旧回执已标为 stale")
+		}
+		return nil
+	}); err != nil {
 		return waivePrepResult{}, err
 	}
-
-	nodeTarget := step.Key
-	if planNodeKey != "" {
-		nodeTarget = planNodeKey + ":" + step.Key
-	}
-	detailIssues := strings.Join(blockingIssues, "\n- ")
-	if detailIssues == "" && escalationReason != "" {
-		detailIssues = escalationReason
-	}
-	_ = e.store.AppendBreakpointEvent(ctx, domain.BreakpointEvent{
-		ID:        uuid.NewString(),
-		TaskID:    task.ID,
-		RunID:     run.ID,
-		NodeKey:   nodeTarget,
-		Kind:      domain.BreakpointReviewWaived,
-		Summary:   breakpointSummary,
-		Detail:    fmt.Sprintf("裁决模式：%s\n说明理由：%s\n原审查尝试：#%d (%s)\n争议/阻塞项：\n- %s", decisionMode, reason, latest.AttemptNumber, latest.ID, detailIssues),
-		CreatedAt: now,
-	})
-
 	e.emitRunSystemEvent(ctx, run.ID, waivedAttempt.ID, map[string]any{
 		"event":        "review_waived",
 		"stageKey":     domain.StageImplement,
@@ -435,14 +465,6 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 		"message":      waivedSummary,
 	})
 
-	staleReason := fmt.Sprintf("工作包 %s 审查已人工放行，重置下游证据", planNodeKey)
-	if targetPN != nil {
-		if err := e.resetPlanNodeAndDownstreamForStepRetryLocked(ctx, run, act, targetPN, allPNs, staleReason); err != nil {
-			return waivePrepResult{}, err
-		}
-	} else {
-		e.markRunReceiptsStale(ctx, run.ID, run.TaskID, "审查步骤已人工放行，旧回执已标为 stale")
-	}
 	e.notifyEntityChanged("run", run.ID, run.ProjectID, "updated")
 
 	return waivePrepResult{
@@ -450,11 +472,12 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 			Attempt: waivedAttempt,
 		},
 		stageIn: RunStageInput{
-			RunID:        run.ID,
-			StageKey:     domain.StageImplement,
-			ActivationID: act.ID,
-			TriggeredBy:  "review_waived",
-			Action:       StageActionStart,
+			RunID:           run.ID,
+			StageKey:        domain.StageImplement,
+			ActivationID:    act.ID,
+			TriggeredBy:     "review_waived",
+			DisableWorktree: resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false),
+			Action:          StageActionStart,
 		},
 		needsResume: true,
 	}, nil

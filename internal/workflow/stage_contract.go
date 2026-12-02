@@ -3,7 +3,6 @@ package workflow
 import (
 	"context"
 	"encoding/json"
-	"errors"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
@@ -130,8 +129,4 @@ func (e *Engine) ResolveStageSOP(
 		return sop
 	}
 	return domain.DefaultStageSOP(stageKey)
-}
-
-func isStageNotFoundErr(err error) bool {
-	return err != nil && errors.Is(err, ErrInvalidAdvance)
 }

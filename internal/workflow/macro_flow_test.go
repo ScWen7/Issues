@@ -21,6 +21,7 @@ import (
 )
 
 func TestUpstreamReworkClearsDownstreamBlockedAndKeepsPlanAligned(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -140,6 +141,7 @@ func TestUpstreamReworkClearsDownstreamBlockedAndKeepsPlanAligned(t *testing.T) 
 }
 
 func TestMandatoryFourStagesRejectsSkipBypassAndSOPReResolve(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -255,6 +257,15 @@ func TestMandatoryFourStagesRejectsSkipBypassAndSOPReResolve(t *testing.T) {
 		t.Fatalf("ResolveHumanGate on valid plan failed: %v", err)
 	}
 
+	// Gate approval freezes the implement activation before any execution begins.
+	approved, err := store.ListNodeActivations(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := approved[len(approved)-1]
+	if impl.StageKey != domain.StageImplement || impl.ExecutionPlan == nil || len(impl.ExecutionPlan.Nodes) == 0 || len(impl.SubSOPSnapshots) == 0 {
+		t.Fatalf("gate did not freeze plan: %+v", impl)
+	}
 	mutatedSOP := domain.StageSOP{
 		ID:        domain.ProjectStageSOPID(proj.ID, domain.StageImplement),
 		ProjectID: proj.ID,
@@ -277,6 +288,7 @@ func TestMandatoryFourStagesRejectsSkipBypassAndSOPReResolve(t *testing.T) {
 }
 
 func TestPostAcceptDistillAndCustomFlowUsesDefaultSOPChecks(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -425,19 +437,20 @@ func TestPostAcceptDistillAndCustomFlowUsesDefaultSOPChecks(t *testing.T) {
 		t.Fatalf("DecideAcceptance failed: dec=%+v err=%v", dec, err)
 	}
 
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		atts, _ := store.ListNodeAttempts(ctx, created.Run.ID)
-		foundFailed := false
-		for _, a := range atts {
-			if a.NodeKey == "distill" && a.Status == domain.NodeStatusFailed {
-				foundFailed = true
-			}
-		}
-		if foundFailed {
+	engine.WaitForRun(t, created.Run.ID, 4*time.Second)
+	atts, err := store.ListNodeAttempts(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFailed := false
+	for _, a := range atts {
+		if a.NodeKey == "distill" && a.Status == domain.NodeStatusFailed {
+			foundFailed = true
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+	}
+	if !foundFailed {
+		t.Fatal("missing failed background distill attempt")
 	}
 
 	taskAfterFail, _ := store.GetTask(ctx, created.Task.ID)
@@ -466,6 +479,7 @@ func TestPostAcceptDistillAndCustomFlowUsesDefaultSOPChecks(t *testing.T) {
 }
 
 func TestLegacyPreR1FlowSnapshotCanFinishAndIsReadOnly(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -574,6 +588,8 @@ type failDistillStore struct {
 	writes int
 }
 
+var errSecondDistillInsert = errors.New("second candidate insert failed")
+
 func (s *failDistillStore) WithTransaction(ctx context.Context, fn func(repo.Store) error) error {
 	return s.Store.WithTransaction(ctx, func(tx repo.Store) error {
 		return fn(&failDistillStore{Store: tx, fail: s.fail})
@@ -582,7 +598,7 @@ func (s *failDistillStore) WithTransaction(ctx context.Context, fn func(repo.Sto
 func (s *failDistillStore) CreateKnowledgeItem(ctx context.Context, item domain.KnowledgeItem) error {
 	s.writes++
 	if s.fail && s.writes == 2 {
-		return errors.New("second candidate insert failed")
+		return errSecondDistillInsert
 	}
 	return s.Store.CreateKnowledgeItem(ctx, item)
 }
@@ -635,10 +651,14 @@ func TestDistillBatchRollbackAndAdmission(t *testing.T) {
 		t.Fatal("invalid candidate accepted")
 	}
 	assertEmpty()
-	candidates = []map[string]any{candidate, candidate}
+	// Distinct titles reach both inserts even with candidate deduplication.
+	candidates = []map[string]any{
+		candidate,
+		{"kind": "pitfall", "title": "second", "content": "content", "evidence_anchor": "anchor"},
+	}
 	wrapped.fail = true
-	if err := execute(); err == nil {
-		t.Fatal("expected insert failure")
+	if err := execute(); !errors.Is(err, errSecondDistillInsert) {
+		t.Fatalf("expected second candidate insert failure, got %v", err)
 	}
 	assertEmpty()
 	wrapped.fail = false
@@ -654,6 +674,47 @@ func TestDistillBatchRollbackAndAdmission(t *testing.T) {
 	items, _ := store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{ProjectID: project.ID})
 	if len(items) != 2 {
 		t.Fatalf("retry wrote duplicate candidates: %d", len(items))
+	}
+
+	// Subsequent runs reuse prior candidates and active knowledge. Only fresh IDs belong in their receipts.
+	newCandidate := map[string]any{"kind": "pitfall", "title": "unique this run", "content": "content", "evidence_anchor": "anchor"}
+	if _, err := knowledge.NewService(store).CreateItem(ctx, domain.KnowledgeItem{ProjectID: project.ID, Kind: "pitfall", Title: "adopted", Content: "existing", EvidenceAnchor: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		items []map[string]any
+		want  int
+	}{
+		{"duplicate", []map[string]any{newCandidate, newCandidate}, 1},
+		{"existing", []map[string]any{candidate, {"kind": "pitfall", "title": "adopted", "content": "content", "evidence_anchor": "anchor"}}, 0},
+	} {
+		next := run
+		next.ID = tc.id
+		if err := store.CreateRun(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		candidates = tc.items
+		att, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: next.ID, NodeKey: "distill"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt struct {
+			CandidateCount int
+			CandidateIDs   []string
+		}
+		if err := json.Unmarshal([]byte(att.ArtifactsJSON), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if receipt.CandidateCount != tc.want || len(receipt.CandidateIDs) != tc.want {
+			t.Fatalf("%s: %s", tc.id, att.ArtifactsJSON)
+		}
+		for _, id := range receipt.CandidateIDs {
+			item, err := store.GetKnowledgeItem(ctx, id)
+			if err != nil || item.SourceRunID != next.ID || item.Status != domain.KnowledgeStatusCandidate {
+				t.Fatalf("candidate %+v, %v", item, err)
+			}
+		}
 	}
 
 	if err := store.CreateNodeActivation(ctx, domain.NodeActivation{ID: "running", RunID: run.ID, NodeKey: "distill", CreatedAt: now, UpdatedAt: now}); err != nil {

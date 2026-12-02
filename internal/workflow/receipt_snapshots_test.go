@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,9 +37,9 @@ func (s *snapshotStore) UpdateNodeActivation(_ context.Context, a domain.NodeAct
 	return nil
 }
 func (s *snapshotStore) UpdateRun(_ context.Context, r domain.Run) error { s.run = r; return nil }
-func (s *snapshotStore) AppendAttemptEvent(_ context.Context, e domain.AttemptEvent) error {
+func (s *snapshotStore) AppendRunEvent(_ context.Context, e domain.AttemptEvent) (int64, error) {
 	s.events = append(s.events, e)
-	return nil
+	return int64(len(s.events)), nil
 }
 
 func snapshotTestRepo(t *testing.T) (string, string) {
@@ -51,13 +52,15 @@ func snapshotTestRepo(t *testing.T) (string, string) {
 			t.Fatalf("git %v: %s %v", args, out, err)
 		}
 	}
-	snap, err := runtime.SnapshotWorkspace(t.Context(), dir)
+	// A freshly committed, clean repository's expected token is its HEAD.
+	head, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dir, snap.Token
+	return dir, strings.TrimSpace(string(head))
 }
 func TestReceiptSnapshotDriftIsolatedToRepository(t *testing.T) {
+	t.Parallel()
 	for _, driftRepo := range []string{"primary", "secondary"} {
 		for _, missing := range []bool{false, true} {
 			t.Run(driftRepo+map[bool]string{false: "-changed", true: "-unreadable"}[missing], func(t *testing.T) {
@@ -99,6 +102,7 @@ func TestReceiptSnapshotDriftIsolatedToRepository(t *testing.T) {
 	}
 }
 func TestReceiptSnapshotUsesLatestValidationAndPreservesToken(t *testing.T) {
+	t.Parallel()
 	dir, token := snapshotTestRepo(t)
 	now := time.Now()
 	attempts := []domain.NodeAttempt{
@@ -113,6 +117,7 @@ func TestReceiptSnapshotUsesLatestValidationAndPreservesToken(t *testing.T) {
 }
 
 func TestReceiptSnapshotsBindOnlyParticipatingRepositories(t *testing.T) {
+	t.Parallel()
 	primary, primaryToken := snapshotTestRepo(t)
 	secondary, secondaryToken := snapshotTestRepo(t)
 	root := t.TempDir()
@@ -129,6 +134,7 @@ func TestReceiptSnapshotsBindOnlyParticipatingRepositories(t *testing.T) {
 }
 
 func TestReceiptSnapshotRejectsMissingBindingAndWaiverAgreementDrift(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, dir, token, verdict string
 		version                   int
@@ -149,6 +155,7 @@ func TestReceiptSnapshotRejectsMissingBindingAndWaiverAgreementDrift(t *testing.
 }
 
 func TestReceiptSnapshotsMarksEveryDriftedRepository(t *testing.T) {
+	t.Parallel()
 	dirs, tokens := map[string]string{}, map[string]string{}
 	var attempts []domain.NodeAttempt
 	var nodes []domain.StagePlanNode
@@ -169,6 +176,7 @@ func TestReceiptSnapshotsMarksEveryDriftedRepository(t *testing.T) {
 }
 
 func TestReceiptSnapshotsRequireCompletedGitEvidence(t *testing.T) {
+	t.Parallel()
 	gitDir, _ := snapshotTestRepo(t)
 	for _, tc := range []struct {
 		name, dir, oldToken string
@@ -225,5 +233,21 @@ func TestReceiptPublicationAfterCommit(t *testing.T) {
 	attempts = append(attempts, domain.NodeAttempt{StepKind: domain.StepKindReview, Status: domain.NodeStatusSucceeded, HeadCommit: live.Token, StartedAt: now.Add(time.Second)})
 	if _, err := engine.verifyReceiptSnapshots(t.Context(), domain.Project{}, domain.Task{}, run, domain.NodeActivation{}, nil, attempts, wd); err == nil {
 		t.Fatal("superseded commit-bound build accepted")
+	}
+}
+
+func TestSerialPackagesUseLastCompletedSnapshot(t *testing.T) {
+	t.Parallel()
+	dir, token := snapshotTestRepo(t)
+	now := time.Now()
+	later := now.Add(time.Second)
+	run := domain.Run{WorkspacePath: t.TempDir(), RepoWorkspaces: map[string]domain.RepoWorkspace{"primary": {WorkspacePath: dir}}}
+	attempts := []domain.NodeAttempt{
+		{PlanNodeID: "writer", StepKind: domain.StepKindAgent, Status: domain.NodeStatusSucceeded, HeadCommit: token, FinishedAt: &later},
+		{PlanNodeID: "earlier", StepKind: domain.StepKindCheck, Status: domain.NodeStatusSucceeded, HeadCommit: "old", FinishedAt: &now},
+	}
+	snaps, err := (&Engine{}).verifyReceiptSnapshots(t.Context(), domain.Project{}, domain.Task{}, run, domain.NodeActivation{}, nil, attempts, func(domain.NodeAttempt) string { return dir })
+	if err != nil || snaps.HeadCommit != token || snaps.RepoSnapshots["primary"] != token {
+		t.Fatalf("snapshots=%v err=%v", snaps, err)
 	}
 }

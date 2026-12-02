@@ -14,6 +14,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/checker"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -181,8 +182,12 @@ func (s *DefaultSOPExecutor) ExecuteStage(ctx context.Context, inv StageInvocati
 				if existing.GateVerdict == "waived" && inv.StageKey == domain.StageImplement && inv.WorkspaceMode == WorkspaceModeWritable {
 					drifted := existing.AgreementVersion != inv.Task.AgreementVersion
 					if !drifted {
-						if curSnap, snapErr := runtime.SnapshotWorkspace(ctx, inv.WorkDir()); snapErr == nil && curSnap.IsGitRepo {
-							if curSnap.Token == "" || strings.TrimSpace(existing.HeadCommit) == "" || !runtime.SameWorkspaceContent(ctx, inv.WorkDir(), curSnap.Token, existing.HeadCommit) {
+						curSnap, snapErr := e.workspace(inv.Run).Snapshot(ctx, inv.WorkDir())
+						if snapErr != nil && inv.Run.RunnerID != "" {
+							return StageResult{}, snapErr
+						}
+						if snapErr == nil && curSnap.IsGitRepo {
+							if curSnap.Token == "" || strings.TrimSpace(existing.HeadCommit) == "" || !sameWorkspaceContent(ctx, inv.Run, inv.WorkDir(), curSnap.Token, existing.HeadCommit) {
 								drifted = true
 							}
 						}
@@ -294,11 +299,11 @@ func (s *DefaultSOPExecutor) ExecuteStage(ctx context.Context, inv StageInvocati
 
 			priorNum, priorIssues, priorHead := collectPriorReviewBlockingIssues(allAttempts, inv.Activation.ID, inv.PlanNodeID, step.Key, inv.Task.AgreementVersion)
 			if inv.StageKey == domain.StageImplement && inv.WorkspaceMode == WorkspaceModeWritable && latestHeadCommit == "" {
-				if curSnap, snapErr := runtime.SnapshotWorkspace(ctx, inv.WorkDir()); snapErr == nil && curSnap.IsGitRepo && curSnap.Token != "" {
+				if curSnap, snapErr := e.workspace(inv.Run).Snapshot(ctx, inv.WorkDir()); snapErr == nil && curSnap.IsGitRepo && curSnap.Token != "" {
 					latestHeadCommit = curSnap.Token
 				}
 			}
-			reviewDiffMode, reviewDeltaPaths, promptReviewDiff := resolveReviewDiffView(ctx, inv, priorIssues, priorHead, latestHeadCommit, latestDiffText)
+			reviewDiffMode, reviewDeltaPaths, promptReviewDiff := resolveReviewDiffView(e.workspace(inv.Run), ctx, inv, priorIssues, priorHead, latestHeadCommit, latestDiffText)
 			reviewRound := countPriorValidReviewsForStep(allAttempts, inv.Activation.ID, inv.PlanNodeID, step.Key, inv.Task.AgreementVersion) + 1
 			if len(priorIssues) > 0 && reviewRound < 2 {
 				reviewRound = 2
@@ -334,7 +339,7 @@ func (s *DefaultSOPExecutor) ExecuteStage(ctx context.Context, inv StageInvocati
 					ErrorMessage:        execErr.Error(),
 				}, execErr
 			}
-			if att.Status == domain.NodeStatusFailed && att.GateVerdict == "rework" && (inv.PlanNodeSpec == nil || inv.PlanNodeSpec.Loop == nil) {
+			if att.Status == domain.NodeStatusFailed && att.GateVerdict == "rework" && !isLoopMember(inv) {
 				if reworkStreak := countEffectiveReviewReworksForStep(allAttempts, inv.Activation.ID, inv.PlanNodeID, step.Key, inv.Task.AgreementVersion); reworkStreak >= 2 {
 					att.Status = domain.NodeStatusWaitingHuman
 					att.ErrorMessage = fmt.Sprintf("步骤 %s 已连续 %d 轮要求返工，已自动熔断等待人工仲裁", step.Key, reworkStreak)
@@ -431,10 +436,15 @@ func (s *DefaultSOPExecutor) ExecuteStage(ctx context.Context, inv StageInvocati
 				KeepDraftWaiting:       (inv.StageKey == domain.StageClarify || inv.StageKey == domain.StagePlan) && len(inv.SOP.Steps) == 1,
 			})
 			if inv.StageKey == domain.StageImplement && execErr == nil && att.Status != domain.NodeStatusFailed && inv.WorkspaceMode == WorkspaceModeWritable {
-				if afterSnap, snapErr := runtime.SnapshotWorkspace(ctx, inv.WorkDir()); snapErr == nil && afterSnap.IsGitRepo && afterSnap.Token != "" {
+				if afterSnap, snapErr := e.workspace(inv.Run).Snapshot(ctx, inv.WorkDir()); snapErr == nil && afterSnap.IsGitRepo && afterSnap.Token != "" {
 					att.HeadCommit = afterSnap.Token
 					latestHeadCommit = afterSnap.Token
-					_ = e.store.UpdateNodeAttempt(ctx, att)
+					wCtx, cancel := boundedWriteCtx(ctx)
+					err := e.store.UpdateNodeAttempt(wCtx, att)
+					cancel()
+					if err != nil {
+						return StageResult{FinalAttempt: att}, err
+					}
 				}
 			}
 			allAttempts = append(allAttempts, att)
@@ -680,6 +690,7 @@ func clipFoldedReviewDiff(diff string, maxBytes int) string {
 }
 
 func resolveReviewDiffView(
+	ws runner.Workspace,
 	ctx context.Context,
 	inv StageInvocation,
 	priorIssues []string,
@@ -691,20 +702,12 @@ func resolveReviewDiffView(
 	if strings.TrimSpace(priorHead) == "" || strings.TrimSpace(curHead) == "" {
 		return "fallback_cumulative", nil, clipFoldedReviewDiff(cumulativeDiff, maxReviewDiffBytes)
 	}
-	priorTree, err := runtime.ResolveExactTreeOID(ctx, inv.WorkDir(), priorHead)
+	deltaDiff, files, err := ws.TreeDiff(ctx, inv.WorkDir(), priorHead, curHead)
 	if err != nil {
 		return "fallback_cumulative", nil, clipFoldedReviewDiff(cumulativeDiff, maxReviewDiffBytes)
 	}
-	curTree, err := runtime.ResolveExactTreeOID(ctx, inv.WorkDir(), curHead)
-	if err != nil {
-		return "fallback_cumulative", nil, clipFoldedReviewDiff(cumulativeDiff, maxReviewDiffBytes)
-	}
-	if priorTree == curTree {
+	if len(files) == 0 && deltaDiff == "" {
 		return "same_tree", nil, ""
-	}
-	deltaDiff, files, err := runtime.DiffTrees(ctx, inv.WorkDir(), priorTree, curTree)
-	if err != nil {
-		return "fallback_cumulative", nil, clipFoldedReviewDiff(cumulativeDiff, maxReviewDiffBytes)
 	}
 	return "inter_round", files, clipFoldedReviewDiff(deltaDiff, maxReviewDiffBytes)
 }
@@ -1079,15 +1082,21 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 			snapshot.AssignedACIDs = inv.PlanNodeSpec.ACIDs
 		}
 	}
+	runnerID, dir := inv.Run.RunnerID, inv.WorkDir()
+	if opts.NoCodeAccess {
+		runnerID, dir = "", ""
+	}
 	req := runtime.ExecuteRequest{
 		TaskContext:       snapshot,
 		AttemptTimeout:    resolveStepAttemptTimeout(inv.StageKey, step),
 		PromptBreakdown:   &breakdown,
 		ResumeBreakdown:   &resumeBreakdown,
+		RunnerID:          runnerID,
+		PreferredMemberID: preferredMemberID(ctx),
 		Knowledge:         knowledgeInput,
 		AttemptID:         attempt.ID,
 		ProjectID:         proj.ID,
-		WorkspacePath:     inv.WorkDir(),
+		WorkspacePath:     dir,
 		Model:             resolved.Spec,
 		Prompt:            prompt,
 		GateTool:          step.GateTool,
@@ -1110,12 +1119,12 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 	var execErr error
 	checkWorkspace := opts.ReadOnly && !opts.NoCodeAccess && req.WorkspacePath != ""
 	if checkWorkspace {
-		before, execErr = runtime.SnapshotWorkspace(ctx, req.WorkspacePath)
+		before, execErr = e.workspace(inv.Run).Snapshot(ctx, req.WorkspacePath)
 	}
 	if execErr == nil {
 		execRes, execErr = e.executor.Execute(ctx, req)
 		if checkWorkspace {
-			after, err := runtime.SnapshotWorkspace(ctx, req.WorkspacePath)
+			after, err := e.workspace(inv.Run).Snapshot(ctx, req.WorkspacePath)
 			if err != nil {
 				execErr = errors.Join(execErr, fmt.Errorf("读取只读步骤结束快照失败: %w", err))
 			} else if after != before {
@@ -1181,7 +1190,9 @@ func (s *DefaultSOPExecutor) executeAgentOrReviewStep(
 
 	wCtx, wCancel := boundedWriteCtx(ctx)
 	defer wCancel()
-	_ = e.store.UpdateNodeAttempt(wCtx, attempt)
+	if err := e.store.UpdateNodeAttempt(wCtx, attempt); err != nil {
+		return attempt, rawPayload, errors.Join(execErr, err)
+	}
 
 	e.emitRunSystemEvent(wCtx, run.ID, attempt.ID, map[string]any{
 		"event":       "attempt_finished",
@@ -1280,11 +1291,7 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 	currentHead string,
 ) (domain.NodeAttempt, domain.CheckerReport, string, error) {
 	e := s.engine
-	profile := domain.CheckerProfile{
-		ID:        "sop:" + string(inv.StageKey) + ":" + step.Key,
-		ProjectID: inv.Project.ID,
-		Name:      step.Name,
-	}
+	spec := checker.Spec{ID: "sop:" + string(inv.StageKey) + ":" + step.Key, Name: step.Name}
 	for i, cmdStr := range step.Commands {
 		cmdStr = strings.TrimSpace(cmdStr)
 		if cmdStr == "" {
@@ -1294,7 +1301,7 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 		if len(step.Commands) > 1 {
 			cmdName = fmt.Sprintf("%s #%d", step.Name, i+1)
 		}
-		profile.Commands = append(profile.Commands, domain.CheckerCommand{
+		spec.Commands = append(spec.Commands, domain.CheckerCommand{
 			ID:       fmt.Sprintf("%s-cmd-%d", step.Key, i+1),
 			Name:     cmdName,
 			Command:  cmdStr,
@@ -1318,7 +1325,7 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 		HeadCommit:       currentHead,
 		ModelAlias:       "deterministic",
 		ResolvedProvider: "checker",
-		ResolvedModel:    profile.ID,
+		ResolvedModel:    spec.ID,
 		Status:           domain.NodeStatusRunning,
 		StartedAt:        now,
 	}
@@ -1331,17 +1338,14 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 		"stageKey": inv.StageKey,
 		"stepKey":  step.Key,
 		"nodeKey":  step.Key,
-		"message":  fmt.Sprintf("正在执行阶段检查步骤「%s」（%d 条命令）…", step.Name, len(profile.Commands)),
+		"message":  fmt.Sprintf("正在执行阶段检查步骤「%s」（%d 条命令）…", step.Name, len(spec.Commands)),
 	})
 
 	baseRef := inv.BaseCommitOverride
 	if baseRef == "" {
 		baseRef = inv.Run.BaseCommit
 	}
-	if baseRef == "" {
-		baseRef = profile.BaseRef
-	}
-	report, diffText, checkErr := checker.RunProfileWithDiff(ctx, inv.WorkDir(), profile, baseRef, inv.Activation.Round-1)
+	report, diffText, checkErr := e.workspace(inv.Run).Check(ctx, inv.WorkDir(), spec, baseRef, inv.Activation.Round-1)
 	if checkErr != nil {
 		report.Passed = false
 		report.DiffError = checkErr.Error()
@@ -1384,7 +1388,7 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 	attempt.DurationMS = finished.Sub(now).Milliseconds()
 	attempt.FinishedAt = &finished
 
-	afterSnap, _ := runtime.SnapshotWorkspace(wCtx, inv.WorkDir())
+	afterSnap, _ := e.workspace(inv.Run).Snapshot(wCtx, inv.WorkDir())
 	checkedSnapshot := report.HeadCommit
 	snapshotToken := checkedSnapshot
 	if snapshotToken == "" && afterSnap.IsGitRepo {
@@ -1460,29 +1464,19 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 }
 
 func (s *DefaultSOPExecutor) collectReviewWorkspaceDiff(ctx context.Context, inv StageInvocation) (domain.CheckerReport, string, string, bool) {
-	workDir := inv.WorkDir()
-	snap, snapErr := runtime.SnapshotWorkspace(ctx, workDir)
-	if snapErr != nil || !snap.IsGitRepo {
-		return domain.CheckerReport{}, "", "", false
-	}
-	profile := domain.CheckerProfile{
-		ID:        "workspace-diff",
-		ProjectID: inv.Project.ID,
-		Name:      "工作区变更快照",
-	}
 	baseRef := inv.BaseCommitOverride
 	if baseRef == "" {
 		baseRef = inv.Run.BaseCommit
 	}
-	rep, dText, checkErr := checker.RunProfileWithDiff(ctx, workDir, profile, baseRef, 0)
-	if checkErr != nil {
-		rep.DiffError = checkErr.Error()
+	rep, diff, err := s.engine.collectWorkspaceDiff(ctx, inv.Run, inv.WorkDir(), baseRef)
+	if rep.HeadCommit == "" {
+		return domain.CheckerReport{}, "", "", false
 	}
-	tok := rep.HeadCommit
-	if tok == "" {
-		tok = snap.Token
+	rep.ProfileID, rep.Name = "workspace-diff", "工作区审查差异"
+	if err != nil {
+		rep.DiffError = err.Error()
 	}
-	return rep, dText, tok, true
+	return rep, diff, rep.HeadCommit, true
 }
 
 // distinctValues preserves the order in which evidence was reported.
@@ -1546,12 +1540,21 @@ func extractDraftMarkdownForReview(raw json.RawMessage) string {
 }
 
 func boundedWriteCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx != nil && ctx.Err() == nil {
-		return ctx, func() {}
-	}
 	base := context.Background()
 	if ctx != nil {
 		base = context.WithoutCancel(ctx)
 	}
 	return context.WithTimeout(base, 5*time.Second)
+}
+
+func isLoopMember(inv StageInvocation) bool {
+	if inv.Activation.ExecutionPlan == nil {
+		return false
+	}
+	for _, node := range inv.Activation.ExecutionPlan.Nodes {
+		if node.Loop != nil && computeLoopRangeInRuntime(inv.Activation.ExecutionPlan.Nodes, node.Loop.BackTo, node.ID)[inv.PlanNodeKey] {
+			return true
+		}
+	}
+	return false
 }

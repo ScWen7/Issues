@@ -3,12 +3,15 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
@@ -132,6 +135,10 @@ func (e *Engine) recordKnowledgeAccess(ctx context.Context, task domain.Task, ru
 		}
 		seen[key] = true
 		updated, err := e.knowledge.ApplyFeedback(ctx, fb)
+		if errors.Is(err, knowledge.ErrInvalidState) {
+			slog.Info("Skipped feedback for inactive knowledge", "knowledgeItemId", fb.KnowledgeItemID, "attemptId", attempt.ID)
+			continue
+		}
 		if err != nil {
 			return err
 		}

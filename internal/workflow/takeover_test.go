@@ -103,6 +103,7 @@ func setupTakeoverSingleSOPFixture(
 }
 
 func TestHumanTakeoverGuardsAndHandbackResubmitWithVerification(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	implSteps := []domain.StepSpec{
 		{Key: "implement", Name: "编码", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
@@ -150,6 +151,26 @@ func TestHumanTakeoverGuardsAndHandbackResubmitWithVerification(t *testing.T) {
 		t.Fatalf("expected ErrHumanTakeoverActive on ReworkStage, got %v", err)
 	}
 
+	held, err := store.GetTask(ctx, task.ID)
+	if err != nil || held.Status != domain.TaskStatusWaitingHuman {
+		t.Fatalf("takeover task=%+v err=%v", held, err)
+	}
+	events, err := store.ListBreakpointEvents(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, event := range events {
+		if event.Kind == domain.BreakpointManualHandoff && event.RunID == run.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing manual handoff breakpoint")
+	}
+	if _, err := eng.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: run.ID, NodeKey: "plan"}); !errors.Is(err, workflow.ErrHumanTakeoverActive) {
+		t.Fatalf("confirm during takeover: %v", err)
+	}
 	// 3. Human edits code in the local workspace.
 	if err := os.WriteFile(filepath.Join(run.WorkspacePath, "app.txt"), []byte("v3-by-human\n"), 0o644); err != nil {
 		t.Fatalf("manual edit failed: %v", err)
@@ -212,9 +233,11 @@ func TestHumanTakeoverGuardsAndHandbackResubmitWithVerification(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected DecideAcceptance to succeed on refreshed receipt, got %v", err)
 	}
+	eng.WaitForRun(t, run.ID, 8*time.Second)
 }
 
 func TestHandbackRefreshReceiptAndSteerWhileRunning(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	startedCh := make(chan struct{}, 1)
 	var mu sync.Mutex
@@ -313,6 +336,7 @@ func TestHandbackRefreshReceiptAndSteerWhileRunning(t *testing.T) {
 }
 
 func TestMultiRepoDAGTakeoverHandbackReverifiesOnlyEditedRepo(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 	apiRepo := initTempGitRepo(t)
@@ -637,3 +661,60 @@ func TestSteerDuringReviewRedirectsToPrecedingCodingAgent(t *testing.T) {
 	}
 }
 
+func TestMultiRepoHandbackRerunsChangedAgentOnlyPackage(t *testing.T) {
+	p := newLocalPilot(t, true)
+	run := p.start(t, "recover edited package", "backend", "frontend")
+	for range 2 {
+		receive(t, p.calls).write <- "initial.txt"
+	}
+	requireQueueEvents(t, p.events[run.ID], "delivery_receipt_ready")
+	p.eng.WaitForRun(t, run.ID, 8*time.Second)
+	if _, err := p.eng.TakeoverRun(t.Context(), workflow.TakeoverRunInput{RunID: run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	web, _ := p.proj.FindRepo("frontend")
+	if err := os.WriteFile(filepath.Join(web.Path, "human.txt"), []byte("human"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.eng.StartHandbackRunAsync(t.Context(), workflow.HandbackRunInput{RunID: run.ID, Mode: workflow.HandbackModeResubmit}); err != nil {
+		t.Fatal(err)
+	}
+	work := receive(t, p.calls)
+	if work.dir != web.Path {
+		t.Fatalf("reran %s, want edited directory %s", work.dir, web.Path)
+	}
+	work.write <- "handback.txt"
+	requireQueueEvents(t, p.events[run.ID], "delivery_receipt_ready")
+	snap, err := runtime.SnapshotWorkspace(t.Context(), web.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts, err := p.store.ListDeliveryReceiptsByTask(t.Context(), run.TaskID)
+	if err != nil || len(receipts) != 2 || receipts[0].RepoSnapshots["frontend"] != snap.Token || receipts[0].Stale {
+		t.Fatalf("changed repo not revalidated: %+v %v", receipts, err)
+	}
+}
+
+func TestAcceptanceRollsBackOnRunWriteFailure(t *testing.T) {
+	steps := []domain.StepSpec{{Key: "implement", Name: "code", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"}}
+	_, store, task, run, receipt, _ := setupTakeoverSingleSOPFixture(t, steps, nil)
+	engine := workflow.NewEngine(&approvalFailStore{Store: store, failure: "run"}, nil, nil, runtime.DefaultAliasConfig(), nil)
+	for _, outcome := range []domain.AcceptanceOutcome{domain.AcceptanceOutcomeAccepted, domain.AcceptanceOutcomeRejected} {
+		_, err := engine.DecideAcceptance(t.Context(), workflow.DecideAcceptanceInput{TaskID: task.ID, DeliveryReceiptID: receipt.ID, Outcome: outcome, Reason: "verify rollback", ConfirmAllACs: true})
+		if err == nil || !strings.Contains(err.Error(), "injected run update failure") {
+			t.Fatalf("%s: unexpected error %v", outcome, err)
+		}
+		decisions, err := store.ListAcceptanceDecisionsByTask(t.Context(), task.ID)
+		if err != nil || len(decisions) != 0 {
+			t.Fatalf("%s: decisions=%v err=%v", outcome, decisions, err)
+		}
+		current, err := store.GetTask(t.Context(), task.ID)
+		if err != nil || current.Status != domain.TaskStatusAccept {
+			t.Fatalf("task=%s err=%v", current.Status, err)
+		}
+		persisted, err := store.GetDeliveryReceipt(t.Context(), receipt.ID)
+		if err != nil || persisted.Stale || persisted.RunID != run.ID {
+			t.Fatalf("receipt=%+v err=%v", persisted, err)
+		}
+	}
+}

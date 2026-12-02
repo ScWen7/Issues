@@ -18,6 +18,7 @@ import (
 )
 
 func TestWorkspaceMode_Local_NewWorktree_And_ExistingWorktree(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 	repoDir := initTempGitRepo(t)

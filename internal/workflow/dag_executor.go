@@ -16,33 +16,35 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/ScWen7/AgentPlatform/internal/checker"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
-	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
 // SignalPlanNodeInput delivers a human approval/rejection signal to a waiting checkpoint PlanNode.
 type SignalPlanNodeInput struct {
-	RunID          string `json:"runId"`
-	NodeKey        string `json:"nodeKey"`
-	Decision       string `json:"decision"` // approve | reject
-	Comment        string `json:"comment,omitempty"`
-	SelectedOption string `json:"selectedOption,omitempty"`
-	AutoAdvance    *bool  `json:"autoAdvance,omitempty"`
-	Async          bool   `json:"async,omitempty"`
+	RunID           string               `json:"runId"`
+	NodeKey         string               `json:"nodeKey"`
+	Decision        string               `json:"decision"` // approve | reject
+	Comment         string               `json:"comment,omitempty"`
+	SelectedOption  string               `json:"selectedOption,omitempty"`
+	AutoAdvance     *bool                `json:"autoAdvance,omitempty"`
+	Async           bool                 `json:"async,omitempty"`
+	WorkspaceMode   domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	DisableWorktree bool                 `json:"disableWorktree,omitempty"`
 }
 
 // RetryPlanNodeInput retries one StagePlanNode and cascades reset/stale marking to downstream dependents.
 type RetryPlanNodeInput struct {
-	RunID          string            `json:"runId"`
-	StageKey       domain.StageKey   `json:"stageKey"`
-	NodeKey        string            `json:"nodeKey"`
-	PromptOverride string            `json:"promptOverride,omitempty"`
-	ModelAlias     string            `json:"modelAlias,omitempty"`
-	ModelOverride  *domain.ModelSpec `json:"modelOverride,omitempty"`
-	Cascade        bool              `json:"cascade,omitempty"`
-	Async          bool              `json:"async,omitempty"`
+	RunID           string               `json:"runId"`
+	StageKey        domain.StageKey      `json:"stageKey"`
+	NodeKey         string               `json:"nodeKey"`
+	PromptOverride  string               `json:"promptOverride,omitempty"`
+	ModelAlias      string               `json:"modelAlias,omitempty"`
+	ModelOverride   *domain.ModelSpec    `json:"modelOverride,omitempty"`
+	Cascade         bool                 `json:"cascade,omitempty"`
+	Async           bool                 `json:"async,omitempty"`
+	WorkspaceMode   domain.WorkspaceMode `json:"workspaceMode,omitempty"`
+	DisableWorktree bool                 `json:"disableWorktree,omitempty"`
 }
 
 // SignalPlanNode records human confirmation/rejection for an implement DAG checkpoint node
@@ -56,7 +58,7 @@ func (e *Engine) SignalPlanNode(ctx context.Context, in SignalPlanNodeInput) (do
 		return domain.StagePlanNode{}, fmt.Errorf("%w: nodeKey 不能为空", ErrInvalidAdvance)
 	}
 
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return domain.StagePlanNode{}, err
 	}
 	releaseLockOnReturn := true
@@ -150,16 +152,17 @@ func (e *Engine) SignalPlanNode(ctx context.Context, in SignalPlanNodeInput) (do
 	}
 
 	resumeIn := RunStageInput{
-		RunID:          run.ID,
-		StageKey:       domain.StageImplement,
-		ActivationID:   implAct.ID,
-		TriggeredBy:    "checkpoint_signal",
-		Action:         StageActionStart,
-		PromptOverride: strings.TrimSpace(in.Comment),
+		RunID:           run.ID,
+		StageKey:        domain.StageImplement,
+		ActivationID:    implAct.ID,
+		TriggeredBy:     "checkpoint_signal",
+		DisableWorktree: resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false),
+		Action:          StageActionStart,
+		PromptOverride:  strings.TrimSpace(in.Comment),
 	}
 	if in.Async {
 		releaseLockOnReturn = false
-		bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+		bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 		e.registerRunCancel(run.ID, cancel)
 		go func() {
 			defer e.releaseRunLock(run.ID)
@@ -198,7 +201,7 @@ func (e *Engine) RetryPlanNode(ctx context.Context, in RetryPlanNodeInput) (doma
 		return domain.NodeAttempt{}, fmt.Errorf("%w: 仅开发实现阶段支持按工作包局部重试", ErrInvalidAdvance)
 	}
 
-	if err := e.acquireRunLock(in.RunID, ""); err != nil {
+	if err := e.acquireRunLock(in.RunID, &ctx); err != nil {
 		return domain.NodeAttempt{}, err
 	}
 	releaseLockOnReturn := true
@@ -244,26 +247,39 @@ func (e *Engine) RetryPlanNode(ctx context.Context, in RetryPlanNodeInput) (doma
 	resetKeys := computeAffectedPlanNodeKeys(allPNs, []string{targetKey}, true)
 	now := time.Now().UTC()
 	staleReason := fmt.Sprintf("局部重试工作包 %s，重置其及下游证据", targetKey)
-	for i := range allPNs {
-		n := &allPNs[i]
-		if !resetKeys[n.NodeKey] {
-			continue
+	if err := e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		for i := range allPNs {
+			n := &allPNs[i]
+			if !resetKeys[n.NodeKey] {
+				continue
+			}
+			if err := tx.MarkAttemptsStaleByPlanNode(ctx, implAct.ID, n.ID, staleReason); err != nil {
+				return err
+			}
+			if n.ParentNodeKey != "" && resetKeys[n.ParentNodeKey] {
+				if err := tx.DeleteStagePlanNode(ctx, n.ID); err != nil {
+					return err
+				}
+				continue
+			}
+			n.SourcePlanNodeID = ""
+			n.Status = domain.PlanNodeStatusPending
+			n.ErrorMessage = ""
+			n.OutputJSON = ""
+			n.HumanSignalJSON = ""
+			n.StartedAt = nil
+			n.FinishedAt = nil
+			n.UpdatedAt = now
+			if err := tx.UpdateStagePlanNode(ctx, *n); err != nil {
+				return err
+			}
 		}
-		_ = e.store.MarkAttemptsStaleByPlanNode(ctx, implAct.ID, n.ID, staleReason)
-		n.SourcePlanNodeID = ""
-		n.Status = domain.PlanNodeStatusPending
-		n.ErrorMessage = ""
-		n.OutputJSON = ""
-		n.HumanSignalJSON = ""
-		n.StartedAt = nil
-		n.FinishedAt = nil
-		n.UpdatedAt = now
-		_ = e.store.UpdateStagePlanNode(ctx, *n)
+
+		// Mark existing delivery receipts stale before re-producing.
+		return invalidateDownstreamLocked(ctx, tx, run, domain.StageImplement, staleReason, false)
+	}); err != nil {
+		return domain.NodeAttempt{}, err
 	}
-
-	// Mark existing delivery receipts stale before re-producing.
-	e.invalidateDownstreamLocked(ctx, run, domain.StageImplement, staleReason, false)
-
 	e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 		"event":    "plan_node_retried",
 		"stageKey": domain.StageImplement,
@@ -272,19 +288,20 @@ func (e *Engine) RetryPlanNode(ctx context.Context, in RetryPlanNodeInput) (doma
 	})
 
 	runIn := RunStageInput{
-		RunID:          run.ID,
-		StageKey:       domain.StageImplement,
-		ActivationID:   implAct.ID,
-		TriggeredBy:    "plan_node_retry",
-		Action:         StageActionStart,
-		PlanNodeKey:    targetKey,
-		PromptOverride: in.PromptOverride,
-		ModelAlias:     in.ModelAlias,
-		ModelOverride:  in.ModelOverride,
+		RunID:           run.ID,
+		StageKey:        domain.StageImplement,
+		ActivationID:    implAct.ID,
+		TriggeredBy:     "plan_node_retry",
+		DisableWorktree: resolveDisableWorktree(run, in.WorkspaceMode, in.DisableWorktree, false),
+		Action:          StageActionStart,
+		PlanNodeKey:     targetKey,
+		PromptOverride:  in.PromptOverride,
+		ModelAlias:      in.ModelAlias,
+		ModelOverride:   in.ModelOverride,
 	}
 	if in.Async {
 		releaseLockOnReturn = false
-		bgCtx, cancel := newRunContext(defaultRunSafetyTimeout)
+		bgCtx, cancel := newRunContext(ctx, defaultRunSafetyTimeout)
 		e.registerRunCancel(run.ID, cancel)
 		go func() {
 			defer e.releaseRunLock(run.ID)
@@ -421,6 +438,8 @@ func (e *Engine) executeImplementDAGLocked(
 		return domain.NodeAttempt{}, fmt.Errorf("implement activation missing execution plan")
 	}
 
+	ctx, cancelWorkers := context.WithCancelCause(ctx)
+	defer cancelWorkers(nil)
 	planNodes, err := e.ensurePlanNodesMaterializedLocked(ctx, run, act)
 	if err != nil {
 		return domain.NodeAttempt{}, err
@@ -473,6 +492,13 @@ func (e *Engine) executeImplementDAGLocked(
 
 	isStepRetry := (in.Action == StageActionRetryStep || in.Action == StageActionReplayFromStep) &&
 		in.TargetStepKey != "" && targetedNodeKey != ""
+	dispatchTarget := targetedNodeKey
+	for _, n := range planNodes {
+		if n.NodeKey == targetedNodeKey && n.ParentNodeKey != "" {
+			dispatchTarget = n.ParentNodeKey
+			break
+		}
+	}
 	singleStepOnly := isStepRetry && in.Action == StageActionRetryStep
 	finalGateStepRetry := isStepRetry && targetedNodeKey == domain.SOPKeyFinalGate
 	stepRetryConsumed := false
@@ -480,11 +506,13 @@ func (e *Engine) executeImplementDAGLocked(
 
 	if isStepRetry && !finalGateStepRetry {
 		for i := range planNodes {
-			if planNodes[i].ParentNodeKey == "" && planNodes[i].NodeKey == targetedNodeKey && planNodes[i].Status != domain.PlanNodeStatusPending {
+			if planNodes[i].NodeKey == targetedNodeKey && planNodes[i].Status != domain.PlanNodeStatusPending {
 				planNodes[i].Status = domain.PlanNodeStatusPending
 				planNodes[i].ErrorMessage = ""
 				planNodes[i].UpdatedAt = time.Now().UTC()
-				_ = e.store.UpdateStagePlanNode(ctx, planNodes[i])
+				if err := e.store.UpdateStagePlanNode(ctx, planNodes[i]); err != nil {
+					return domain.NodeAttempt{}, err
+				}
 				break
 			}
 		}
@@ -520,19 +548,30 @@ func (e *Engine) executeImplementDAGLocked(
 		if _, requested := requestedRetries[key]; requested {
 			return true
 		}
-		return len(failedWorkers) == 0 && (!singleStepOnly || cascadeNodes[key] || (!stepRetryConsumed && key == targetedNodeKey))
+		return len(failedWorkers) == 0 && (!singleStepOnly || cascadeNodes[key] || (!stepRetryConsumed && key == dispatchTarget))
 	}
 
-	// The last writer keeps its directory until the receipt is issued. Release
-	// before waiting for another worker so queues across runs keep progressing.
-	var lastWorkspaceRelease func()
-	holdWorkspaceUntilReceipt := func(release func()) {
-		if lastWorkspaceRelease != nil {
-			lastWorkspaceRelease()
+	// The coordinator drains in-flight outcomes even after a write fails.
+	saveNode := func(ctx context.Context, pn domain.StagePlanNode) bool {
+		if err := e.store.UpdateStagePlanNode(ctx, pn); err != nil {
+			blockingErr = errors.Join(blockingErr, fmt.Errorf("persist work package %s: %w", pn.NodeKey, err))
+			stopDispatch = true
+			return false
 		}
-		lastWorkspaceRelease = release
+		return true
 	}
-	defer holdWorkspaceUntilReceipt(nil)
+
+	var releases []func()
+	holdWorkspaceUntilReceipt := func(release func()) {
+		if release != nil {
+			releases = append(releases, release)
+		}
+	}
+	defer func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}()
 
 	for {
 		if ctx.Err() != nil && !stopDispatch {
@@ -594,7 +633,9 @@ func (e *Engine) executeImplementDAGLocked(
 							pn.ErrorMessage = fmt.Sprintf("when 表达式执行失败: %v", condErr)
 							pn.FinishedAt = &now
 							pn.UpdatedAt = now
-							_ = e.store.UpdateStagePlanNode(ctx, *pn)
+							if !saveNode(ctx, *pn) {
+								break
+							}
 							if !pn.Spec.ContinueOnFailure {
 								stopDispatch = true
 							}
@@ -605,7 +646,9 @@ func (e *Engine) executeImplementDAGLocked(
 							pn.Status = domain.PlanNodeStatusSkipped
 							pn.FinishedAt = &now
 							pn.UpdatedAt = now
-							_ = e.store.UpdateStagePlanNode(ctx, *pn)
+							if !saveNode(ctx, *pn) {
+								break
+							}
 							e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 								"event":    "plan_node_skipped",
 								"stageKey": domain.StageImplement,
@@ -625,7 +668,9 @@ func (e *Engine) executeImplementDAGLocked(
 								pn.StartedAt = &now
 							}
 							pn.UpdatedAt = now
-							_ = e.store.UpdateStagePlanNode(ctx, *pn)
+							if !saveNode(ctx, *pn) {
+								break
+							}
 
 							e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 								"event":    "plan_checkpoint_waiting",
@@ -654,7 +699,9 @@ func (e *Engine) executeImplementDAGLocked(
 								stopDispatch = true
 							}
 						}
-						_ = e.store.UpdateStagePlanNode(ctx, *pn)
+						if !saveNode(ctx, *pn) {
+							break
+						}
 						syncHandled = true
 						break
 					}
@@ -689,6 +736,15 @@ func (e *Engine) executeImplementDAGLocked(
 						}
 						effRepo := effectivePlanNodeRepoKey(proj, act, pn.Spec)
 						rLock := repoLockKey(effRepo)
+						if in.DisableWorktree {
+							dir := run.WorkspacePath
+							if rw, ok := run.RepoWorkspaces[effRepo]; ok {
+								dir = rw.WorkspacePath
+							} else if entry, ok := proj.FindRepo(effRepo); ok {
+								dir = entry.Path
+							}
+							rLock = workspaceDir(run.RunnerID, dir)
+						}
 						if _, busy := activeRepos[rLock]; busy {
 							continue
 						}
@@ -708,7 +764,9 @@ func (e *Engine) executeImplementDAGLocked(
 						target.ErrorMessage = wsErr.Error()
 						target.FinishedAt = &now
 						target.UpdatedAt = now
-						_ = e.store.UpdateStagePlanNode(ctx, *target)
+						if !saveNode(ctx, *target) {
+							break
+						}
 						if !target.Spec.ContinueOnFailure {
 							if blockingErr == nil {
 								blockingErr = wsErr
@@ -720,7 +778,7 @@ func (e *Engine) executeImplementDAGLocked(
 					}
 
 					workerInput := RunStageInput{Action: StageActionStart}
-					if isStepRetry && !stepRetryConsumed && target.NodeKey == targetedNodeKey {
+					if isStepRetry && !stepRetryConsumed && target.NodeKey == dispatchTarget {
 						workerInput.Action = in.Action
 						workerInput.TargetStepKey = in.TargetStepKey
 						workerInput.LatestCheckCommands = in.LatestCheckCommands
@@ -732,7 +790,7 @@ func (e *Engine) executeImplementDAGLocked(
 					}
 					workerInput.PromptOverride = nodePromptOverrides[target.NodeKey]
 					delete(nodePromptOverrides, target.NodeKey)
-					if !modelOverrideConsumed && (target.NodeKey == targetedNodeKey || targetedNodeKey == "") {
+					if !modelOverrideConsumed && (target.NodeKey == dispatchTarget || targetedNodeKey == "") {
 						workerInput.ModelAlias = in.ModelAlias
 						workerInput.ModelOverride = in.ModelOverride
 						modelOverrideConsumed = true
@@ -744,7 +802,9 @@ func (e *Engine) executeImplementDAGLocked(
 					}
 					target.ErrorMessage = ""
 					target.UpdatedAt = now
-					_ = e.store.UpdateStagePlanNode(ctx, *target)
+					if !saveNode(ctx, *target) {
+						break
+					}
 
 					e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 						"event":    "plan_node_started",
@@ -788,6 +848,9 @@ func (e *Engine) executeImplementDAGLocked(
 						if in.DisableWorktree {
 							release, waited, err := e.acquireSharedWorkspace(ctx, runSnap, task, workDir, targetEffRepo, nodeCopy.NodeKey)
 							if err != nil {
+								if errors.Is(err, ErrWorkspaceBusy) {
+									cancelWorkers(err)
+								}
 								out.err, out.queueCancelled = err, waited
 								return
 							}
@@ -799,7 +862,7 @@ func (e *Engine) executeImplementDAGLocked(
 							baseCommit = out.baseCommit
 						}
 						if out.isForEach {
-							out.attempt, out.err = e.executeForEachPlanNodeLocked(ctx, proj, task, runSnap, act, &out.node, children, nodeEnv, defaultSOP, approvedPlan, upstreamOuts, workDir, baseCommit)
+							out.attempt, out.err = e.executeForEachPlanNodeLocked(ctx, proj, task, runSnap, act, &out.node, children, nodeEnv, defaultSOP, approvedPlan, upstreamOuts, workDir, baseCommit, in, targetedNodeKey)
 						} else {
 							out.stageRes, out.err = e.executeSubSOPPlanNode(ctx, proj, task, runSnap, act, nodeCopy, defaultSOP, approvedPlan, upstreamOuts, workDir, baseCommit, workerInput)
 							out.attempt = out.stageRes.FinalAttempt
@@ -816,7 +879,6 @@ func (e *Engine) executeImplementDAGLocked(
 			break
 		}
 
-		holdWorkspaceUntilReceipt(nil)
 		var out dagWorkerOutcome
 		select {
 		case req := <-retries.requests:
@@ -842,7 +904,7 @@ func (e *Engine) executeImplementDAGLocked(
 			continue
 		case out = <-resultsCh:
 		}
-		lastWorkspaceRelease = out.releaseWorkspace
+		holdWorkspaceUntilReceipt(out.releaseWorkspace)
 		delete(inFlight, out.node.NodeKey)
 		delete(activeRepos, out.repoLock)
 		delete(failedWorkers, out.node.NodeKey)
@@ -856,7 +918,7 @@ func (e *Engine) executeImplementDAGLocked(
 			out.node.Status = domain.PlanNodeStatusPending
 			out.node.StartedAt, out.node.FinishedAt = nil, nil
 			out.node.ErrorMessage = ""
-			_ = e.store.UpdateStagePlanNode(wCtx, out.node)
+			saveNode(wCtx, out.node)
 			wCancel()
 			stopDispatch = true
 			continue
@@ -874,16 +936,9 @@ func (e *Engine) executeImplementDAGLocked(
 		}
 		if out.isForEach {
 			if out.err != nil {
-				out.node.Status = domain.PlanNodeStatusFailed
-				out.node.ErrorMessage = out.err.Error()
-				out.node.UpdatedAt = time.Now().UTC()
-				_ = e.store.UpdateStagePlanNode(wCtx, out.node)
-				if blockingErr == nil {
-					blockingErr = out.err
-				}
-				if !out.node.Spec.ContinueOnFailure {
-					stopDispatch = true
-				}
+				out.node.Status, out.node.ErrorMessage, out.node.UpdatedAt = domain.PlanNodeStatusFailed, out.err.Error(), time.Now().UTC()
+				saveNode(wCtx, out.node)
+				blockingErr, stopDispatch = errors.Join(blockingErr, out.err), true
 			} else if out.node.Status == domain.PlanNodeStatusWaitingHuman {
 				// Leave stopDispatch=false so independent packages can finish while dependents wait.
 			} else if out.node.Status == domain.PlanNodeStatusFailed && !out.node.Spec.ContinueOnFailure {
@@ -913,7 +968,7 @@ func (e *Engine) executeImplementDAGLocked(
 				pn.ErrorMessage = "工作包等待人工仲裁"
 			}
 			pn.UpdatedAt = finishedAt
-			_ = e.store.UpdateStagePlanNode(wCtx, pn)
+			saveNode(wCtx, pn)
 			wCancel()
 			continue
 		}
@@ -929,7 +984,7 @@ func (e *Engine) executeImplementDAGLocked(
 			if pn.ErrorMessage == "" {
 				pn.ErrorMessage = "单步已完成，工作包内仍有后续步骤待执行"
 			}
-			_ = e.store.UpdateStagePlanNode(wCtx, pn)
+			saveNode(wCtx, pn)
 			wCancel()
 			continue
 		}
@@ -949,21 +1004,29 @@ func (e *Engine) executeImplementDAGLocked(
 			pn.Status = domain.PlanNodeStatusSucceeded
 			pn.ErrorMessage = ""
 			if singleStepOnly && out.node.NodeKey == targetedNodeKey {
-				_ = e.store.UpdateStagePlanNode(wCtx, pn)
+				saveNode(wCtx, pn)
 				wCancel()
 				continue
 			}
 		}
 
 		if pn.Spec.Loop != nil && ctx.Err() == nil {
-			_ = e.store.UpdateStagePlanNode(wCtx, pn)
-			planNodesAfter, _ := e.store.ListStagePlanNodes(wCtx, act.ID)
+			if !saveNode(wCtx, pn) {
+				wCancel()
+				continue
+			}
+			planNodesAfter, err := e.store.ListStagePlanNodes(wCtx, act.ID)
+			if err != nil {
+				blockingErr, stopDispatch = err, true
+				wCancel()
+				continue
+			}
 			loopEnv := buildPlanEnv(planNodesAfter, pn.PassCount)
 			untilMet, uErr := domain.EvalBoolExpr(pn.Spec.Loop.Until, loopEnv)
 			if uErr != nil {
 				pn.Status = domain.PlanNodeStatusFailed
 				pn.ErrorMessage = fmt.Sprintf("loop.until 表达式执行失败: %v", uErr)
-				_ = e.store.UpdateStagePlanNode(wCtx, pn)
+				saveNode(wCtx, pn)
 				if !pn.Spec.ContinueOnFailure {
 					stopDispatch = true
 				}
@@ -973,7 +1036,7 @@ func (e *Engine) executeImplementDAGLocked(
 			if untilMet && !nodeFailed {
 				pn.Status = domain.PlanNodeStatusSucceeded
 				pn.ErrorMessage = ""
-				_ = e.store.UpdateStagePlanNode(wCtx, pn)
+				saveNode(wCtx, pn)
 				wCancel()
 				continue
 			}
@@ -984,7 +1047,7 @@ func (e *Engine) executeImplementDAGLocked(
 			if pn.PassCount >= maxIter {
 				pn.Status = domain.PlanNodeStatusLoopExhausted
 				pn.ErrorMessage = fmt.Sprintf("达到最大循环次数 %d 仍未满足退出条件 (%s)", maxIter, pn.Spec.Loop.Until)
-				_ = e.store.UpdateStagePlanNode(wCtx, pn)
+				saveNode(wCtx, pn)
 				if !pn.Spec.ContinueOnFailure {
 					stopDispatch = true
 				}
@@ -1014,16 +1077,25 @@ func (e *Engine) executeImplementDAGLocked(
 				}
 				m.PassHistory = append(m.PassHistory, rec)
 				m.Status = domain.PlanNodeStatusPending
-				m.ErrorMessage = ""
+				m.ErrorMessage, m.OutputJSON = "", ""
 				m.StartedAt = nil
 				m.FinishedAt = nil
 				if m.Spec.EffectiveKind() == domain.PlanNodeKindCheckpoint {
 					m.HumanSignalJSON = ""
 				}
 				m.UpdatedAt = finishedAt
-				_ = e.store.MarkAttemptsStaleByPlanNode(wCtx, act.ID, m.ID, staleReason)
-				_ = e.store.UpdateStagePlanNode(wCtx, *m)
+				if err := e.store.MarkAttemptsStaleByPlanNode(wCtx, act.ID, m.ID, staleReason); err != nil {
+					blockingErr, stopDispatch = err, true
+					break
+				}
+				if !saveNode(wCtx, *m) {
+					break
+				}
 				nodePromptOverrides[m.NodeKey] = feedback
+			}
+			if blockingErr != nil {
+				wCancel()
+				continue
 			}
 			e.emitRunSystemEvent(wCtx, run.ID, "", map[string]any{
 				"event":    "plan_loop_restarted",
@@ -1036,7 +1108,7 @@ func (e *Engine) executeImplementDAGLocked(
 			continue
 		}
 
-		_ = e.store.UpdateStagePlanNode(wCtx, pn)
+		saveNode(wCtx, pn)
 		wCancel()
 		if nodeFailed && !pn.Spec.ContinueOnFailure {
 			failedWorkers[pn.NodeKey] = out.err
@@ -1071,7 +1143,7 @@ func (e *Engine) executeImplementDAGLocked(
 				}
 				planNodes[i].FinishedAt = &finished
 				planNodes[i].UpdatedAt = finished
-				_ = e.store.UpdateStagePlanNode(finalCtx, planNodes[i])
+				saveNode(finalCtx, planNodes[i])
 			}
 		}
 	}
@@ -1094,7 +1166,7 @@ func (e *Engine) executeImplementDAGLocked(
 		if pn.Status == domain.PlanNodeStatusWaitingHuman {
 			hasWaitingHuman = true
 		}
-		if pn.Status == domain.PlanNodeStatusLoopExhausted || (pn.Status == domain.PlanNodeStatusFailed && !pn.Spec.ContinueOnFailure) {
+		if (pn.Status == domain.PlanNodeStatusLoopExhausted || pn.Status == domain.PlanNodeStatusFailed) && !pn.Spec.ContinueOnFailure {
 			hasBlockingFailure = true
 			if failureSummary == "" {
 				failureSummary = pn.ErrorMessage
@@ -1108,9 +1180,9 @@ func (e *Engine) executeImplementDAGLocked(
 		run.UpdatedAt = finished
 		task.Status = domain.TaskStatusWaitingHuman
 		task.UpdatedAt = finished
-		_ = e.store.UpdateNodeActivation(finalCtx, act)
-		_ = e.store.UpdateRun(finalCtx, run)
-		_ = e.store.UpdateTaskStatus(finalCtx, task.ID, task.Status, task.UpdatedAt)
+		if err := e.persistStageState(finalCtx, act, run, task.Status); err != nil {
+			return lastAttempt, err
+		}
 		e.emitRunSystemEvent(finalCtx, run.ID, lastAttempt.ID, map[string]any{
 			"event":    "stage_waiting_human",
 			"stageKey": domain.StageImplement,
@@ -1124,6 +1196,11 @@ func (e *Engine) executeImplementDAGLocked(
 			continue
 		}
 		if pn.Status == domain.PlanNodeStatusPending && !hasBlockingFailure {
+			if singleStepOnly && stepRetryConsumed {
+				act.Status, act.UpdatedAt = domain.NodeStatusBlocked, finished
+				run.Status, run.UpdatedAt = domain.RunStatusPending, finished
+				return lastAttempt, e.persistStageState(finalCtx, act, run, domain.TaskStatusImplementing)
+			}
 			hasBlockingFailure = true
 			if failureSummary == "" {
 				if pn.ErrorMessage != "" {
@@ -1138,6 +1215,11 @@ func (e *Engine) executeImplementDAGLocked(
 	if hasBlockingFailure {
 		act.Status = domain.NodeStatusBlocked
 		isCanceled := queueCancelled || errors.Is(blockingErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		if errors.Is(context.Cause(ctx), ErrWorkspaceBusy) {
+			isCanceled = false
+			blockingErr = context.Cause(ctx)
+			failureSummary = blockingErr.Error()
+		}
 		if isCanceled {
 			run.Status = domain.RunStatusCancelled
 			failureSummary = cancelReasonMessage(ctx, blockingErr, "")
@@ -1150,10 +1232,13 @@ func (e *Engine) executeImplementDAGLocked(
 		act.UpdatedAt = finished
 		run.UpdatedAt = finished
 		task.Status = domain.TaskStatusImplementing
+		if isCanceled {
+			task.Status = domain.TaskStatusCancelled
+		}
 		task.UpdatedAt = finished
-		_ = e.store.UpdateNodeActivation(finalCtx, act)
-		_ = e.store.UpdateRun(finalCtx, run)
-		_ = e.store.UpdateTaskStatus(finalCtx, task.ID, task.Status, task.UpdatedAt)
+		if err := e.persistStageState(finalCtx, act, run, task.Status); err != nil {
+			return lastAttempt, err
+		}
 		evName := "stage_blocked"
 		if isCanceled {
 			evName = "stage_stopped"
@@ -1170,17 +1255,20 @@ func (e *Engine) executeImplementDAGLocked(
 	// Run automatic _final_gate SOP if frozen onto this activation.
 	if fgSOP, hasFG := act.SubSOPSnapshots[domain.SOPKeyFinalGate]; hasFG && len(fgSOP.Steps) > 0 {
 		if singleStepOnly && !finalGateStepRetry && len(cascadeNodes) == 0 {
-			fgPN, getErr := e.store.GetStagePlanNodeByKey(ctx, act.ID, domain.SOPKeyFinalGate)
+			fgPN, getErr := e.store.GetStagePlanNodeByKey(finalCtx, act.ID, domain.SOPKeyFinalGate)
+			if getErr != nil && !errors.Is(getErr, repo.ErrNotFound) {
+				return lastAttempt, getErr
+			}
 			if getErr != nil || fgPN.Status != domain.PlanNodeStatusSucceeded {
 				act.Status = domain.NodeStatusBlocked
 				act.UpdatedAt = finished
-				run.Status = domain.RunStatusFailed
+				run.Status = domain.RunStatusPending
 				run.UpdatedAt = finished
 				task.Status = domain.TaskStatusImplementing
 				task.UpdatedAt = finished
-				_ = e.store.UpdateNodeActivation(finalCtx, act)
-				_ = e.store.UpdateRun(finalCtx, run)
-				_ = e.store.UpdateTaskStatus(finalCtx, task.ID, task.Status, task.UpdatedAt)
+				if err := e.persistStageState(finalCtx, act, run, task.Status); err != nil {
+					return lastAttempt, err
+				}
 				e.emitRunSystemEvent(finalCtx, run.ID, lastAttempt.ID, map[string]any{
 					"event":      "stage_blocked",
 					"stageKey":   domain.StageImplement,
@@ -1219,8 +1307,12 @@ func (e *Engine) executeImplementDAGLocked(
 				run.Status = domain.RunStatusFailed
 			}
 			run.UpdatedAt = finished
-			_ = e.store.UpdateNodeActivation(errCtx, act)
-			_ = e.store.UpdateRun(errCtx, run)
+			if isCanceled {
+				task.Status = domain.TaskStatusCancelled
+			}
+			if err := e.persistStageState(errCtx, act, run, task.Status); err != nil {
+				return lastAttempt, err
+			}
 			if isCanceled {
 				e.emitRunSystemEvent(errCtx, run.ID, lastAttempt.ID, map[string]any{
 					"event":    "stage_stopped",
@@ -1231,7 +1323,14 @@ func (e *Engine) executeImplementDAGLocked(
 			e.notifyEntityChanged("run", run.ID, run.ProjectID, "updated")
 			return lastAttempt, fgErr
 		}
-		if fgPN, getErr := e.store.GetStagePlanNodeByKey(ctx, act.ID, domain.SOPKeyFinalGate); getErr == nil && fgPN.Status != domain.PlanNodeStatusSucceeded {
+		finalCancel()
+		finalCtx, finalCancel = boundedWriteCtx(ctx)
+		defer finalCancel()
+		fgPN, getErr := e.store.GetStagePlanNodeByKey(finalCtx, act.ID, domain.SOPKeyFinalGate)
+		if getErr != nil {
+			return lastAttempt, getErr
+		}
+		if fgPN.Status != domain.PlanNodeStatusSucceeded {
 			if fgPN.Status == domain.PlanNodeStatusWaitingHuman {
 				act.Status = domain.NodeStatusWaitingHuman
 				act.UpdatedAt = finished
@@ -1239,10 +1338,10 @@ func (e *Engine) executeImplementDAGLocked(
 				run.UpdatedAt = finished
 				task.Status = domain.TaskStatusWaitingHuman
 				task.UpdatedAt = finished
-				_ = e.store.UpdateNodeActivation(ctx, act)
-				_ = e.store.UpdateRun(ctx, run)
-				_ = e.store.UpdateTaskStatus(ctx, task.ID, task.Status, task.UpdatedAt)
-				e.emitRunSystemEvent(ctx, run.ID, lastAttempt.ID, map[string]any{
+				if err := e.persistStageState(finalCtx, act, run, task.Status); err != nil {
+					return lastAttempt, err
+				}
+				e.emitRunSystemEvent(finalCtx, run.ID, lastAttempt.ID, map[string]any{
 					"event":    "stage_waiting_human",
 					"stageKey": domain.StageImplement,
 					"stepKey":  domain.SOPKeyFinalGate,
@@ -1254,10 +1353,14 @@ func (e *Engine) executeImplementDAGLocked(
 			act.Status = domain.NodeStatusBlocked
 			act.UpdatedAt = finished
 			run.Status = domain.RunStatusFailed
+			if fgPN.Status == domain.PlanNodeStatusPending {
+				run.Status = domain.RunStatusPending
+			}
 			run.UpdatedAt = finished
-			_ = e.store.UpdateNodeActivation(ctx, act)
-			_ = e.store.UpdateRun(ctx, run)
-			e.emitRunSystemEvent(ctx, run.ID, lastAttempt.ID, map[string]any{
+			if err := e.persistStageState(finalCtx, act, run, domain.TaskStatusImplementing); err != nil {
+				return lastAttempt, err
+			}
+			e.emitRunSystemEvent(finalCtx, run.ID, lastAttempt.ID, map[string]any{
 				"event":      "stage_blocked",
 				"stageKey":   domain.StageImplement,
 				"failedStep": domain.SOPKeyFinalGate,
@@ -1362,9 +1465,6 @@ func (e *Engine) resolveStageStepRetryTargetLocked(
 	if targetPN == nil {
 		return nil, nil, domain.StageSOP{}, fmt.Errorf("%w: 工作包 %q 不存在", ErrInvalidAdvance, key)
 	}
-	if targetPN.ParentNodeKey != "" {
-		return nil, nil, domain.StageSOP{}, fmt.Errorf("%w: forEach 扇出子工作包暂不支持按步骤重试，请直接重试父工作包", ErrInvalidAdvance)
-	}
 	if targetPN.Spec.ForEach != nil {
 		return nil, nil, domain.StageSOP{}, fmt.Errorf("%w: forEach 扇出工作包请使用整包重试", ErrInvalidAdvance)
 	}
@@ -1401,6 +1501,12 @@ func (e *Engine) resetPlanNodeAndDownstreamForStepRetryLocked(
 	allPNs []domain.StagePlanNode,
 	staleReason string,
 ) error {
+	return e.store.WithTransaction(ctx, func(tx repo.Store) error {
+		return resetPlanNodeForStepRetry(ctx, tx, run, act, targetPN, allPNs, staleReason)
+	})
+}
+
+func resetPlanNodeForStepRetry(ctx context.Context, tx repo.Store, run domain.Run, act domain.NodeActivation, targetPN *domain.StagePlanNode, allPNs []domain.StagePlanNode, staleReason string) error {
 	now := time.Now().UTC()
 	targetCopy := *targetPN
 	targetCopy.SourcePlanNodeID = ""
@@ -1410,19 +1516,27 @@ func (e *Engine) resetPlanNodeAndDownstreamForStepRetryLocked(
 	targetCopy.StartedAt = nil
 	targetCopy.FinishedAt = nil
 	targetCopy.UpdatedAt = now
-	if err := e.store.UpdateStagePlanNode(ctx, targetCopy); err != nil {
+	if err := tx.UpdateStagePlanNode(ctx, targetCopy); err != nil {
 		return err
 	}
 
 	if targetCopy.NodeKey != domain.SOPKeyFinalGate {
 		affected := computeAffectedPlanNodeKeys(allPNs, []string{targetCopy.NodeKey}, true)
+		if parent := targetCopy.ParentNodeKey; parent != "" {
+			downstream := computeAffectedPlanNodeKeys(allPNs, []string{parent}, true)
+			for _, n := range allPNs {
+				if n.ParentNodeKey != parent && downstream[n.NodeKey] {
+					affected[n.NodeKey] = true
+				}
+			}
+		}
 		delete(affected, targetCopy.NodeKey)
 		for i := range allPNs {
 			n := allPNs[i]
 			if !affected[n.NodeKey] {
 				continue
 			}
-			if err := e.store.MarkAttemptsStaleByPlanNode(ctx, act.ID, n.ID, staleReason); err != nil {
+			if err := tx.MarkAttemptsStaleByPlanNode(ctx, act.ID, n.ID, staleReason); err != nil {
 				return err
 			}
 			n.SourcePlanNodeID = ""
@@ -1433,14 +1547,13 @@ func (e *Engine) resetPlanNodeAndDownstreamForStepRetryLocked(
 			n.StartedAt = nil
 			n.FinishedAt = nil
 			n.UpdatedAt = now
-			if err := e.store.UpdateStagePlanNode(ctx, n); err != nil {
+			if err := tx.UpdateStagePlanNode(ctx, n); err != nil {
 				return err
 			}
 		}
 	}
 
-	e.invalidateDownstreamLocked(ctx, run, domain.StageImplement, staleReason, false)
-	return nil
+	return invalidateDownstreamLocked(ctx, tx, run, domain.StageImplement, staleReason, false)
 }
 
 func (e *Engine) executeSubSOPPlanNode(
@@ -1525,20 +1638,23 @@ func (e *Engine) resolvePlanNodeWorkspaceLocked(ctx context.Context, proj domain
 	var baseCommit, branch string
 	workDir := repoEntry.Path
 	if !disableWorktree {
-		baseSnap, snapErr := runtime.SnapshotWorkspace(ctx, repoEntry.Path)
+		baseSnap, snapErr := e.workspace(*run).Snapshot(ctx, repoEntry.Path)
+		if snapErr != nil && run.RunnerID != "" {
+			return "", "", snapErr
+		}
 		if run.WorkspaceMode == domain.WorkspaceModeNewWorktree && (snapErr != nil || !baseSnap.IsGitRepo) {
 			return "", "", fmt.Errorf("仓库 %q 无法创建独立 Git Worktree", repoKey)
 		}
 		baseCommit, branch = baseSnap.HeadCommit, baseSnap.Branch
 		if snapErr == nil && baseSnap.IsGitRepo {
-			wtPath, wtBranch, wtErr := runtime.EnsureRunRepoWorktree(ctx, repoEntry.Path, run.ID, repoKey, e.WorktreeRoot, baseCommit)
+			wtPath, wtBranch, wtErr := e.workspace(*run).EnsureWorktree(ctx, repoEntry.Path, run.ID, repoKey, baseCommit)
 			if wtErr != nil {
 				return "", "", fmt.Errorf("create isolated worktree for repo %q: %w", repoKey, wtErr)
 			}
 			workDir = wtPath
 			branch = wtBranch
 			if baseCommit == "" {
-				if wtSnap, wtSnapErr := runtime.SnapshotWorkspace(ctx, wtPath); wtSnapErr == nil && wtSnap.IsGitRepo {
+				if wtSnap, wtSnapErr := e.workspace(*run).Snapshot(ctx, wtPath); wtSnapErr == nil && wtSnap.IsGitRepo {
 					baseCommit = wtSnap.HeadCommit
 				}
 			}
@@ -1582,6 +1698,7 @@ func (e *Engine) executeForEachPlanNodeLocked(
 	parentUpstream map[string]map[string]any,
 	workDir string,
 	baseCommit string,
+	retry RunStageInput, targetKey string,
 ) (domain.NodeAttempt, error) {
 	var items []any
 	if len(parent.Spec.ForEach.Items) > 0 {
@@ -1594,8 +1711,7 @@ func (e *Engine) executeForEachPlanNodeLocked(
 			parent.ErrorMessage = fmt.Sprintf("forEach.itemsExpr 执行失败: %v", evalErr)
 			parent.FinishedAt = &now
 			parent.UpdatedAt = now
-			_ = e.store.UpdateStagePlanNode(ctx, *parent)
-			return domain.NodeAttempt{}, nil
+			return domain.NodeAttempt{}, e.store.UpdateStagePlanNode(ctx, *parent)
 		}
 		items = toAnySliceForDAG(val)
 	}
@@ -1614,8 +1730,7 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		parent.OutputJSON = `{"results":[],"count":0}`
 		parent.FinishedAt = &now
 		parent.UpdatedAt = now
-		_ = e.store.UpdateStagePlanNode(ctx, *parent)
-		return domain.NodeAttempt{}, nil
+		return domain.NodeAttempt{}, e.store.UpdateStagePlanNode(ctx, *parent)
 	}
 
 	parent.Status = domain.PlanNodeStatusRunning
@@ -1623,7 +1738,9 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		parent.StartedAt = &now
 	}
 	parent.UpdatedAt = now
-	_ = e.store.UpdateStagePlanNode(ctx, *parent)
+	if err := e.store.UpdateStagePlanNode(ctx, *parent); err != nil {
+		return domain.NodeAttempt{}, err
+	}
 
 	children := existingChildren
 	if len(children) == 0 {
@@ -1728,6 +1845,9 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		}
 		var nextChild *domain.StagePlanNode
 		for _, c := range children {
+			if retry.Action == StageActionRetryStep && c.NodeKey != targetKey {
+				continue
+			}
 			if c.Status != domain.PlanNodeStatusPending {
 				continue
 			}
@@ -1754,7 +1874,9 @@ func (e *Engine) executeForEachPlanNodeLocked(
 			nextChild.StartedAt = &cNow
 		}
 		nextChild.UpdatedAt = cNow
-		_ = e.store.UpdateStagePlanNode(ctx, *nextChild)
+		if err := e.store.UpdateStagePlanNode(ctx, *nextChild); err != nil {
+			return lastAtt, err
+		}
 
 		mergedUpstream := make(map[string]map[string]any, len(parentUpstream)+len(nextChild.Spec.Needs))
 		for k, v := range parentUpstream {
@@ -1764,7 +1886,11 @@ func (e *Engine) executeForEachPlanNodeLocked(
 			mergedUpstream[depKey] = val
 		}
 
-		stageRes, execErr := e.executeSubSOPPlanNode(ctx, proj, task, run, act, *nextChild, defaultSOP, approvedPlan, mergedUpstream, workDir, baseCommit, RunStageInput{Action: StageActionStart})
+		childInput := RunStageInput{Action: StageActionStart}
+		if nextChild.NodeKey == targetKey {
+			childInput = retry
+		}
+		stageRes, execErr := e.executeSubSOPPlanNode(ctx, proj, task, run, act, *nextChild, defaultSOP, approvedPlan, mergedUpstream, workDir, baseCommit, childInput)
 		if stageRes.FinalAttempt.ID != "" {
 			lastAtt = stageRes.FinalAttempt
 		}
@@ -1775,13 +1901,25 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		}
 		nextChild.UpdatedAt = cDone
 		cwCtx, cwCancel := boundedWriteCtx(ctx)
+		if childInput.Action == StageActionRetryStep && execErr == nil && stageRes.Outcome == StageOutcomeBlocked && stageRes.FinalAttempt.Status == domain.NodeStatusSucceeded {
+			nextChild.Status = domain.PlanNodeStatusPending
+			if err := e.store.UpdateStagePlanNode(cwCtx, *nextChild); err != nil {
+				cwCancel()
+				return lastAtt, err
+			}
+			cwCancel()
+			break
+		}
 		if execErr == nil && stageRes.Outcome == StageOutcomeNeedsHuman {
 			nextChild.Status = domain.PlanNodeStatusWaitingHuman
 			nextChild.ErrorMessage = stageRes.ErrorMessage
 			if nextChild.ErrorMessage == "" {
 				nextChild.ErrorMessage = "子工作包等待人工仲裁"
 			}
-			_ = e.store.UpdateStagePlanNode(cwCtx, *nextChild)
+			if err := e.store.UpdateStagePlanNode(cwCtx, *nextChild); err != nil {
+				cwCancel()
+				return lastAtt, err
+			}
 			cwCancel()
 			continue
 		}
@@ -1793,7 +1931,10 @@ func (e *Engine) executeForEachPlanNodeLocked(
 			if nextChild.ErrorMessage == "" && execErr != nil {
 				nextChild.ErrorMessage = execErr.Error()
 			}
-			_ = e.store.UpdateStagePlanNode(cwCtx, *nextChild)
+			if err := e.store.UpdateStagePlanNode(cwCtx, *nextChild); err != nil {
+				cwCancel()
+				return lastAtt, err
+			}
 			cwCancel()
 			if execErr != nil {
 				blockingChildErr = execErr
@@ -1802,13 +1943,17 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		} else {
 			nextChild.Status = domain.PlanNodeStatusSucceeded
 			nextChild.ErrorMessage = ""
-			_ = e.store.UpdateStagePlanNode(cwCtx, *nextChild)
+			if err := e.store.UpdateStagePlanNode(cwCtx, *nextChild); err != nil {
+				cwCancel()
+				return lastAtt, err
+			}
 			cwCancel()
 		}
 	}
 
 	sort.Slice(children, func(i, j int) bool { return children[i].ItemIndex < children[j].ItemIndex })
 	results := make([]any, 0, len(children))
+	anyPending := false
 	anyFailed := false
 	anyWaiting := false
 	var firstFailMsg, firstWaitMsg string
@@ -1818,7 +1963,9 @@ func (e *Engine) executeForEachPlanNodeLocked(
 			if firstWaitMsg == "" && c.ErrorMessage != "" {
 				firstWaitMsg = c.ErrorMessage
 			}
-		} else if c.Status == domain.PlanNodeStatusFailed || c.Status == domain.PlanNodeStatusPending || c.Status == domain.PlanNodeStatusRunning {
+		} else if c.Status == domain.PlanNodeStatusPending {
+			anyPending = true
+		} else if c.Status == domain.PlanNodeStatusFailed || c.Status == domain.PlanNodeStatusRunning {
 			anyFailed = true
 			if firstFailMsg == "" && c.ErrorMessage != "" {
 				firstFailMsg = c.ErrorMessage
@@ -1850,10 +1997,12 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		} else {
 			parent.ErrorMessage = "forEach 子工作包等待人工仲裁"
 		}
+	} else if anyPending && !anyFailed && blockingChildErr == nil && retry.Action == StageActionRetryStep {
+		parent.Status = domain.PlanNodeStatusPending
 	} else {
 		parent.PassCount++
 		parent.FinishedAt = &pDone
-		if blockingChildErr != nil || anyFailed {
+		if blockingChildErr != nil || anyFailed || anyPending {
 			parent.Status = domain.PlanNodeStatusFailed
 			if firstFailMsg != "" {
 				parent.ErrorMessage = firstFailMsg
@@ -1868,8 +2017,13 @@ func (e *Engine) executeForEachPlanNodeLocked(
 		}
 	}
 	pwCtx, pwCancel := boundedWriteCtx(ctx)
-	_ = e.store.UpdateStagePlanNode(pwCtx, *parent)
-	pwCancel()
+	defer pwCancel()
+	if err := e.store.UpdateStagePlanNode(pwCtx, *parent); err != nil {
+		return lastAtt, err
+	}
+	if parent.Spec.ContinueOnFailure && ctx.Err() == nil {
+		return lastAtt, nil
+	}
 	return lastAtt, blockingChildErr
 }
 
@@ -1951,11 +2105,9 @@ func (e *Engine) executeFinalGateNodeLocked(
 		fgPN.Status = domain.PlanNodeStatusFailed
 		fgPN.ErrorMessage = wsErr.Error()
 		fgPN.UpdatedAt = now
-		_ = e.store.UpdateStagePlanNode(ctx, fgPN)
-		return domain.NodeAttempt{}, wsErr
+		return domain.NodeAttempt{}, errors.Join(wsErr, e.store.UpdateStagePlanNode(ctx, fgPN))
 	}
 	if disableWorktree {
-		holdWorkspaceUntilReceipt(nil)
 		release, waited, err := e.acquireSharedWorkspace(ctx, *run, task, workDir, effRepo, fgPN.NodeKey)
 		if err != nil {
 			return domain.NodeAttempt{}, err
@@ -1977,7 +2129,9 @@ func (e *Engine) executeFinalGateNodeLocked(
 	}
 	fgPN.ErrorMessage = ""
 	fgPN.UpdatedAt = now
-	_ = e.store.UpdateStagePlanNode(ctx, fgPN)
+	if err := e.store.UpdateStagePlanNode(ctx, fgPN); err != nil {
+		return domain.NodeAttempt{}, err
+	}
 
 	e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 		"event":    "final_gate_started",
@@ -2008,9 +2162,8 @@ func (e *Engine) executeFinalGateNodeLocked(
 			fgPN.ErrorMessage = "单步已完成，最终门禁内仍有后续步骤待执行"
 		}
 		wCtx, wCancel := boundedWriteCtx(ctx)
-		_ = e.store.UpdateStagePlanNode(wCtx, fgPN)
-		wCancel()
-		return stageRes.FinalAttempt, nil
+		defer wCancel()
+		return stageRes.FinalAttempt, e.store.UpdateStagePlanNode(wCtx, fgPN)
 	}
 	if execErr == nil && stageRes.Outcome == StageOutcomeNeedsHuman {
 		fgPN.Status = domain.PlanNodeStatusWaitingHuman
@@ -2029,9 +2182,46 @@ func (e *Engine) executeFinalGateNodeLocked(
 		fgPN.ErrorMessage = ""
 	}
 	wCtx, wCancel := boundedWriteCtx(ctx)
-	_ = e.store.UpdateStagePlanNode(wCtx, fgPN)
-	wCancel()
-	return stageRes.FinalAttempt, execErr
+	defer wCancel()
+	return stageRes.FinalAttempt, errors.Join(execErr, e.store.UpdateStagePlanNode(wCtx, fgPN))
+}
+
+func verifyRequiredPlanNodes(ctx context.Context, store repo.Store, act domain.NodeActivation) error {
+	if act.ExecutionPlan == nil {
+		return nil
+	}
+	nodes, err := store.ListStagePlanNodes(ctx, act.ID)
+	if err != nil {
+		return err
+	}
+	found := make(map[string]bool, len(nodes))
+	for _, pn := range nodes {
+		found[pn.NodeKey] = true
+		if pn.Spec.ContinueOnFailure {
+			continue
+		}
+		switch pn.Status {
+		case domain.PlanNodeStatusSucceeded, "waived":
+			continue
+		case domain.PlanNodeStatusSkipped:
+			if pn.Spec.When != "" && pn.OutputJSON == "" {
+				when, err := domain.EvalBoolExpr(pn.Spec.When, buildPlanEnv(nodes, pn.PassCount+1))
+				if err == nil && !when {
+					continue
+				}
+			}
+		}
+		return fmt.Errorf("工作包 %s 尚未通过交付验证（%s）", pn.NodeKey, pn.Status)
+	}
+	for _, spec := range act.ExecutionPlan.Nodes {
+		if !spec.ContinueOnFailure && !found[spec.ID] {
+			return fmt.Errorf("缺少工作包 %s 的执行记录", spec.ID)
+		}
+	}
+	if len(act.SubSOPSnapshots[domain.SOPKeyFinalGate].Steps) > 0 && !found[domain.SOPKeyFinalGate] {
+		return fmt.Errorf("缺少项目最终门禁执行记录")
+	}
+	return nil
 }
 
 func (e *Engine) finalizeImplementDAGReceiptLocked(
@@ -2147,7 +2337,11 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 						parsed.CheckerReport.CommitChecks[i].RepoKey = repoKey
 					}
 				}
-				repoReports[repoKey] = mergeCheckerReports(repoReports[repoKey], *parsed.CheckerReport)
+				if parsed.CheckerReport.Passed || !pnByID[a.PlanNodeID].Spec.ContinueOnFailure {
+					repoReports[repoKey] = mergeCheckerReports(repoReports[repoKey], *parsed.CheckerReport)
+				} else {
+					manualConfirm = append(manualConfirm, fmt.Sprintf("可继续执行的工作包 %s 检查失败", pnByID[a.PlanNodeID].NodeKey))
+				}
 			}
 		}
 		if a.GatePayloadJSON != "" {
@@ -2261,14 +2455,10 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 			run.RepoWorkspaces[key] = rw
 		}
 	}
-	if len(run.RepoWorkspaces) > 0 {
-		run.UpdatedAt = finished
-		_ = e.store.UpdateRun(ctx, run)
+	act.Status, act.UpdatedAt = domain.NodeStatusSucceeded, finished
+	if err := e.store.UpdateNodeActivation(ctx, act); err != nil {
+		return lastFreshAttempt, err
 	}
-	act.Status = domain.NodeStatusSucceeded
-	act.UpdatedAt = finished
-	_ = e.store.UpdateNodeActivation(ctx, act)
-
 	anchor := lastFreshAttempt
 	anchor.GatePayloadJSON = string(aggPayload)
 	if len(run.RepoWorkspaces) > 0 && run.CurrentHeadCommit != "" {
@@ -2690,6 +2880,3 @@ func toAnySliceForDAG(v any) []any {
 	}
 	return nil
 }
-
-var _ = errors.Is
-var _ = checker.FormatReceiptMarkdown

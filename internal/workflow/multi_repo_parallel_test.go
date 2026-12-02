@@ -73,6 +73,7 @@ func seedMultiRepoProject(t *testing.T, ctx context.Context, store *postgres.Sto
 }
 
 func TestCrossRepoParallelAndSameRepoSerialMutex(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -376,6 +377,7 @@ func TestParallelRunCancellationCleansUpInFlightNodes(t *testing.T) {
 
 	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
 	engine.WorktreeRoot = t.TempDir()
+	t.Cleanup(func() { engine.StopAllRuns(5 * time.Second) })
 
 	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
 		ProjectID:       proj.ID,
@@ -425,34 +427,38 @@ func TestParallelRunCancellationCleansUpInFlightNodes(t *testing.T) {
 		t.Fatal("expected StopRun to signal active cancel func")
 	}
 
-	// Wait for run & all nodes/attempts to reach clean terminal states.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		runAfter, rErr := store.GetRun(ctx, created.Run.ID)
-		if rErr == nil && (runAfter.Status == domain.RunStatusCancelled || runAfter.Status == domain.RunStatusFailed) {
-			acts, _ := store.ListNodeActivations(ctx, created.Run.ID)
-			for _, a := range acts {
-				if a.StageKey != domain.StageImplement {
-					continue
-				}
-				pns, _ := store.ListStagePlanNodes(ctx, a.ID)
-				for _, pn := range pns {
-					if pn.Status == domain.PlanNodeStatusRunning {
-						t.Fatalf("plan node %s still stuck in running after cancellation cleanup", pn.NodeKey)
-					}
-				}
-			}
-			atts, _ := store.ListNodeAttempts(ctx, created.Run.ID)
-			for _, att := range atts {
-				if att.Status == domain.NodeStatusRunning {
-					t.Fatalf("attempt %s still stuck in running after cancellation cleanup", att.ID)
-				}
-			}
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
+	engine.WaitForRun(t, created.Run.ID, 5*time.Second)
+	runAfter, err := store.GetRun(ctx, created.Run.ID)
+	if err != nil || (runAfter.Status != domain.RunStatusCancelled && runAfter.Status != domain.RunStatusFailed) {
+		t.Fatalf("run status after cancellation = %s, err = %v", runAfter.Status, err)
 	}
-	t.Fatal("timed out waiting for cancelled run cleanup")
+	acts, err := store.ListNodeActivations(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range acts {
+		if a.StageKey != domain.StageImplement {
+			continue
+		}
+		pns, err := store.ListStagePlanNodes(ctx, a.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pn := range pns {
+			if pn.Status == domain.PlanNodeStatusRunning {
+				t.Fatalf("plan node %s still stuck in running after cancellation cleanup", pn.NodeKey)
+			}
+		}
+	}
+	atts, err := store.ListNodeAttempts(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, att := range atts {
+		if att.Status == domain.NodeStatusRunning {
+			t.Fatalf("attempt %s still stuck in running after cancellation cleanup", att.ID)
+		}
+	}
 }
 
 func initSubGitRepo(t *testing.T, parent, name string) string {
@@ -469,18 +475,17 @@ func initSubGitRepo(t *testing.T, parent, name string) string {
 			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
 		}
 	}
-	runGit("init")
-	runGit("config", "user.name", "Test Bot")
-	runGit("config", "user.email", "test@example.com")
+	runGit("init", "--template=")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# "+name+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
-	runGit("commit", "-m", "chore: initial "+name)
+	runGit("-c", "user.name=Test Bot", "-c", "user.email=test@example.com", "commit", "-m", "chore: initial "+name)
 	return dir
 }
 
 func TestMultiRepoParentRootWorkspaceLazyAllocation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	store := pgtest.Open(t)
 
@@ -636,6 +641,7 @@ func TestMultiRepoParentRootWorkspaceLazyAllocation(t *testing.T) {
 }
 
 func TestDecideAcceptanceRequiresAllRecordedWorkspaces(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 	primary, secondary := initTempGitRepo(t), initTempGitRepo(t)

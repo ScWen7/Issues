@@ -136,6 +136,7 @@ func setupWaiveDAGFixture(
 }
 
 func TestWaiveReviewContinuesDAGAndPreservesReceiptAudit(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	eng, store, _, task, run, reviewReqs := setupWaiveDAGFixture(t, "true", func(_ context.Context, req runtime.ExecuteRequest, _ int) (runtime.ExecuteResult, error) {
 		if strings.Contains(req.Prompt, "_final_gate") || strings.Contains(req.Prompt, "终检审查") {
@@ -294,6 +295,7 @@ func TestWaiveReviewContinuesDAGAndPreservesReceiptAudit(t *testing.T) {
 }
 
 func TestWaiveGuardsRejectBadCheckInputsAndFinalGate(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	t.Run("rejects failed prerequisite check", func(t *testing.T) {
@@ -423,6 +425,7 @@ func TestWaiveGuardsRejectBadCheckInputsAndFinalGate(t *testing.T) {
 }
 
 func TestWaiveDetectsWorkspaceDriftBeforeAndAfterWaive(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	t.Run("rejects waive when workspace modified after review", func(t *testing.T) {
@@ -489,6 +492,7 @@ func TestWaiveDetectsWorkspaceDriftBeforeAndAfterWaive(t *testing.T) {
 }
 
 func TestReworkStreakTrackingAndTightenedReReviewPrompt(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 
@@ -584,6 +588,7 @@ func TestReworkStreakTrackingAndTightenedReReviewPrompt(t *testing.T) {
 }
 
 func TestCircuitBreakerWaitingHumanAndAcceptNonBlockingDecision(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	backendReviewCalls := 0
 	finalReviewCalls := 0
@@ -769,6 +774,7 @@ func TestCircuitBreakerWaitingHumanAndAcceptNonBlockingDecision(t *testing.T) {
 }
 
 func TestImplementNeedHumanHaltsBeforeCheckAndRecoversOnRetry(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 
@@ -888,6 +894,7 @@ func TestImplementNeedHumanHaltsBeforeCheckAndRecoversOnRetry(t *testing.T) {
 }
 
 func TestParallelDAGWaitingHumanAndFailedParity(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	runCase := func(t *testing.T, failPkgB bool) {

@@ -16,6 +16,7 @@ import (
 )
 
 func TestHarnessRuleFreezeDeliveryAndWorktreePurity(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 
@@ -176,6 +177,7 @@ func TestHarnessRuleFreezeDeliveryAndWorktreePurity(t *testing.T) {
 }
 
 func TestHarnessSkillFreezePinnedDefaultAndClarifyIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := pgtest.Open(t)
 
@@ -303,7 +305,9 @@ func TestHarnessSkillFreezePinnedDefaultAndClarifyIsolation(t *testing.T) {
 	}
 	driveClarifyAndPlan(t, ctx, eng, created.Run.ID, &domain.ExecutionPlan{
 		Version: 1,
-		Nodes:   []domain.PlanNodeSpec{{ID: "pkg-api", Title: "接口包", SOPKey: "backend"}},
+		Nodes: []domain.PlanNodeSpec{{ID: "pkg-api", Title: "接口包", SOPKey: "backend",
+			ForEach: &domain.PlanForEachSpec{Items: []any{"svc-a"}},
+		}},
 	})
 
 	if clarifyHarness == nil || len(clarifyHarness.Skills) != 1 || clarifyHarness.Skills[0].Slug != "clarify-doc-skill" {

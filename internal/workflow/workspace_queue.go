@@ -24,33 +24,17 @@ func (e *Engine) WorkspaceWaitState(runID string) *WorkspaceWaitState {
 	return e.directoryLocker().WaitState(runID)
 }
 
-func (e *Engine) trackStageInput(ctx context.Context, in RunStageInput) (context.Context, func()) {
+func (e *Engine) trackStageInput(in RunStageInput) func() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.activeStageInputs == nil {
 		e.activeStageInputs = make(map[string]RunStageInput)
 	}
 	e.activeStageInputs[in.RunID] = in
-	var cancel context.CancelCauseFunc
-	if e.activeCancels[in.RunID] == nil && in.StageKey == domain.StageImplement && in.DisableWorktree {
-		// Synchronous callers can queue too, so Stop and switch must be able to cancel them.
-		ctx, cancel = context.WithCancelCause(ctx)
-		if e.activeCancels == nil {
-			e.activeCancels = make(map[string]context.CancelCauseFunc)
-		}
-		e.activeCancels[in.RunID] = cancel
-		if e.shuttingDown {
-			cancel(errServerShutdown)
-		}
-	}
-	return ctx, func() {
+	return func() {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		delete(e.activeStageInputs, in.RunID)
-		if cancel != nil {
-			cancel(nil)
-			delete(e.activeCancels, in.RunID)
-		}
 	}
 }
 
@@ -73,7 +57,7 @@ func (e *Engine) prepareSharedWorkspaceLocked(ctx context.Context, proj domain.P
 }
 
 func (e *Engine) acquireSharedWorkspace(ctx context.Context, run domain.Run, task domain.Task, dir, repoKey, nodeKey string) (func(), bool, error) {
-	holder := WorkspaceLockHolder{RunID: run.ID, TaskID: task.ID, TaskTitle: task.Title}
+	holder := WorkspaceLockHolder{RunnerID: run.RunnerID, RunID: run.ID, TaskID: task.ID, TaskTitle: task.Title}
 	release, waited, err := e.directoryLocker().Acquire(ctx, dir, holder, func(ws WorkspaceWaitState) {
 		e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 			"event": "workspace_queued", "workspacePath": dir, "repoKey": repoKey, "nodeKey": nodeKey,
@@ -94,7 +78,7 @@ func (e *Engine) acquireSharedWorkspace(ctx context.Context, run domain.Run, tas
 
 // Workers return the snapshot to their coordinator; only the coordinator writes Run.
 func (e *Engine) reanchorSharedWorkspaceLocked(ctx context.Context, run domain.Run, dir, repoKey, nodeKey, base string, refresh bool) (string, string, error) {
-	snap, err := runtime.SnapshotWorkspace(ctx, dir)
+	snap, err := e.workspace(run).Snapshot(ctx, dir)
 	if err != nil {
 		return "", "", err
 	}
@@ -112,12 +96,12 @@ func (e *Engine) reanchorSharedWorkspaceLocked(ctx context.Context, run domain.R
 			})
 		}
 	}
-	e.warnIfPeerHumanTakeoverLocked(ctx, run.ProjectID, run.ID, dir)
+	e.warnIfPeerHumanTakeoverLocked(ctx, run, dir)
 	return base, snap.Branch, ctx.Err()
 }
 
 func (e *Engine) saveWorkspaceAnchor(ctx context.Context, run *domain.Run, dir, repoKey, base, branch string) error {
-	if canonicalWorkspacePath(dir) == canonicalWorkspacePath(run.WorkspacePath) {
+	if workspaceDir(run.RunnerID, dir) == workspaceDir(run.RunnerID, run.WorkspacePath) {
 		run.BaseCommit = base
 		if run.WorktreeBranch == "" {
 			run.WorktreeBranch = branch
@@ -134,27 +118,27 @@ func (e *Engine) saveWorkspaceAnchor(ctx context.Context, run *domain.Run, dir, 
 	return e.store.UpdateRun(ctx, *run)
 }
 
-func (e *Engine) warnIfPeerHumanTakeoverLocked(ctx context.Context, projectID, runID, dir string) {
-	target := canonicalWorkspacePath(dir)
+func (e *Engine) warnIfPeerHumanTakeoverLocked(ctx context.Context, run domain.Run, dir string) {
+	target := workspaceDir(run.RunnerID, dir)
 	if target == "" {
 		return
 	}
-	tasks, _ := e.store.ListTasks(ctx, projectID)
+	tasks, _ := e.store.ListTasks(ctx, run.ProjectID)
 	for _, task := range tasks {
 		runs, _ := e.store.ListRunsByTask(ctx, task.ID)
 		for _, other := range runs {
-			if other.ID == runID || !other.IsHumanTakeoverActive() {
+			if other.ID == run.ID || other.RunnerID != run.RunnerID || !other.IsHumanTakeoverActive() {
 				continue
 			}
-			matches := canonicalWorkspacePath(other.WorkspacePath) == target
+			matches := workspaceDir(run.RunnerID, other.WorkspacePath) == target
 			for _, rw := range other.RepoWorkspaces {
-				if matches || canonicalWorkspacePath(rw.WorkspacePath) == target {
+				if matches || workspaceDir(run.RunnerID, rw.WorkspacePath) == target {
 					matches = true
 					break
 				}
 			}
 			if matches {
-				e.emitRunSystemEvent(ctx, runID, "", map[string]any{
+				e.emitRunSystemEvent(ctx, run.ID, "", map[string]any{
 					"event": "workspace_takeover_warning", "workspacePath": dir, "peerTaskId": other.TaskID,
 					"message": fmt.Sprintf("注意：任务「%s」当前正处于同一目录的人工接手状态，本任务将继续执行，请留意本地文件变更避免冲突", task.Title),
 				})
@@ -173,7 +157,11 @@ func (e *Engine) cancelQueuedStageForSwitch(ctx context.Context, runID string) (
 		}
 		return RunStageInput{}, fmt.Errorf("%w: 当前任务并未处于目录排队状态", ErrInvalidAdvance)
 	}
-	if _, err := runtime.GitCommonDir(ctx, wait.WorkspacePath); err != nil {
+	run, err := e.store.GetRun(ctx, runID)
+	if err != nil {
+		return RunStageInput{}, err
+	}
+	if _, err := e.workspace(run).GitCommonDir(ctx, wait.WorkspacePath); err != nil {
 		return RunStageInput{}, fmt.Errorf("%w: 目标目录不能创建 Git Worktree", ErrInvalidAdvance)
 	}
 	e.mu.Lock()
@@ -214,7 +202,9 @@ func (e *Engine) resetSwitchedWorkspaceEvidence(ctx context.Context, run domain.
 	if err := e.store.MarkAttemptsStaleByActivation(ctx, act.ID, nil, reason); err != nil {
 		return err
 	}
-	e.markRunReceiptsStale(ctx, run.ID, run.TaskID, reason)
+	if err := markRunReceiptsStale(ctx, e.store, run.ID, run.TaskID, reason); err != nil {
+		return err
+	}
 	act.Status, act.UpdatedAt = domain.NodeStatusBlocked, time.Now().UTC()
 	if err := e.store.UpdateNodeActivation(ctx, act); err != nil {
 		return err
