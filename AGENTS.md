@@ -31,12 +31,12 @@
 4. **不在 Web Portal 重造重型 IDE**：不自造内嵌 PTY 终端、内嵌浏览器或手机模拟器；
 5. **禁止回流已废弃概念**：严禁重新引入 `multica/server/pkg/agent`、`CheckerProfile` / `.agentplatform/checker.yaml`、`HandoffSOP` 或 `docs/archive/` 中的旧代号约束（`VS0–VS5`、`D5–D11`、`E0–E4`）。
 
-## 4. 验证、测试红线与变更规则
+## 4. 验证与极简测试红线
 
-- **严禁碎片化堆砌测试文件**：按领域主题收敛测试文件，单包上限为普通 Go 包 `≤ 4` 个、核心大包（`internal/workflow`、`internal/httpapi`、`internal/runtime`）`≤ 6` 个、前端 `web/tests` `≤ 6` 个；**严禁按单个 PR、单个 Bug 或单条审计项新建 `*_test.go` / `*.test.mjs`**，新增用例必须归并进既有主题测试文件，并使用 table-driven 子测试复用既有夹具。
-- **快测与集成严格分层 + 耗时红线**：
-  - `make test`（`go test -short -count=1 ./... && pnpm --dir web test`）是日常默认反馈环，总耗时须控制在 **≤ 20 秒**；`-short` 路径严禁连接 PostgreSQL、禁止拉起真实外部 CLI 或长 `time.Sleep`；
-  - `pgtest.Open(t)` / `pgtest.OpenIsolated(t)` 已内置 `testing.Short()` 自动跳过，确保真实 PostgreSQL 测试归属集成层；耗时多秒的真实外部 CLI、Git 多仓清理或超时压测用例也必须支持 `testing.Short()` 跳过。
-- **禁止滥用重型夹具与 1:1 样板膨胀**：纯参数校验、路由/Origin/Body 上限、错误码映射、Header 脱敏、表达式求值与协议解析必须写纯内存单元测试，严禁为测单一边界条件而起 `pgtest.Open` + 完整 `httptest.Server`；新增/修改功能不得让测试代码无节制膨胀。
-- **分级验证节奏**：日常开发跑单包快测或 `make test`；涉及并发/锁/事务改动跑单包 `go test -race`；合主干或发版前跑一次 `make test-full` / `make test-race` + `make test-hygiene`；本机真机体验仍以单二进制实际运行为准，不恢复 `check_design_links.py` 类文档仪式。
-- **敏感信息禁止入库**：不向仓库提交任何密钥、Token、个人账号或私有内网敏感数据。
+- **严格文件与行数预算**：普通 Go 包 `≤ 2` 个 `*_test.go`，核心大包（`internal/workflow`、`internal/httpapi`、`internal/runtime`）`≤ 3` 个 `*_test.go`，前端 `web/tests` `≤ 3` 个 `*.test.mjs`；全仓 Go 测试代码总行数预算 **`≤ 6,500` 行**，全量 `go test ./...` 目标 **≤ 20 秒**、日常快测 `make test` 目标 **≤ 5–10 秒**。
+- **只写三类高杠杆测试**：
+  1. **核心业务主链路烟雾闭环**（每模块 1–2 条代表路径，不重复叠重型端到端变体）；
+  2. **鉴权、隔离、安全与事务回滚底线**（登录、Runner Token、同事路径脱敏、跨源写拦截、只读 Agent 不可改代码、关键提交原子回滚）；
+  3. **毫秒级纯内存核心算法与契约**（`domain` 表达式/DAG/SOP、`runner` 协议路由、前端 SSE/状态机）。
+- **明确禁止（严禁合入）**：严禁按单次 Bug 或审计编号另起测试文件或复制重型 PG+Git 夹具；严禁写正则锁死 Prompt 文案或前端中文 UI 文案的脆弱测试；严禁写远古旧库字段 `ALTER TABLE DROP COLUMN` 模拟升级、1 字节 413 边界或数十种畸形 URL 排列组合等低收益仪式测试。
+- **分级验证与门禁**：`pgtest.Open` / `OpenIsolated` 在 `testing.Short()` 下自动跳过；耗时外部进程或 Git 清理用例也必须加 `-short` 跳过。日常改代码跑 `make test`（`go test -short` + `pnpm --dir web test`）；合主干前跑 `make test-hygiene` 与 `make test-full`（涉及并发/锁改动补跑目标包 `-race`）；不恢复 `check_design_links.py` 类文档仪式，不向仓库提交任何密钥或敏感数据。
