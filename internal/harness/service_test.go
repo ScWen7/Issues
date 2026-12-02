@@ -3,11 +3,13 @@ package harness_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/harness"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 	"github.com/ScWen7/AgentPlatform/internal/repo/postgres"
 )
@@ -89,6 +91,11 @@ func TestHarnessResolutionReplacesConflictsAndClarifyIsolation(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := svc.CreateBinding(ctx, harness.CreateBindingInput{
+		ProjectID: "p2", AssetID: teamRule.ID, ReplacesAssetID: projRule.ID,
+	}); !errors.Is(err, harness.ErrInvalid) {
+		t.Fatalf("cross-project replacement: %v", err)
 	}
 	if _, _, _, err := svc.PublishAsset(ctx, projRule.ID, "p1 v1"); err != nil {
 		t.Fatal(err)
@@ -188,5 +195,105 @@ func TestMarkdownImportPreviewAndConflictActions(t *testing.T) {
 	})
 	if err != nil || len(copied) != 1 || copied[0].Slug != "security-gate-2" {
 		t.Fatalf("expected copy slug security-gate-2, got %+v err=%v", copied, err)
+	}
+}
+
+func TestBindingScopeDuplicatesAndArchiveSlugReuse(t *testing.T) {
+	ctx := t.Context()
+	svc, store := setupHarnessTestSvc(t)
+	input := harness.CreateAssetInput{Kind: domain.HarnessKindRule, Name: "Rule", Content: "v1", Slug: strings.Repeat("a", 64)}
+	teamA, err := svc.CreateAsset(ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	teamB, err := svc.CreateAsset(ctx, harness.CreateAssetInput{Kind: input.Kind, Slug: "other", Name: "Other", Content: "v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A project-only edge must not cause a false cycle in team scope.
+	projectBinding := harness.CreateBindingInput{ProjectID: "p2", AssetID: teamA.ID, ReplacesAssetID: teamB.ID}
+	if _, err := svc.CreateBinding(ctx, projectBinding); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := svc.CreateBinding(ctx, harness.CreateBindingInput{AssetID: teamB.ID, ReplacesAssetID: teamA.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct := harness.CreateBindingInput{ProjectID: "p1", AssetID: teamA.ID, RepoKey: "api"}
+	if _, err := svc.CreateBinding(ctx, distinct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateBinding(ctx, distinct); !errors.Is(err, harness.ErrConflict) {
+		t.Fatalf("duplicate accepted: %v", err)
+	}
+	for _, filter := range []repo.HarnessBindingFilter{
+		{IncludeTeamDefaults: true}, {IncludeTeamDefaults: true, AssetID: teamA.ID}, {AssetID: teamA.ID},
+	} {
+		bindings, err := store.ListHarnessBindings(ctx, filter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (filter.AssetID == "" && (len(bindings) != 1 || bindings[0].ID != binding.ID)) || (filter.AssetID != "" && len(bindings) != 0) {
+			t.Fatalf("unexpected team bindings: %+v", bindings)
+		}
+	}
+	projectBinding.ProjectID = "missing"
+	if _, err := svc.CreateBinding(ctx, projectBinding); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("missing project: %v", err)
+	}
+	archived, err := svc.ArchiveAsset(ctx, teamA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := svc.ArchiveAsset(ctx, teamA.ID)
+	if err != nil || again.ArchivedAt == nil || !again.ArchivedAt.Equal(*archived.ArchivedAt) {
+		t.Fatalf("repeat archive: %+v %v", again, err)
+	}
+	if _, err := store.GetHarnessAssetBySlug(ctx, "", input.Kind, input.Slug); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("archive still addressable by slug: %v", err)
+	}
+	if _, err := svc.CreateBinding(ctx, harness.CreateBindingInput{AssetID: teamB.ID, ReplacesAssetID: teamA.ID, ProjectID: "p1"}); !errors.Is(err, harness.ErrConflict) {
+		t.Fatalf("archived replacement accepted: %v", err)
+	}
+	created, err := svc.ApplyMarkdownImport(ctx, "", []harness.MarkdownImportDecision{{MarkdownImportItem: harness.MarkdownImportItem{Slug: input.Slug, Content: "new"}}})
+	if err != nil || len(created) != 1 || created[0].ID == teamA.ID {
+		t.Fatalf("import archived slug: %+v %v", created, err)
+	}
+	prior, err := store.GetHarnessAsset(ctx, teamA.ID)
+	if err != nil || prior.ArchivedAt == nil || prior.Slug != input.Slug {
+		t.Fatalf("archive history lost: %+v %v", prior, err)
+	}
+
+	// Simulate an archive written by the original implementation, with its public slug still occupied.
+	legacy := teamA
+	legacy.ID, legacy.Slug, legacy.ArchivedAt = "legacy", "legacy", archived.ArchivedAt
+	if err := store.CreateHarnessAsset(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	input.Slug = legacy.Slug
+	if _, err := svc.CreateAsset(ctx, input); err != nil {
+		t.Fatalf("reuse legacy slug: %v", err)
+	}
+}
+
+func TestImportBatchRollsBackWrites(t *testing.T) {
+	svc, store := setupHarnessTestSvc(t)
+	ctx := t.Context()
+	markdown := harness.MarkdownImportDecision{MarkdownImportItem: harness.MarkdownImportItem{Filename: "one.md", Content: "first"}}
+	bundle := harness.BundleImportDecision{Kind: domain.HarnessKindRule, Slug: "one", Name: "one", Bundle: domain.HarnessBundle{Files: []domain.HarnessFile{{Path: "RULE.md", Content: "first"}}}}
+	for _, run := range []func() ([]domain.HarnessAsset, error){
+		func() ([]domain.HarnessAsset, error) {
+			return svc.ApplyMarkdownImport(ctx, "p1", []harness.MarkdownImportDecision{markdown, markdown})
+		},
+		func() ([]domain.HarnessAsset, error) {
+			return svc.ApplyBundleImport(ctx, "p1", []harness.BundleImportDecision{bundle, bundle})
+		},
+	} {
+		if assets, err := run(); !errors.Is(err, harness.ErrConflict) || len(assets) != 0 {
+			t.Fatalf("expected conflict, got %+v %v", assets, err)
+		}
+		if _, err := store.GetHarnessAssetBySlug(ctx, "p1", domain.HarnessKindRule, "one"); !errors.Is(err, repo.ErrNotFound) {
+			t.Fatalf("first write survived: %v", err)
+		}
 	}
 }

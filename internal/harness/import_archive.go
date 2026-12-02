@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
 
 const (
@@ -256,6 +257,19 @@ func (s *Service) PreviewLocalDirImport(ctx context.Context, projectID, dirPath 
 
 // ApplyBundleImport validates and persists previewed Skill bundles / Rule documents as unpublished drafts.
 func (s *Service) ApplyBundleImport(ctx context.Context, projectID string, decisions []BundleImportDecision) ([]domain.HarnessAsset, error) {
+	var assets []domain.HarnessAsset
+	err := s.store.WithTransaction(ctx, func(tx repo.Store) error {
+		var err error
+		assets, err = NewService(tx).applyBundleImport(ctx, projectID, decisions)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return assets, nil
+}
+
+func (s *Service) applyBundleImport(ctx context.Context, projectID string, decisions []BundleImportDecision) ([]domain.HarnessAsset, error) {
 	projectID = strings.TrimSpace(projectID)
 	results := make([]domain.HarnessAsset, 0, len(decisions))
 

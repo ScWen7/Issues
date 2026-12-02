@@ -37,36 +37,68 @@ type Patch struct {
 	TTLDays        *int                  `json:"ttlDays"`
 }
 
+// ExpireStaleItems refreshes the project and team library, or every project when projectID is empty.
+func (s *Service) ExpireStaleItems(ctx context.Context, projectID string) error {
+	filter := repo.KnowledgeFilter{Statuses: []domain.KnowledgeStatus{domain.KnowledgeStatusActive}}
+	if projectID != "" {
+		filter.Scope, filter.ProjectID = "effective", projectID
+	}
+	items, err := s.store.ListKnowledgeItems(ctx, filter)
+	if err != nil {
+		return err
+	}
+	return s.expireItems(ctx, items, time.Now().UTC())
+}
+
 func (s *Service) EffectiveItems(ctx context.Context, projectID string) ([]domain.KnowledgeItem, error) {
 	items, err := s.store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{Scope: "effective", ProjectID: projectID, Statuses: []domain.KnowledgeStatus{domain.KnowledgeStatusActive}})
 	if err != nil {
 		return nil, err
 	}
+	if err := s.expireItems(ctx, items, time.Now().UTC()); err != nil {
+		return nil, err
+	}
 	out := make([]domain.KnowledgeItem, 0, len(items))
 	for _, item := range items {
-		if item.IsExpired(time.Now().UTC()) {
-			item, err = s.expire(ctx, item.ID)
-			if err != nil {
-				return nil, err
-			}
-			if item.Status != domain.KnowledgeStatusActive || (item.ProjectID != "" && item.ProjectID != projectID) {
-				continue
-			}
+		if item.Status == domain.KnowledgeStatusActive && (item.ProjectID == "" || item.ProjectID == projectID) {
+			out = append(out, item)
 		}
-		out = append(out, item)
 	}
 	return out, nil
 }
-func (s *Service) expire(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
-		if item.Status == domain.KnowledgeStatusActive && item.IsExpired(time.Now().UTC()) {
-			item.Status = domain.KnowledgeStatusNeedsReview
-			item.FlagReason = "超过有效期，待人工复核"
-			item.UpdatedAt = time.Now().UTC()
+
+// Recheck expired rows under lock so a concurrent review or edit is preserved.
+func (s *Service) expireItems(ctx context.Context, items []domain.KnowledgeItem, now time.Time) error {
+	var expired []int
+	for i, item := range items {
+		if item.Status == domain.KnowledgeStatusActive && item.IsExpired(now) {
+			expired = append(expired, i)
+		}
+	}
+	if len(expired) == 0 {
+		return nil
+	}
+	sort.Slice(expired, func(i, j int) bool { return items[expired[i]].ID < items[expired[j]].ID })
+	return s.store.WithTransaction(ctx, func(tx repo.Store) error {
+		for _, i := range expired {
+			current, err := tx.GetKnowledgeItem(ctx, items[i].ID)
+			if err != nil {
+				return err
+			}
+			if current.Status == domain.KnowledgeStatusActive && current.IsExpired(now) {
+				current.Status = domain.KnowledgeStatusNeedsReview
+				current.FlagReason = "超过有效期，待人工复核"
+				current.UpdatedAt = now
+				if err := tx.UpdateKnowledgeItem(ctx, current); err != nil {
+					return err
+				}
+			}
+			items[i] = current
 		}
 		return nil
 	})
 }
+
 func (s *Service) SearchEffective(ctx context.Context, projectID, query string, kind domain.KnowledgeKind, limit int) ([]domain.KnowledgeItem, error) {
 	if kind != "" {
 		kind = domain.NormalizeKnowledgeKind(string(kind))
@@ -88,16 +120,20 @@ func (s *Service) ReadEffective(ctx context.Context, projectID, id string) (doma
 	if (item.ProjectID != "" && item.ProjectID != projectID) || item.Status != domain.KnowledgeStatusActive {
 		return domain.KnowledgeItem{}, ErrNotAccessible
 	}
-	if item.IsExpired(time.Now().UTC()) {
-		item, err = s.expire(ctx, item.ID)
-		if err != nil {
-			return domain.KnowledgeItem{}, err
-		}
-		if item.Status != domain.KnowledgeStatusActive || (item.ProjectID != "" && item.ProjectID != projectID) {
-			return domain.KnowledgeItem{}, ErrNotAccessible
-		}
+	item, err = s.RefreshItemExpiry(ctx, item)
+	if err != nil {
+		return domain.KnowledgeItem{}, err
+	}
+	if item.Status != domain.KnowledgeStatusActive || (item.ProjectID != "" && item.ProjectID != projectID) {
+		return domain.KnowledgeItem{}, ErrNotAccessible
 	}
 	return item, nil
+}
+
+func (s *Service) RefreshItemExpiry(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, error) {
+	items := []domain.KnowledgeItem{item}
+	err := s.expireItems(ctx, items, time.Now().UTC())
+	return items[0], err
 }
 
 type SearchResult struct {
@@ -136,6 +172,12 @@ func queryBigrams(query string) map[string]struct{} {
 func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind domain.KnowledgeKind, limit int) []match {
 	query = strings.ToLower(strings.TrimSpace(query))
 	tokens := strings.FieldsFunc(query, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' })
+	// Mixed terms such as “调整Nginx超时” contain no whitespace at script boundaries.
+	for _, token := range tokens {
+		if strings.ContainsFunc(token, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+			tokens = append(tokens, asciiTitleWord.FindAllString(token, -1)...)
+		}
+	}
 	pairs := queryBigrams(query)
 	matches := make([]match, 0)
 	kind = domain.NormalizeKnowledgeKind(string(kind))
@@ -147,7 +189,7 @@ func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind d
 		fields := []struct {
 			name, value        string
 			weight, pairWeight int
-		}{{"title", item.Title, 8, 4}, {"tags", strings.Join(item.Tags, " "), 5, 3}, {"content", item.Content, 1, 1}}
+		}{{"title", item.Title, 8, 4}, {"tags", strings.Join(item.Tags, " "), 5, 3}, {"evidenceAnchor", item.EvidenceAnchor, 3, 2}, {"content", item.Content, 1, 1}}
 		for _, field := range fields {
 			value := strings.ToLower(field.value)
 			score := 0
@@ -158,9 +200,6 @@ func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind d
 				if strings.Contains(value, token) {
 					score += field.weight
 				}
-			}
-			if score > 0 {
-				m.direct = true
 			}
 			switch field.name {
 			case "title":
@@ -179,6 +218,9 @@ func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind d
 					}
 				}
 			}
+			if score > 0 {
+				m.direct = true
+			}
 			hits := 0
 			for pair := range pairs {
 				if strings.Contains(value, pair) {
@@ -187,6 +229,9 @@ func searchMatches(items []domain.KnowledgeItem, projectID, query string, kind d
 			}
 			if field.name != "content" || hits >= 2 || len(m.fields) > 0 {
 				score += hits * field.pairWeight
+				if hits >= 2 && hits == len(pairs) {
+					score += field.weight
+				}
 			}
 			if score > 0 {
 				m.score += score
@@ -277,9 +322,28 @@ func refresh(item *domain.KnowledgeItem) {
 	item.FlagReason = ""
 	item.UpdatedAt = now
 }
+
 func (s *Service) CreateItem(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, error) {
+	if item.SourceType == "" || item.SourceType == "human" {
+		item.Status = domain.KnowledgeStatusActive
+	}
+	result, _, err := s.createItem(ctx, item)
+	return result, err
+}
+
+func (s *Service) CreateCandidate(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, error) {
+	result, _, err := s.CreateCandidateWithStatus(ctx, item)
+	return result, err
+}
+
+func (s *Service) CreateCandidateWithStatus(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, bool, error) {
+	item.Status = domain.KnowledgeStatusCandidate
+	return s.createItem(ctx, item)
+}
+
+func (s *Service) createItem(ctx context.Context, item domain.KnowledgeItem) (domain.KnowledgeItem, bool, error) {
 	if err := validate(&item); err != nil {
-		return domain.KnowledgeItem{}, err
+		return domain.KnowledgeItem{}, false, err
 	}
 	if item.SourceType == "" {
 		item.SourceType = "human"
@@ -289,15 +353,15 @@ func (s *Service) CreateItem(ctx context.Context, item domain.KnowledgeItem) (do
 	case "distill", "copilot":
 		item.Status = domain.KnowledgeStatusCandidate
 	default:
-		return domain.KnowledgeItem{}, fmt.Errorf("%w: unknown sourceType", ErrInvalid)
+		return domain.KnowledgeItem{}, false, fmt.Errorf("%w: unknown sourceType", ErrInvalid)
 	}
-	if item.SourceType == "human" || item.Status == "" {
+	if item.Status == "" {
 		item.Status = domain.KnowledgeStatusActive
 	}
 	switch item.Status {
 	case domain.KnowledgeStatusCandidate, domain.KnowledgeStatusActive:
 	default:
-		return domain.KnowledgeItem{}, ErrInvalidState
+		return domain.KnowledgeItem{}, false, ErrInvalidState
 	}
 	if item.ID == "" {
 		item.ID = uuid.NewString()
@@ -314,9 +378,13 @@ func (s *Service) CreateItem(ctx context.Context, item domain.KnowledgeItem) (do
 		item.ReviewedAt = nil
 	}
 	if err := s.store.CreateKnowledgeItem(ctx, item); err != nil {
-		return domain.KnowledgeItem{}, err
+		var existing interface{ ExistingKnowledgeItem() domain.KnowledgeItem }
+		if errors.As(err, &existing) {
+			return existing.ExistingKnowledgeItem(), false, nil
+		}
+		return domain.KnowledgeItem{}, false, err
 	}
-	return item, nil
+	return item, true, nil
 }
 func applyPatch(item *domain.KnowledgeItem, p Patch) error {
 	oldTitle, oldContent := item.Title, item.Content
@@ -359,7 +427,7 @@ func applyPatch(item *domain.KnowledgeItem, p Patch) error {
 }
 
 // mutate locks the current row and commits its state change together.
-func (s *Service) mutate(ctx context.Context, id string, change func(*domain.KnowledgeItem) error) (domain.KnowledgeItem, error) {
+func (s *Service) mutate(ctx context.Context, id string, change func(*domain.KnowledgeItem, repo.Store) error) (domain.KnowledgeItem, error) {
 	var item domain.KnowledgeItem
 	err := s.store.WithTransaction(ctx, func(store repo.Store) error {
 		var err error
@@ -367,7 +435,7 @@ func (s *Service) mutate(ctx context.Context, id string, change func(*domain.Kno
 		if err != nil {
 			return err
 		}
-		if err = change(&item); err != nil {
+		if err = change(&item, store); err != nil {
 			return err
 		}
 		return store.UpdateKnowledgeItem(ctx, item)
@@ -378,10 +446,10 @@ func (s *Service) mutate(ctx context.Context, id string, change func(*domain.Kno
 	return item, nil
 }
 func (s *Service) UpdateItem(ctx context.Context, id string, p Patch) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error { return applyPatch(item, p) })
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error { return applyPatch(item, p) })
 }
 func (s *Service) AdoptCandidate(ctx context.Context, id string, patches ...Patch) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		if item.Status != domain.KnowledgeStatusCandidate {
 			return ErrInvalidState
 		}
@@ -396,7 +464,7 @@ func (s *Service) AdoptCandidate(ctx context.Context, id string, patches ...Patc
 	})
 }
 func (s *Service) RejectCandidate(ctx context.Context, id, reason string) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		if item.Status != domain.KnowledgeStatusCandidate {
 			return ErrInvalidState
 		}
@@ -407,7 +475,7 @@ func (s *Service) RejectCandidate(ctx context.Context, id, reason string) (domai
 	})
 }
 func (s *Service) ConfirmReview(ctx context.Context, id string, p Patch) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		if item.Status != domain.KnowledgeStatusNeedsReview {
 			return ErrInvalidState
 		}
@@ -416,12 +484,13 @@ func (s *Service) ConfirmReview(ctx context.Context, id string, p Patch) (domain
 		}
 		item.Status = domain.KnowledgeStatusActive
 		item.NegativeFeedbackCount = 0
+		item.Confidence = max(item.Confidence, 0.8)
 		refresh(item)
 		return nil
 	})
 }
 func (s *Service) DeprecateItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		switch item.Status {
 		case domain.KnowledgeStatusActive, domain.KnowledgeStatusNeedsReview:
 		default:
@@ -433,7 +502,7 @@ func (s *Service) DeprecateItem(ctx context.Context, id string) (domain.Knowledg
 	})
 }
 func (s *Service) ReactivateItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		switch item.Status {
 		case domain.KnowledgeStatusDeprecated, domain.KnowledgeStatusRejected:
 		default:
@@ -441,12 +510,13 @@ func (s *Service) ReactivateItem(ctx context.Context, id string) (domain.Knowled
 		}
 		item.Status = domain.KnowledgeStatusActive
 		item.NegativeFeedbackCount = 0
+		item.Confidence = max(item.Confidence, 0.8)
 		refresh(item)
 		return nil
 	})
 }
 func (s *Service) DismissCandidate(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		switch item.Status {
 		case domain.KnowledgeStatusCandidate:
 			item.Status = domain.KnowledgeStatusRejected
@@ -466,7 +536,7 @@ func (s *Service) ApplyFeedback(ctx context.Context, fb domain.KnowledgeFeedback
 	default:
 		return domain.KnowledgeItem{}, fmt.Errorf("%w: unknown feedback reason", ErrInvalid)
 	}
-	return s.mutate(ctx, fb.KnowledgeItemID, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, fb.KnowledgeItemID, func(item *domain.KnowledgeItem, _ repo.Store) error {
 		if item.Status != domain.KnowledgeStatusActive && item.Status != domain.KnowledgeStatusNeedsReview {
 			return ErrInvalidState
 		}
@@ -487,10 +557,20 @@ func (s *Service) ApplyFeedback(ctx context.Context, fb domain.KnowledgeFeedback
 	})
 }
 func (s *Service) MarkPromotedRule(ctx context.Context, id, ruleAssetID string, deprecateSource bool) (domain.KnowledgeItem, error) {
-	if strings.TrimSpace(ruleAssetID) == "" {
+	ruleAssetID = strings.TrimSpace(ruleAssetID)
+	if ruleAssetID == "" {
 		return domain.KnowledgeItem{}, ErrInvalid
 	}
-	return s.mutate(ctx, id, func(item *domain.KnowledgeItem) error {
+	return s.mutate(ctx, id, func(item *domain.KnowledgeItem, tx repo.Store) error {
+		if item.PromotedRuleAssetID != "" {
+			previous, err := tx.GetHarnessAsset(ctx, item.PromotedRuleAssetID)
+			if err != nil {
+				return err
+			}
+			if previous.ArchivedAt == nil {
+				return fmt.Errorf("%w: 已提升为规则", ErrInvalidState)
+			}
+		}
 		if deprecateSource {
 			switch item.Status {
 			case domain.KnowledgeStatusActive, domain.KnowledgeStatusNeedsReview:

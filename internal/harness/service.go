@@ -184,13 +184,16 @@ func (s *Service) ArchiveAsset(ctx context.Context, assetID string) (domain.Harn
 	if err != nil {
 		return domain.HarnessAsset{}, err
 	}
+	if asset.ArchivedAt != nil {
+		return asset, nil
+	}
 	now := time.Now().UTC()
 	asset.ArchivedAt = &now
 	asset.UpdatedAt = now
 	if err := s.store.UpdateHarnessAsset(ctx, asset); err != nil {
 		return domain.HarnessAsset{}, err
 	}
-	return asset, nil
+	return s.store.GetHarnessAsset(ctx, asset.ID)
 }
 
 // ListAssets lists team and/or project Harness assets matching filter.
@@ -208,7 +211,7 @@ func (s *Service) GetAssetDetail(ctx context.Context, assetID string) (AssetDeta
 	if err != nil {
 		return AssetDetail{}, err
 	}
-	bindings, err := s.store.ListHarnessBindings(ctx, repo.HarnessBindingFilter{AssetID: asset.ID, IncludeTeamDefaults: true})
+	bindings, err := s.store.ListHarnessBindings(ctx, repo.HarnessBindingFilter{ProjectID: asset.ProjectID, AssetID: asset.ID, IncludeTeamDefaults: true})
 	if err != nil {
 		return AssetDetail{}, err
 	}
@@ -250,7 +253,14 @@ func (s *Service) PreviewMarkdownImport(ctx context.Context, projectID string, i
 	projectID = strings.TrimSpace(projectID)
 	out := make([]MarkdownImportPreviewItem, 0, len(items))
 	for i, it := range items {
-		prev := s.buildMarkdownPreviewItem(ctx, projectID, i, it)
+		prev := markdownPreviewItem(i, it)
+		if prev.ValidationError == "" {
+			if existing, err := s.store.GetHarnessAssetBySlug(ctx, projectID, prev.Kind, prev.Slug); err == nil {
+				prev.Conflict = true
+				prev.ExistingAssetID = existing.ID
+				prev.ExistingAssetName = existing.Name
+			}
+		}
 		out = append(out, prev)
 	}
 	return out, nil
@@ -265,65 +275,28 @@ type MarkdownImportDecision struct {
 // ApplyMarkdownImport persists validated Markdown candidates as unpublished drafts.
 func (s *Service) ApplyMarkdownImport(ctx context.Context, projectID string, decisions []MarkdownImportDecision) ([]domain.HarnessAsset, error) {
 	projectID = strings.TrimSpace(projectID)
-	results := make([]domain.HarnessAsset, 0, len(decisions))
+	bundles := make([]BundleImportDecision, 0, len(decisions))
 	for i, d := range decisions {
-		action := strings.ToLower(strings.TrimSpace(d.Action))
-		if action == "skip" {
+		if strings.EqualFold(strings.TrimSpace(d.Action), "skip") {
 			continue
 		}
-		prev := s.buildMarkdownPreviewItem(ctx, projectID, i, d.MarkdownImportItem)
+		prev := markdownPreviewItem(i, d.MarkdownImportItem)
 		if prev.ValidationError != "" {
 			return nil, fmt.Errorf("%w: %s: %s", ErrInvalid, prev.Filename, prev.ValidationError)
 		}
-
-		entryName := domain.HarnessRuleEntryFile
+		entry := domain.HarnessRuleEntryFile
 		if prev.Kind == domain.HarnessKindSkill {
-			entryName = domain.HarnessSkillEntryFile
+			entry = domain.HarnessSkillEntryFile
 		}
-		bundle := domain.HarnessBundle{Files: []domain.HarnessFile{{Path: entryName, Content: prev.Content}}}
-
-		if prev.Conflict {
-			switch action {
-			case "update_draft":
-				updated, err := s.UpdateDraft(ctx, UpdateDraftInput{
-					AssetID:     prev.ExistingAssetID,
-					Name:        &prev.Name,
-					Description: &prev.Description,
-					Bundle:      &bundle,
-				})
-				if err != nil {
-					return nil, err
-				}
-				results = append(results, updated)
-				continue
-			case "copy":
-				freeSlug, err := s.findAvailableSlug(ctx, projectID, prev.Kind, prev.Slug)
-				if err != nil {
-					return nil, err
-				}
-				prev.Slug = freeSlug
-			default:
-				return nil, fmt.Errorf("%w: 导入 %s 命中同名资产 %q，请选择更新草稿、另存副本或跳过", ErrConflict, prev.Filename, prev.Slug)
-			}
-		}
-
-		created, err := s.CreateAsset(ctx, CreateAssetInput{
-			ProjectID:   projectID,
-			Kind:        prev.Kind,
-			Slug:        prev.Slug,
-			Name:        prev.Name,
-			Description: prev.Description,
-			Bundle:      &bundle,
+		bundles = append(bundles, BundleImportDecision{
+			Kind: prev.Kind, Slug: prev.Slug, Name: prev.Name, Description: prev.Description,
+			Action: d.Action, Bundle: domain.HarnessBundle{Files: []domain.HarnessFile{{Path: entry, Content: prev.Content}}},
 		})
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, created)
 	}
-	return results, nil
+	return s.ApplyBundleImport(ctx, projectID, bundles)
 }
 
-func (s *Service) buildMarkdownPreviewItem(ctx context.Context, projectID string, idx int, it MarkdownImportItem) MarkdownImportPreviewItem {
+func markdownPreviewItem(idx int, it MarkdownImportItem) MarkdownImportPreviewItem {
 	rawPath := strings.ReplaceAll(strings.TrimSpace(it.Filename), "\\", "/")
 	base := path.Base(rawPath)
 	if base == "." || base == "/" || base == "" {
@@ -392,11 +365,6 @@ func (s *Service) buildMarkdownPreviewItem(ctx context.Context, projectID string
 	}
 	prev.SHA256 = sha
 
-	if existing, err := s.store.GetHarnessAssetBySlug(ctx, projectID, kind, slug); err == nil {
-		prev.Conflict = true
-		prev.ExistingAssetID = existing.ID
-		prev.ExistingAssetName = existing.Name
-	}
 	return prev
 }
 
@@ -431,6 +399,19 @@ type CreateBindingInput struct {
 
 // CreateBinding validates scope constraints, ownership, and replacement cycle invariants before saving.
 func (s *Service) CreateBinding(ctx context.Context, in CreateBindingInput) (domain.HarnessBinding, error) {
+	var binding domain.HarnessBinding
+	err := s.store.WithTransaction(ctx, func(tx repo.Store) error {
+		var err error
+		binding, err = NewService(tx).createBinding(ctx, in)
+		return err
+	})
+	if err != nil {
+		return domain.HarnessBinding{}, err
+	}
+	return binding, nil
+}
+
+func (s *Service) createBinding(ctx context.Context, in CreateBindingInput) (domain.HarnessBinding, error) {
 	asset, err := s.store.GetHarnessAsset(ctx, strings.TrimSpace(in.AssetID))
 	if err != nil {
 		return domain.HarnessBinding{}, err
@@ -439,6 +420,11 @@ func (s *Service) CreateBinding(ctx context.Context, in CreateBindingInput) (dom
 		return domain.HarnessBinding{}, fmt.Errorf("%w: 已归档资产不能新增绑定", ErrConflict)
 	}
 	projectID := strings.TrimSpace(in.ProjectID)
+	if projectID != "" {
+		if _, err := s.store.GetProject(ctx, projectID); err != nil {
+			return domain.HarnessBinding{}, err
+		}
+	}
 	if asset.ProjectID != "" && projectID != asset.ProjectID {
 		return domain.HarnessBinding{}, fmt.Errorf("%w: 项目私有资产只能绑定到所属项目", ErrInvalid)
 	}
@@ -467,11 +453,14 @@ func (s *Service) CreateBinding(ctx context.Context, in CreateBindingInput) (dom
 		if err != nil {
 			return domain.HarnessBinding{}, fmt.Errorf("%w: 被替代资产不存在: %v", ErrInvalid, err)
 		}
+		if target.ArchivedAt != nil {
+			return domain.HarnessBinding{}, fmt.Errorf("%w: 被替代资产已归档", ErrConflict)
+		}
+		if target.ProjectID != "" && target.ProjectID != projectID {
+			return domain.HarnessBinding{}, fmt.Errorf("%w: 被替代资产属于其他项目", ErrInvalid)
+		}
 		if target.Kind != asset.Kind {
 			return domain.HarnessBinding{}, fmt.Errorf("%w: 只能替代同类型（%s）的资产", ErrInvalid, asset.Kind)
-		}
-		if err := s.ensureNoReplaceCycle(ctx, projectID, asset.ID, replacesID); err != nil {
-			return domain.HarnessBinding{}, err
 		}
 	}
 
@@ -489,20 +478,29 @@ func (s *Service) CreateBinding(ctx context.Context, in CreateBindingInput) (dom
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
+	existing, err := s.store.ListHarnessBindings(ctx, repo.HarnessBindingFilter{ProjectID: projectID, IncludeTeamDefaults: true})
+	if err != nil {
+		return domain.HarnessBinding{}, err
+	}
+	for _, prior := range existing {
+		if prior.ProjectID == b.ProjectID && prior.AssetID == b.AssetID && prior.RepoKey == b.RepoKey &&
+			prior.StageKey == b.StageKey && prior.SOPKey == b.SOPKey && prior.StepKey == b.StepKey &&
+			prior.EffectiveMode() == b.Mode && prior.ReplacesAssetID == b.ReplacesAssetID {
+			return domain.HarnessBinding{}, fmt.Errorf("%w: 该作用范围已有相同绑定", ErrConflict)
+		}
+	}
+	if replacesID != "" {
+		if err := ensureNoReplaceCycle(existing, asset.ID, replacesID); err != nil {
+			return domain.HarnessBinding{}, err
+		}
+	}
 	if err := s.store.CreateHarnessBinding(ctx, b); err != nil {
 		return domain.HarnessBinding{}, err
 	}
 	return b, nil
 }
 
-func (s *Service) ensureNoReplaceCycle(ctx context.Context, projectID, assetID, replacesID string) error {
-	existing, err := s.store.ListHarnessBindings(ctx, repo.HarnessBindingFilter{
-		ProjectID:           projectID,
-		IncludeTeamDefaults: true,
-	})
-	if err != nil {
-		return err
-	}
+func ensureNoReplaceCycle(existing []domain.HarnessBinding, assetID, replacesID string) error {
 	adj := make(map[string][]string)
 	for _, b := range existing {
 		if b.ReplacesAssetID != "" {

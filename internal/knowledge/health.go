@@ -67,14 +67,8 @@ func (s *Service) HealthSummary(ctx context.Context, projectID string, windowDay
 		return HealthSummary{}, err
 	}
 	now := time.Now().UTC()
-	for i, item := range items {
-		if item.Status == domain.KnowledgeStatusActive && item.IsExpired(now) {
-			current, err := s.expire(ctx, item.ID)
-			if err != nil {
-				return HealthSummary{}, err
-			}
-			items[i] = current
-		}
+	if err := s.expireItems(ctx, items, now); err != nil {
+		return HealthSummary{}, err
 	}
 	since := now.AddDate(0, 0, -windowDays)
 	logs, err := s.store.ListKnowledgeAccessLogs(ctx, repo.KnowledgeAccessLogFilter{ProjectID: projectID, Since: &since})
@@ -106,7 +100,26 @@ func (s *Service) HealthSummary(ctx context.Context, projectID string, windowDay
 	}
 	soon := now.AddDate(0, 0, 14)
 	old := now.AddDate(0, 0, -14)
+	// Project usage counts describe activity in that project. A team item is
+	// unused only when no project has read it during the window.
+	teamReads := map[string]bool{}
 	for _, item := range items {
+		if projectID != "" && item.ProjectID == "" && item.Status == domain.KnowledgeStatusActive &&
+			item.CreatedAt.Before(old) && reads[item.ID] == 0 {
+			globalReads, err := s.store.ListKnowledgeAccessLogs(ctx, repo.KnowledgeAccessLogFilter{Action: "read", Since: &since})
+			if err != nil {
+				return HealthSummary{}, err
+			}
+			for _, log := range globalReads {
+				teamReads[log.KnowledgeItemID] = true
+			}
+			break
+		}
+	}
+	for _, item := range items {
+		if projectID != "" && item.ProjectID != "" && item.ProjectID != projectID {
+			continue
+		}
 		titles[item.ID] = item.Title
 		result.Counts.Total++
 		if item.ProjectID == "" {
@@ -124,7 +137,7 @@ func (s *Service) HealthSummary(ctx context.Context, projectID string, windowDay
 				result.Counts.ExpiringSoon++
 				result.Actionable.ExpiringSoon = append(result.Actionable.ExpiringSoon, item)
 			}
-			if item.CreatedAt.Before(old) && reads[item.ID] == 0 {
+			if item.CreatedAt.Before(old) && reads[item.ID] == 0 && (item.ProjectID != "" || !teamReads[item.ID]) {
 				result.Usage.UnusedActiveCount++
 				result.Actionable.UnusedActive = append(result.Actionable.UnusedActive, item)
 			}
@@ -141,7 +154,11 @@ func (s *Service) HealthSummary(ctx context.Context, projectID string, windowDay
 		}
 	}
 	for id, count := range reads {
-		result.TopReadItems = append(result.TopReadItems, ReadCount{id, titles[id], count})
+		title := titles[id]
+		if title == "" {
+			title = id
+		}
+		result.TopReadItems = append(result.TopReadItems, ReadCount{id, title, count})
 	}
 	sort.Slice(result.TopReadItems, func(i, j int) bool {
 		a, b := result.TopReadItems[i], result.TopReadItems[j]

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,6 +153,31 @@ func TestPreviewZIPAndLocalDirImportParity(t *testing.T) {
 	}
 	if copied[1].Name != "Updated Skill" || copied[1].ID != created[0].ID {
 		t.Fatalf("expected update_draft to mutate %s, got %+v", created[0].ID, copied[1])
+	}
+}
+
+func TestBundleImportRollsBackDraftUpdate(t *testing.T) {
+	ctx := t.Context()
+	svc, _ := setupHarnessTestSvc(t)
+	original, err := svc.CreateAsset(ctx, harness.CreateAssetInput{
+		ProjectID: "p1", Kind: domain.HarnessKindRule, Slug: "review", Name: "Review", Content: "original",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := harness.BundleImportDecision{
+		Kind: original.Kind, Slug: original.Slug, Name: "Revised", Action: "update_draft",
+		Bundle: domain.HarnessBundle{Files: []domain.HarnessFile{{Path: domain.HarnessRuleEntryFile, Content: "edited"}}},
+	}
+	conflict := update
+	conflict.Action = "create"
+	assets, err := svc.ApplyBundleImport(ctx, "p1", []harness.BundleImportDecision{update, conflict})
+	if !errors.Is(err, harness.ErrConflict) || len(assets) != 0 {
+		t.Fatalf("expected import conflict: %+v, %v", assets, err)
+	}
+	detail, err := svc.GetAssetDetail(ctx, original.ID)
+	if err != nil || detail.Asset.Name != original.Name || detail.Asset.DraftSHA256 != original.DraftSHA256 {
+		t.Fatalf("original draft after rollback: %+v, %v", detail.Asset, err)
 	}
 }
 
