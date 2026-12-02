@@ -11,6 +11,9 @@ import (
 )
 
 func TestCollectDiffFailsClosedOnInvalidBase(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git/subprocess integration test in -short mode")
+	}
 	repo := t.TempDir()
 	for _, args := range [][]string{{"init", "-q"}, {"-c", "user.name=test", "-c", "user.email=t@example.org", "commit", "-qm", "initial", "--allow-empty"}} {
 		cmd := exec.Command("git", args...)

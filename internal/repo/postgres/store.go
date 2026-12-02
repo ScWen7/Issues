@@ -2,11 +2,14 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -50,6 +53,57 @@ func OpenTestSchema(ctx context.Context, pool *pgxpool.Pool) (*Store, error) {
 		ddl := strings.TrimPrefix(strings.TrimSpace(schema), TestDatabaseExtension)
 		if _, err := tx.Exec(ctx, "SELECT set_config('search_path', current_schema(), true);"+ddl); err != nil {
 			return err
+		}
+		store := &Store{db: tx}
+		if err := store.seedBuiltInTemplates(ctx); err != nil {
+			return err
+		}
+		return store.seedBuiltInStageSOPs(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Store{pool: pool, db: pool}, nil
+}
+
+// TestSchemaDigest returns a deterministic digest of the PostgreSQL DDL so reusable
+// integration test schemas automatically rebuild whenever migrations change.
+var TestSchemaDigest = sync.OnceValue(func() string {
+	sum := sha256.Sum256([]byte(schema))
+	return hex.EncodeToString(sum[:])
+})
+
+// ResetTestSchema clears all data tables in an already-migrated test schema and
+// re-seeds built-in templates and stage SOPs without re-running DDL migrations.
+func ResetTestSchema(ctx context.Context, pool *pgxpool.Pool) (*Store, error) {
+	err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT tablename FROM pg_tables
+			WHERE schemaname = current_schema()
+			  AND tablename NOT IN ('pgtest_meta', 'schema_backfills')
+			ORDER BY tablename`)
+		if err != nil {
+			return err
+		}
+		var tables []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return err
+			}
+			tables = append(tables, pgx.Identifier{name}.Sanitize())
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		if len(tables) > 0 {
+			if _, err := tx.Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
+				return err
+			}
 		}
 		store := &Store{db: tx}
 		if err := store.seedBuiltInTemplates(ctx); err != nil {

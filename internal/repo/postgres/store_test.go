@@ -14,7 +14,7 @@ import (
 
 func TestStoreFullLifecycle(t *testing.T) {
 	ctx := context.Background()
-	store := pgtest.Open(t)
+	store := pgtest.OpenIsolated(t)
 
 	// Built-in templates seeded automatically.
 	tpls, err := store.ListWorkflowTemplates(ctx)
@@ -284,7 +284,7 @@ func TestStoreFullLifecycle(t *testing.T) {
 
 func TestDistillSourceBackfill(t *testing.T) {
 	ctx := context.Background()
-	store := pgtest.Open(t)
+	store := pgtest.OpenIsolated(t)
 	now := time.Now().UTC()
 	if err := store.CreateProject(ctx, domain.Project{ID: "project", Name: "project", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestDistillSourceBackfill(t *testing.T) {
 }
 
 func TestMigrateRetiresUnusedProjectSchema(t *testing.T) {
-	store := pgtest.Open(t)
+	store := pgtest.OpenIsolated(t)
 	ctx := t.Context()
 	_, err := store.Pool().Exec(ctx, `ALTER TABLE projects ADD COLUMN checker_profile_ref TEXT;
 		CREATE TABLE harness_sync_files (id TEXT PRIMARY KEY);
@@ -348,7 +348,7 @@ func TestMigrateRetiresUnusedProjectSchema(t *testing.T) {
 
 func TestRunEventCursorUpgradeAndAtomicAppend(t *testing.T) {
 	ctx := t.Context()
-	store := pgtest.Open(t)
+	store := pgtest.OpenIsolated(t)
 	now := time.Now().UTC()
 	if err := store.CreateProject(ctx, domain.Project{ID: "p", CreatedAt: now, UpdatedAt: now}); err != nil {
 		t.Fatal(err)

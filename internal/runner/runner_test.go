@@ -429,6 +429,9 @@ func TestOfflineWorkspace(t *testing.T) {
 }
 
 func TestRemoteGitWorkspaceAndBoundaries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git integration test in -short mode")
+	}
 	base := t.TempDir()
 	repo := filepath.Join(base, "repo")
 	worktrees := filepath.Join(base, "worktrees")

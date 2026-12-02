@@ -32,6 +32,9 @@ func writeFile(t *testing.T, dir, name, content string) {
 }
 
 func TestRunUsesResolvedBaseAndCollectDiffCapturesSameSnapshot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git/subprocess integration test in -short mode")
+	}
 	dir := t.TempDir()
 	git(t, dir, "init", "-b", "main")
 	git(t, dir, "commit", "--allow-empty", "-m", "base")
@@ -85,6 +88,9 @@ func TestRunOutsideGitAndRequiredExit(t *testing.T) {
 }
 
 func TestCollectDiffBoundsPatchAndKeepsFileList(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git/subprocess integration test in -short mode")
+	}
 	dir := t.TempDir()
 	git(t, dir, "init")
 	git(t, dir, "commit", "--allow-empty", "-m", "base")
@@ -158,6 +164,9 @@ func TestExtractFailureExcerptPrioritizesMavenErrorOverSpringNoise(t *testing.T)
 }
 
 func TestCheckerChildEnvironment(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git/subprocess integration test in -short mode")
+	}
 	dir := t.TempDir()
 	git(t, dir, "init", "-q")
 	git(t, dir, "commit", "--allow-empty", "-qm", "base")

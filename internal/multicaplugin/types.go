@@ -41,14 +41,14 @@ type ChecklistEvidenceItem struct {
 
 // ArtifactDraft represents the latest un-frozen PRD or TechPlan draft ready for 1-click freeze.
 type ArtifactDraft struct {
-	IssueID     string       `json:"issueId"`
+	IssueID      string       `json:"issueId"`
 	ArtifactType ArtifactType `json:"artifactType"` // prd | tech_plan
-	Summary     string       `json:"summary"`
-	Content     string       `json:"content"`
-	ContentHash string       `json:"contentHash"`
-	Source      string       `json:"source"` // agent_draft | auto_comment
-	Author      string       `json:"author,omitempty"`
-	UpdatedAt   time.Time    `json:"updatedAt"`
+	Summary      string       `json:"summary"`
+	Content      string       `json:"content"`
+	ContentHash  string       `json:"contentHash"`
+	Source       string       `json:"source"` // agent_draft | auto_comment
+	Author       string       `json:"author,omitempty"`
+	UpdatedAt    time.Time    `json:"updatedAt"`
 }
 
 // GovernedIssue stores per-issue AgentPlatform governance metadata keyed by Multica issue UUID.
@@ -81,18 +81,18 @@ const (
 
 // ArtifactVersion is an immutable frozen snapshot of a PRD or technical plan.
 type ArtifactVersion struct {
-	ID          string       `json:"id"`
-	IssueID     string       `json:"issueId"`
+	ID           string       `json:"id"`
+	IssueID      string       `json:"issueId"`
 	ArtifactType ArtifactType `json:"artifactType"`
-	Version     int          `json:"version"`
-	Summary     string       `json:"summary"`
-	Content     string       `json:"content"`
-	ContentHash string       `json:"contentHash"`
-	FrozenBy    string       `json:"frozenBy,omitempty"`
-	Stale       bool         `json:"stale"`
-	StaleReason string       `json:"staleReason,omitempty"`
-	BoundPRDVer int          `json:"boundPrdVersion,omitempty"`
-	CreatedAt   time.Time    `json:"createdAt"`
+	Version      int          `json:"version"`
+	Summary      string       `json:"summary"`
+	Content      string       `json:"content"`
+	ContentHash  string       `json:"contentHash"`
+	FrozenBy     string       `json:"frozenBy,omitempty"`
+	Stale        bool         `json:"stale"`
+	StaleReason  string       `json:"staleReason,omitempty"`
+	BoundPRDVer  int          `json:"boundPrdVersion,omitempty"`
+	CreatedAt    time.Time    `json:"createdAt"`
 }
 
 // VerificationRun records one deterministic check execution in the auto_check stage.
