@@ -7,15 +7,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
+	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
+	"github.com/google/uuid"
 )
 
 func initTempGitRepo(t *testing.T) string {
@@ -968,5 +972,1426 @@ func TestConfirmClarifyPreservesExplicitACSelection(t *testing.T) {
 	}
 	if n := count(confirmWith([]string{"AC-1"})); n != 1 {
 		t.Fatalf("partial confirmedAcIds should confirm 1, got %d", n)
+	}
+}
+
+func TestUpstreamReworkClearsDownstreamBlockedAndKeepsPlanAligned(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
+	proj := domain.Project{
+		ID:                "proj-rework-sync",
+		Name:              "ReworkSync",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure a check step on implement that fails initially.
+	implSOP := domain.StageSOP{
+		ID:        domain.ProjectStageSOPID(proj.ID, domain.StageImplement),
+		ProjectID: proj.ID,
+		StageKey:  domain.StageImplement,
+		Name:      "实现与单测",
+		Steps: []domain.StepSpec{
+			{Key: "implement", Name: "编码", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+			{Key: "unit-test", Name: "自定义单测", Kind: domain.StepKindCheck, Commands: []string{"test -f fixed.ok"}},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := store.UpsertStageSOP(ctx, implSOP); err != nil {
+		t.Fatal(err)
+	}
+
+	var planRound atomic.Int32
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			switch req.GateTool {
+			case "submit_clarify_result":
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "draft_markdown": "### 目标\n支持导出"})
+				return runtime.ExecuteResult{SessionID: "s-c", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_plan_result":
+				n := planRound.Add(1)
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "plan_markdown": "### 方案 v" + string(rune('0'+n))})
+				return runtime.ExecuteResult{SessionID: "s-p", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_implement_result":
+				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "code.txt"), []byte("v1\n"), 0o644)
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "summary": "done", "changed_files": []string{"code.txt"}})
+				return runtime.ExecuteResult{SessionID: "s-i", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		BusinessSymptom: "验证上游返工后下游 blocked 不抢焦点",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// clarify -> confirm -> plan -> confirm -> implement blocks on custom step "unit-test".
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "plan", AutoAdvance: true, UseWorktree: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rework plan stage -> downstream implement custom check "unit-test" must become stale,
+	// and BuildRunProgress must highlight StagePlan (waiting_human), NOT stale blocked implement!
+	reworkAtt, err := engine.ReworkStage(ctx, workflow.ReworkStageInput{
+		RunID:    created.Run.ID,
+		StageKey: domain.StagePlan,
+		Reason:   "切换实现思路",
+	})
+	if err != nil {
+		t.Fatalf("ReworkStage plan failed: %v", err)
+	}
+	if reworkAtt.EffectiveStageKey() != domain.StagePlan {
+		t.Fatalf("expected plan rework attempt, got %+v", reworkAtt)
+	}
+
+	run, _ := store.GetRun(ctx, created.Run.ID)
+	task, _ := store.GetTask(ctx, created.Task.ID)
+	acts, _ := store.ListNodeActivations(ctx, run.ID)
+	atts, _ := store.ListNodeAttempts(ctx, run.ID)
+	gates, _ := store.ListHumanGatesByRun(ctx, run.ID)
+	receipts, _ := store.ListDeliveryReceiptsByTask(ctx, task.ID)
+
+	prog := engine.BuildRunProgress(ctx, task, run, acts, atts, gates, receipts)
+	if prog.ActiveStageKey != domain.StagePlan {
+		t.Fatalf("expected ActiveStageKey=plan after plan rework, got %s (stages=%+v)", prog.ActiveStageKey, prog.Stages)
+	}
+	for _, st := range prog.Stages {
+		if st.Key == domain.StageImplement && st.Status == domain.NodeStatusBlocked {
+			t.Fatalf("stale downstream implement must NOT show blocked status: %+v", st)
+		}
+	}
+	for _, a := range atts {
+		if a.EffectiveStageKey() == domain.StageImplement && a.EffectiveStepKey() == "unit-test" && !a.Stale {
+			t.Fatalf("expected custom downstream step unit-test to be marked stale")
+		}
+	}
+	// AdvanceRun while waiting_human on reworked plan must reject cleanly (not bypass into implement).
+	if _, advErr := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: run.ID}); !errors.Is(advErr, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ErrInvalidAdvance while reworked plan has pending gate, got %v", advErr)
+	}
+}
+
+func TestMandatoryFourStagesRejectsSkipBypassAndSOPReResolve(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
+	proj := domain.Project{
+		ID:                "proj-mandatory-4stage",
+		Name:              "MandatoryFourStage",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	var implCalls atomic.Int32
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			switch req.GateTool {
+			case "submit_clarify_result":
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "draft_markdown": "### 口径\n明确"})
+				return runtime.ExecuteResult{SessionID: "s-c", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_plan_result":
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "plan_markdown": "### 方案\n完整施工方案"})
+				return runtime.ExecuteResult{SessionID: "s-p", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_implement_result":
+				implCalls.Add(1)
+				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "ok.txt"), []byte("ok\n"), 0o644)
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "summary": "done", "changed_files": []string{"ok.txt"}})
+				return runtime.ExecuteResult{SessionID: "s-i", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	// 1. Explicit deprecated workflow creation is rejected.
+	if _, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:          proj.ID,
+		BusinessSymptom:    "不可绕过",
+		WorkflowTemplateID: domain.TemplateIDQuickFix,
+	}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ErrInvalidAdvance creating quick-fix task, got %v", err)
+	}
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		BusinessSymptom: "测试四阶段强约束与拦截全部绕过入口",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Switching workflow to tech-plan / quick-fix is rejected.
+	if _, err := engine.SwitchRunWorkflow(ctx, created.Run.ID, domain.TemplateIDTechPlan); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected SwitchRunWorkflow tech-plan to fail, got %v", err)
+	}
+	if _, err := engine.SwitchRunWorkflow(ctx, created.Run.ID, domain.TemplateIDQuickFix); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected SwitchRunWorkflow quick-fix to fail, got %v", err)
+	}
+
+	// 3. SkipStage on clarify and plan must fail with ErrInvalidAdvance.
+	if _, err := engine.SkipStage(ctx, workflow.SkipStageInput{RunID: created.Run.ID, StageKey: domain.StageClarify}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected SkipStage clarify to fail, got %v", err)
+	}
+	if _, err := engine.SkipStage(ctx, workflow.SkipStageInput{RunID: created.Run.ID, StageKey: domain.StagePlan}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected SkipStage plan to fail, got %v", err)
+	}
+
+	// 4. Direct ExecuteNode / ReworkStage into plan or implement before clarify/plan approval MUST fail WITHOUT creating worktrees!
+	if _, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: created.Run.ID, NodeKey: "plan"}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ExecuteNode(plan) before clarify freeze to fail with ErrInvalidAdvance, got %v", err)
+	}
+	if _, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: created.Run.ID, NodeKey: "implement"}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ExecuteNode(implement) before clarify/plan to fail with ErrInvalidAdvance, got %v", err)
+	}
+	if _, err := engine.ReworkStage(ctx, workflow.ReworkStageInput{RunID: created.Run.ID, StageKey: domain.StageImplement, Reason: "bypass"}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ReworkStage(implement) before plan approval to fail, got %v", err)
+	}
+	runBefore, _ := store.GetRun(ctx, created.Run.ID)
+	if runBefore.WorktreeBranch != "" || implCalls.Load() != 0 {
+		t.Fatalf("blocked implement entry must NOT create worktree or invoke executor: branch=%q calls=%d", runBefore.WorktreeBranch, implCalls.Load())
+	}
+
+	// 5. Walk clarify -> confirm -> plan -> verify ResolveHumanGate on plan passes,
+	// AND pre-frozen pending implement activation is NOT silently overwritten when project SOP changes!
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Still blocked from direct implement while plan gate is pending!
+	if _, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: created.Run.ID, NodeKey: "implement"}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ExecuteNode(implement) while plan pending approval to fail, got %v", err)
+	}
+	gates, _ := store.ListHumanGatesByRun(ctx, created.Run.ID)
+	var planGate domain.HumanGate
+	for _, g := range gates {
+		if g.NodeKey == "plan" && g.Status == domain.HumanGatePending {
+			planGate = g
+		}
+	}
+	if planGate.ID == "" {
+		t.Fatalf("expected pending plan human gate")
+	}
+	if _, err := engine.ResolveHumanGate(ctx, workflow.ResolveHumanGateInput{GateID: planGate.ID}); err != nil {
+		t.Fatalf("ResolveHumanGate on valid plan failed: %v", err)
+	}
+
+	// Gate approval freezes the implement activation before any execution begins.
+	approved, err := store.ListNodeActivations(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := approved[len(approved)-1]
+	if impl.StageKey != domain.StageImplement || impl.ExecutionPlan == nil || len(impl.ExecutionPlan.Nodes) == 0 || len(impl.SubSOPSnapshots) == 0 {
+		t.Fatalf("gate did not freeze plan: %+v", impl)
+	}
+	mutatedSOP := domain.StageSOP{
+		ID:        domain.ProjectStageSOPID(proj.ID, domain.StageImplement),
+		ProjectID: proj.ID,
+		StageKey:  domain.StageImplement,
+		Name:      "后改SOP不应污染已冻结激活",
+		Steps: []domain.StepSpec{
+			{Key: "implement", Name: "编码", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+			{Key: "must-not-run", Name: "不应被注入的检查", Kind: domain.StepKindCheck, Commands: []string{"false"}},
+		},
+		CreatedAt: now,
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := store.UpsertStageSOP(ctx, mutatedSOP); err != nil {
+		t.Fatal(err)
+	}
+	implAtt, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || implAtt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected frozen pending implement activation to ignore post-freeze project SOP edits: att=%+v err=%v", implAtt, err)
+	}
+}
+
+func TestPostAcceptDistillAndCustomFlowUsesDefaultSOPChecks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
+	proj := domain.Project{
+		ID:                "proj-distill-flow",
+		Name:              "DistillFlow",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-4-stage DeliveryFlow (missing clarify/plan) must be rejected cleanly.
+	invalidTwoStageFlow := domain.DeliveryFlow{
+		ID:                 "flow-invalid-2stage",
+		ProjectID:          proj.ID,
+		Name:               "非法两阶段流程",
+		DistillAfterAccept: true,
+		Stages: []domain.StageSpec{
+			{Key: domain.StageImplement, Name: "开发实现"},
+			{Key: domain.StageAccept, Name: "人工验收"},
+		},
+	}
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&invalidTwoStageFlow); err == nil {
+		t.Fatalf("expected ValidateAndNormalizeDeliveryFlow to reject flow missing clarify/plan")
+	}
+
+	// Custom 4-stage L1 DeliveryFlow with DistillAfterAccept=true.
+	customFlow := domain.DeliveryFlow{
+		ID:                 "flow-4stage-distill",
+		ProjectID:          proj.ID,
+		Name:               "定制四阶段带沉淀",
+		DistillAfterAccept: true,
+		Stages: []domain.StageSpec{
+			{Key: domain.StageClarify, Name: "需求澄清", CanSkip: true},
+			{Key: domain.StagePlan, Name: "技术方案", CanSkip: true},
+			{Key: domain.StageImplement, Name: "开发实现"},
+			{Key: domain.StageAccept, Name: "人工验收"},
+		},
+	}
+	if err := domain.ValidateAndNormalizeDeliveryFlow(&customFlow); err != nil {
+		t.Fatal(err)
+	}
+	if customFlow.Stages[0].CanSkip || customFlow.Stages[1].CanSkip {
+		t.Fatalf("expected ValidateAndNormalizeDeliveryFlow to force CanSkip=false, got %+v", customFlow.Stages)
+	}
+	if err := store.UpsertWorkflowTemplate(ctx, domain.WorkflowTemplateFromDeliveryFlow(customFlow)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set a platform default implement SOP with a check step -> custom DeliveryFlow MUST run it (not shadowed!).
+	platImplSOP := domain.StageSOP{
+		ID:       domain.DefaultStageSOPID(domain.StageImplement),
+		StageKey: domain.StageImplement,
+		Name:     "平台默认实现+检查",
+		BuiltIn:  true,
+		Steps: []domain.StepSpec{
+			{Key: "implement", Name: "编码", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+			{Key: "plat-check", Name: "平台默认检查", Kind: domain.StepKindCheck, Commands: []string{"test -f delivered.ok"}},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := store.UpsertStageSOP(ctx, platImplSOP); err != nil {
+		t.Fatal(err)
+	}
+
+	var distillCalls atomic.Int32
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			switch req.GateTool {
+			case "submit_clarify_result":
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "draft_markdown": "### 目标\n验证四阶段+沉淀"})
+				return runtime.ExecuteResult{SessionID: "s-clarify", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_plan_result":
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "plan_markdown": "### 方案\n写入 delivered.ok"})
+				return runtime.ExecuteResult{SessionID: "s-plan", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_implement_result":
+				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "delivered.ok"), []byte("ok\n"), 0o644)
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "summary": "实现完成", "changed_files": []string{"delivered.ok"}})
+				return runtime.ExecuteResult{SessionID: "s-impl", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_distill_result":
+				n := distillCalls.Add(1)
+				if n == 1 {
+					return runtime.ExecuteResult{}, errors.New("simulated distill transient error")
+				}
+				p, _ := json.Marshal(map[string]any{
+					"verdict": "pass",
+					"candidates": []map[string]any{
+						{
+							"kind":            "pitfall",
+							"title":           "交付前必须验证 delivered.ok",
+							"content":         "所有交付都应包含文件检查。",
+							"evidence_anchor": "delivered.ok",
+						},
+					},
+				})
+				return runtime.ExecuteResult{SessionID: "s-distill", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	kSvc := knowledge.NewService(store)
+	engine := workflow.NewEngine(store, mockExec, kSvc, runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:          proj.ID,
+		BusinessSymptom:    "验证自定义四阶段流程使用默认检查+异步沉淀",
+		WorkflowTemplateID: customFlow.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	confPlan, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "plan"})
+	if err != nil || confPlan.Attempt == nil || confPlan.Attempt.EffectiveStepKey() != "plat-check" || confPlan.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected custom DeliveryFlow to run platform check step plat-check, got res=%+v err=%v", confPlan, err)
+	}
+
+	receipts, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if len(receipts) == 0 {
+		t.Fatalf("expected delivery receipt")
+	}
+
+	// Accept -> triggers background distill #1 (which fails), MUST keep task accepted & run completed!
+	dec, err := engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
+		TaskID:            created.Task.ID,
+		DeliveryReceiptID: receipts[0].ID,
+		Outcome:           domain.AcceptanceOutcomeAccepted,
+		ConfirmAllACs:     true,
+	})
+	if err != nil || dec.Outcome != domain.AcceptanceOutcomeAccepted {
+		t.Fatalf("DecideAcceptance failed: dec=%+v err=%v", dec, err)
+	}
+
+	engine.WaitForRun(t, created.Run.ID, 4*time.Second)
+	atts, err := store.ListNodeAttempts(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFailed := false
+	for _, a := range atts {
+		if a.NodeKey == "distill" && a.Status == domain.NodeStatusFailed {
+			foundFailed = true
+			break
+		}
+	}
+	if !foundFailed {
+		t.Fatal("missing failed background distill attempt")
+	}
+
+	taskAfterFail, _ := store.GetTask(ctx, created.Task.ID)
+	runAfterFail, _ := store.GetRun(ctx, created.Run.ID)
+	if taskAfterFail.Status != domain.TaskStatusAccepted || runAfterFail.Status != domain.RunStatusCompleted {
+		t.Fatalf("distill failure must NEVER alter accepted/completed state: task=%s run=%s", taskAfterFail.Status, runAfterFail.Status)
+	}
+
+	// Retry distill synchronously -> succeeds and writes candidate KnowledgeItem!
+	res, err := engine.TriggerDistill(ctx, created.Run.ID, false)
+	if err != nil || res.Status != "succeeded" || res.CandidateCount != 1 {
+		t.Fatalf("expected distill retry to succeed with 1 candidate, got res=%+v err=%v", res, err)
+	}
+	items, err := store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{
+		ProjectID: proj.ID,
+		Statuses:  []domain.KnowledgeStatus{domain.KnowledgeStatusCandidate},
+	})
+	if err != nil || len(items) != 1 || items[0].Status != domain.KnowledgeStatusCandidate {
+		t.Fatalf("expected 1 persisted candidate knowledge item, got %+v err=%v", items, err)
+	}
+	// Idempotent call when already succeeded returns AlreadySucceeded=true without creating duplicate.
+	again, err := engine.TriggerDistill(ctx, created.Run.ID, false)
+	if err != nil || !again.AlreadySucceeded || again.CandidateCount != 1 {
+		t.Fatalf("expected idempotent distill response, got %+v err=%v", again, err)
+	}
+}
+
+func TestLegacyPreR1FlowSnapshotCanFinishAndIsReadOnly(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
+	// Legacy project still pointing to deprecated DefaultWorkflowID="quick-fix" falls back gracefully on new Tasks!
+	proj := domain.Project{
+		ID:                "proj-legacy-compat",
+		Name:              "LegacyCompat",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDQuickFix,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			if req.GateTool == "submit_implement_result" {
+				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "legacy.txt"), []byte("ok\n"), 0o644)
+				p, _ := json.Marshal(map[string]any{"verdict": "pass", "summary": "done", "changed_files": []string{"legacy.txt"}})
+				return runtime.ExecuteResult{SessionID: "s-i", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: p, SubmittedAt: time.Now().UTC()}}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	// 1. New Task inheriting legacy quick-fix default falls back automatically to mandatory 4-stage flow!
+	newTaskRes, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		BusinessSymptom: "继承旧配置项目的新任务",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newTaskRes.Run.WorkflowTemplateID != domain.TemplateIDStandardDelivery || len(newTaskRes.Run.EffectiveFlow().Stages) != 4 {
+		t.Fatalf("expected new task from legacy project default to fall back to 4-stage standard-delivery, got %+v", newTaskRes.Run)
+	}
+
+	// 2. Historical in-flight quick-fix Run created BEFORE R1 can finish gracefully using its frozen FlowSnapshot.
+	histTask := domain.Task{
+		ID:               uuid.NewString(),
+		ProjectID:        proj.ID,
+		Title:            "历史在途快速修复单",
+		BusinessSymptom:  "上线前创建的旧 Run",
+		AgreementVersion: 1,
+		Status:           domain.TaskStatusDraft,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := store.CreateTask(ctx, histTask); err != nil {
+		t.Fatal(err)
+	}
+	legacyTpl := domain.QuickFixTemplate()
+	histFlow := domain.DeliveryFlowFromTemplate(legacyTpl)
+	histRun := domain.Run{
+		ID:                 uuid.NewString(),
+		TaskID:             histTask.ID,
+		ProjectID:          proj.ID,
+		WorkflowTemplateID: domain.TemplateIDQuickFix,
+		TemplateSnapshot:   legacyTpl,
+		FlowSnapshot:       &histFlow,
+		WorkspacePath:      repoDir,
+		Status:             domain.RunStatusPending,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := store.CreateRun(ctx, histRun); err != nil {
+		t.Fatal(err)
+	}
+	att, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: histRun.ID})
+	if err != nil || att.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected in-flight pre-R1 quick-fix Run to finish gracefully under frozen FlowSnapshot: att=%+v err=%v", att, err)
+	}
+
+	// 3. Historical skipped clarify state remains readable in BuildRunProgress while CanSkip stays false.
+	skippedAct := domain.NodeActivation{
+		ID:          uuid.NewString(),
+		RunID:       newTaskRes.Run.ID,
+		NodeKey:     "clarify",
+		StageKey:    domain.StageClarify,
+		Round:       1,
+		Status:      domain.NodeStatusSkipped,
+		TriggeredBy: "skip",
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := store.CreateNodeActivation(ctx, skippedAct); err != nil {
+		t.Fatal(err)
+	}
+	prog := engine.BuildRunProgress(ctx, newTaskRes.Task, newTaskRes.Run, []domain.NodeActivation{skippedAct}, nil, nil, nil)
+	if prog.Stages[0].Status != domain.NodeStatusSkipped || prog.Stages[0].CanSkip || prog.Stages[1].CanSkip {
+		t.Fatalf("expected historical skipped stage readable and CanSkip=false, got %+v", prog.Stages)
+	}
+}
+
+type failDistillStore struct {
+	repo.Store
+	fail   bool
+	writes int
+}
+
+var errSecondDistillInsert = errors.New("second candidate insert failed")
+
+func (s *failDistillStore) WithTransaction(ctx context.Context, fn func(repo.Store) error) error {
+	return s.Store.WithTransaction(ctx, func(tx repo.Store) error {
+		return fn(&failDistillStore{Store: tx, fail: s.fail})
+	})
+}
+func (s *failDistillStore) CreateKnowledgeItem(ctx context.Context, item domain.KnowledgeItem) error {
+	s.writes++
+	if s.fail && s.writes == 2 {
+		return errSecondDistillInsert
+	}
+	return s.Store.CreateKnowledgeItem(ctx, item)
+}
+
+func TestDistillBatchRollbackAndAdmission(t *testing.T) {
+	ctx := context.Background()
+	store := pgtest.Open(t)
+	now := time.Now().UTC()
+	project := domain.Project{ID: "distill", Name: "distill", RepoPath: t.TempDir(), DefaultModelAlias: "implementer", CreatedAt: now, UpdatedAt: now}
+	if err := store.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	task := domain.Task{ID: "distill", ProjectID: project.ID, Status: domain.TaskStatusDraft, CreatedAt: now, UpdatedAt: now}
+	if err := store.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	run := domain.Run{ID: "distill", TaskID: task.ID, ProjectID: project.ID, Status: domain.RunStatusCompleted, CreatedAt: now, UpdatedAt: now,
+		TemplateSnapshot: domain.WorkflowTemplate{Nodes: []domain.WorkflowNodeSpec{{Key: "distill", Kind: "distill", ModelAlias: "implementer", GateTool: "submit_distill_result"}}}}
+	if err := store.CreateRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	candidate := map[string]any{"kind": "pitfall", "title": "valid", "content": "content", "evidence_anchor": "anchor"}
+	invalid := map[string]any{"kind": "invalid", "title": "invalid", "content": "content", "evidence_anchor": "anchor"}
+	candidates := []map[string]any{candidate, invalid}
+	executor := &runtime.MockExecutor{Handler: func(context.Context, runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+		payload, _ := json.Marshal(map[string]any{"verdict": "pass", "candidates": candidates})
+		return runtime.ExecuteResult{GateSubmission: &runtime.GateSubmission{Verdict: "pass", Payload: payload}}, nil
+	}}
+	wrapped := &failDistillStore{Store: store}
+	engine := workflow.NewEngine(wrapped, executor, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	execute := func() error {
+		_, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: run.ID, NodeKey: "distill"})
+		return err
+	}
+	if err := execute(); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("unaccepted distill: %v", err)
+	}
+	task.Status = domain.TaskStatusAccepted
+	if err := store.UpdateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	assertEmpty := func() {
+		t.Helper()
+		items, err := store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{ProjectID: project.ID})
+		if err != nil || len(items) != 0 {
+			t.Fatalf("partial candidates: %+v (%v)", items, err)
+		}
+	}
+	if err := execute(); err == nil {
+		t.Fatal("invalid candidate accepted")
+	}
+	assertEmpty()
+	// Distinct titles reach both inserts even with candidate deduplication.
+	candidates = []map[string]any{
+		candidate,
+		{"kind": "pitfall", "title": "second", "content": "content", "evidence_anchor": "anchor"},
+	}
+	wrapped.fail = true
+	if err := execute(); !errors.Is(err, errSecondDistillInsert) {
+		t.Fatalf("expected second candidate insert failure, got %v", err)
+	}
+	assertEmpty()
+	wrapped.fail = false
+	if err := execute(); err != nil {
+		t.Fatal(err)
+	}
+	if err := execute(); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("successful distill repeated: %v", err)
+	}
+	if _, err := engine.RetryNode(ctx, workflow.RetryNodeInput{RunID: run.ID, NodeKey: "distill"}); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("successful distill retried: %v", err)
+	}
+	items, _ := store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{ProjectID: project.ID})
+	if len(items) != 2 {
+		t.Fatalf("retry wrote duplicate candidates: %d", len(items))
+	}
+
+	// Subsequent runs reuse prior candidates and active knowledge. Only fresh IDs belong in their receipts.
+	newCandidate := map[string]any{"kind": "pitfall", "title": "unique this run", "content": "content", "evidence_anchor": "anchor"}
+	if _, err := knowledge.NewService(store).CreateItem(ctx, domain.KnowledgeItem{ProjectID: project.ID, Kind: "pitfall", Title: "adopted", Content: "existing", EvidenceAnchor: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id    string
+		items []map[string]any
+		want  int
+	}{
+		{"duplicate", []map[string]any{newCandidate, newCandidate}, 1},
+		{"existing", []map[string]any{candidate, {"kind": "pitfall", "title": "adopted", "content": "content", "evidence_anchor": "anchor"}}, 0},
+	} {
+		next := run
+		next.ID = tc.id
+		if err := store.CreateRun(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		candidates = tc.items
+		att, err := engine.ExecuteNode(ctx, workflow.ExecuteNodeInput{RunID: next.ID, NodeKey: "distill"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var receipt struct {
+			CandidateCount int
+			CandidateIDs   []string
+		}
+		if err := json.Unmarshal([]byte(att.ArtifactsJSON), &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if receipt.CandidateCount != tc.want || len(receipt.CandidateIDs) != tc.want {
+			t.Fatalf("%s: %s", tc.id, att.ArtifactsJSON)
+		}
+		for _, id := range receipt.CandidateIDs {
+			item, err := store.GetKnowledgeItem(ctx, id)
+			if err != nil || item.SourceRunID != next.ID || item.Status != domain.KnowledgeStatusCandidate {
+				t.Fatalf("candidate %+v, %v", item, err)
+			}
+		}
+	}
+
+	if err := store.CreateNodeActivation(ctx, domain.NodeActivation{ID: "running", RunID: run.ID, NodeKey: "distill", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateNodeAttempt(ctx, domain.NodeAttempt{ID: "running", ActivationID: "running", RunID: run.ID, TaskID: task.ID, NodeKey: "distill", Status: domain.NodeStatusRunning, StartedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := execute(); !errors.Is(err, workflow.ErrRunBusy) {
+		t.Fatalf("running distill repeated: %v", err)
+	}
+}
+
+func TestTwoLayerFlowAndStageSOPArchitecture(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	// 1. Validate that human acceptance stage strictly refuses StageSOP configuration.
+	badSOP := domain.StageSOP{
+		StageKey: domain.StageAccept,
+		Name:     "illegal accept sop",
+		Steps: []domain.StepSpec{
+			{Key: "auto", Name: "auto", Kind: domain.StepKindCheck, Commands: []string{"echo hi"}},
+		},
+	}
+	if err := domain.ValidateAndNormalizeStageSOP(&badSOP); err == nil {
+		t.Fatalf("expected StageAccept SOP validation to fail")
+	}
+
+	now := time.Now().UTC()
+	repoA := initTempGitRepo(t)
+	repoB := initTempGitRepo(t)
+
+	// Project A uses built-in 4-stage flow with default implement SOP (1 step: implement).
+	projA := domain.Project{
+		ID:                "proj-a",
+		Name:              "ProjectA",
+		RepoPath:          repoA,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	// Project B uses the EXACT same 4-stage flow, but configures a multi-step L2 implement SOP:
+	// implement -> tsc-check -> go-test -> codex-review.
+	projB := domain.Project{
+		ID:                "proj-b",
+		Name:              "ProjectB",
+		RepoPath:          repoB,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "implementer",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, projA); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateProject(ctx, projB); err != nil {
+		t.Fatal(err)
+	}
+
+	sopB := domain.StageSOP{
+		ID:        domain.ProjectStageSOPID(projB.ID, domain.StageImplement),
+		ProjectID: projB.ID,
+		StageKey:  domain.StageImplement,
+		Name:      "ProjectB 严选实现 SOP",
+		Steps: []domain.StepSpec{
+			{Key: "implement", Name: "编码实现", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+			{Key: "tsc-check", Name: "TS 类型检查", Kind: domain.StepKindCheck, Commands: []string{"echo tsc-ok"}},
+			{Key: "go-test", Name: "单元测试", Kind: domain.StepKindCheck, Commands: []string{"test -f go_test.ok"}},
+			{Key: "codex-review", Name: "异构代码审查", Kind: domain.StepKindReview, ModelAlias: "reviewer", GateTool: "submit_review_result"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := domain.ValidateAndNormalizeStageSOP(&sopB); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertStageSOP(ctx, sopB); err != nil {
+		t.Fatal(err)
+	}
+
+	var implCountA, implCountB, reviewCountB atomic.Int32
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			switch req.GateTool {
+			case "submit_clarify_result":
+				payload, _ := json.Marshal(map[string]any{"verdict": "pass", "draft_markdown": "### 需求\n对齐需求"})
+				return runtime.ExecuteResult{SessionID: "sess-clarify", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_plan_result":
+				payload, _ := json.Marshal(map[string]any{"verdict": "pass", "plan_markdown": "### 方案\n按分层 SOP 实现"})
+				return runtime.ExecuteResult{SessionID: "sess-plan", GateSubmission: &runtime.GateSubmission{ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC()}}, nil
+			case "submit_implement_result":
+				if strings.Contains(req.Prompt, "ProjectA") || strings.Contains(req.Prompt, "项目 A") {
+					implCountA.Add(1)
+					_ = os.WriteFile(filepath.Join(req.WorkspacePath, "a.txt"), []byte("done-a\n"), 0o644)
+				} else {
+					n := implCountB.Add(1)
+					_ = os.WriteFile(filepath.Join(req.WorkspacePath, "b.txt"), []byte(time.Now().String()+"\n"), 0o644)
+					if n == 2 {
+						_ = os.WriteFile(filepath.Join(req.WorkspacePath, "extra.ok"), []byte("ok\n"), 0o644)
+					}
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":       "pass",
+					"summary":       "已完成实现",
+					"changed_files": []string{"b.txt"},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-impl",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+
+			case "submit_review_result":
+				reviewCountB.Add(1)
+				if !strings.Contains(req.Prompt, "确定性机器自检") || !strings.Contains(req.Prompt, "TS 类型检查") || !strings.Contains(req.Prompt, "单元测试") {
+					t.Errorf("expected aggregated multi-check report inside codex-review prompt, got: %s", req.Prompt)
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":        "pass",
+					"review_summary": "双检查与代码变更核验通过",
+					"ac_coverage":    []map[string]any{},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-rev",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	// Scenario 1: Project A runs clarify -> confirm -> plan -> confirm -> implement immediately publishes receipt (1 step only).
+	createdA, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       projA.ID,
+		Title:           "项目 A 单步实现",
+		BusinessSymptom: "项目 A 无需额外检查",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: createdA.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: createdA.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	confA, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: createdA.Run.ID, NodeKey: "plan"})
+	if err != nil || confA.Attempt == nil || confA.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("project A implement failed: res=%+v err=%v", confA, err)
+	}
+	receiptsA, _ := store.ListDeliveryReceiptsByTask(ctx, createdA.Task.ID)
+	if len(receiptsA) != 1 || implCountA.Load() != 1 {
+		t.Fatalf("expected 1 receipt for project A, receipts=%d impl=%d", len(receiptsA), implCountA.Load())
+	}
+
+	// Scenario 2: Project B runs same 4-stage flow -> clarify -> confirm -> plan -> confirm -> implement -> tsc-check (pass) -> go-test (FAIL).
+	createdB, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       projB.ID,
+		Title:           "项目 B 多步实现与门禁",
+		BusinessSymptom: "验证分层 SOP 顺序与局部重查",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: createdB.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: createdB.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	confB, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: createdB.Run.ID, NodeKey: "plan"})
+	if err != nil {
+		t.Fatalf("expected blocked stage to return gracefully, got err=%v", err)
+	}
+	if confB.Attempt == nil || confB.Attempt.EffectiveStepKey() != "go-test" || confB.Attempt.Status != domain.NodeStatusFailed {
+		t.Fatalf("expected stop on failed go-test step, got %+v", confB.Attempt)
+	}
+	if reviewCountB.Load() != 0 {
+		t.Fatalf("codex-review must NOT run when go-test failed")
+	}
+	receiptsB0, _ := store.ListDeliveryReceiptsByTask(ctx, createdB.Task.ID)
+	if len(receiptsB0) != 0 {
+		t.Fatalf("expected zero receipts when blocked on go-test, got %d", len(receiptsB0))
+	}
+
+	// Check L1 + L2 progress while blocked on go-test.
+	runB, _ := store.GetRun(ctx, createdB.Run.ID)
+	taskB, _ := store.GetTask(ctx, createdB.Task.ID)
+	actsB, _ := store.ListNodeActivations(ctx, runB.ID)
+	attsB, _ := store.ListNodeAttempts(ctx, runB.ID)
+	progBlocked := engine.BuildRunProgress(ctx, taskB, runB, actsB, attsB, nil, nil)
+	if progBlocked.ActiveStageKey != domain.StageImplement || progBlocked.ActiveStepKey != "go-test" {
+		t.Fatalf("expected active stage=implement step=go-test, got stage=%s step=%s", progBlocked.ActiveStageKey, progBlocked.ActiveStepKey)
+	}
+	implProgIdx := 2
+	if progBlocked.Stages[implProgIdx].Key != domain.StageImplement || progBlocked.Stages[implProgIdx].Status != domain.NodeStatusBlocked || progBlocked.Stages[implProgIdx].Round != 1 {
+		t.Fatalf("expected implement stage blocked round 1, got %+v", progBlocked.Stages[implProgIdx])
+	}
+
+	// Scenario 3: Fix go-test condition in worktree and RetryStageStep(go-test, cascade=true)
+	// MUST NOT re-run implement or tsc-check, MUST stay in StageActivation Round 1, MUST run go-test -> codex-review -> single Receipt!
+	if err := os.WriteFile(filepath.Join(runB.WorkspacePath, "go_test.ok"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revAtt, err := engine.RetryStageStep(ctx, workflow.RetryStageStepInput{
+		RunID:    runB.ID,
+		StageKey: domain.StageImplement,
+		StepKey:  "go-test",
+		Cascade:  true,
+	})
+	if err != nil || revAtt.EffectiveStepKey() != "codex-review" || revAtt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected cascade retry from go-test to finish codex-review: att=%+v err=%v", revAtt, err)
+	}
+	if implCountB.Load() != 1 {
+		t.Fatalf("implement agent MUST NOT re-run on go-test retry (count=%d)", implCountB.Load())
+	}
+	if reviewCountB.Load() != 1 {
+		t.Fatalf("expected codex-review to run once, got %d", reviewCountB.Load())
+	}
+	actsAfterRetry, _ := store.ListNodeActivations(ctx, runB.ID)
+	implActs := 0
+	for _, a := range actsAfterRetry {
+		if a.EffectiveStageKey() == domain.StageImplement {
+			implActs++
+			if a.Round != 1 {
+				t.Fatalf("expected retry step to remain inside implement activation round 1, got %+v", a)
+			}
+		}
+	}
+	if implActs != 1 {
+		t.Fatalf("expected 1 implement activation, got %+v", actsAfterRetry)
+	}
+	receiptsB1, _ := store.ListDeliveryReceiptsByTask(ctx, createdB.Task.ID)
+	if len(receiptsB1) != 1 || receiptsB1[0].Stale || !receiptsB1[0].CheckerPassed {
+		t.Fatalf("expected 1 fresh passed receipt, got %+v", receiptsB1)
+	}
+	var checkerRep domain.CheckerReport
+	if err := json.Unmarshal([]byte(receiptsB1[0].CheckerResultsJSON), &checkerRep); err != nil || len(checkerRep.CommandResults) != 2 {
+		t.Fatalf("expected receipt CheckerResultsJSON to aggregate 2 check steps, got %+v err=%v", checkerRep.CommandResults, err)
+	}
+
+	// Scenario 4: Single-step retry with cascade=false on "implement" marks downstream steps stale
+	// and does NOT run them or publish a premature receipt!
+	singleAtt, err := engine.RetryStageStep(ctx, workflow.RetryStageStepInput{
+		RunID:    runB.ID,
+		StageKey: domain.StageImplement,
+		StepKey:  "implement",
+		Cascade:  false,
+	})
+	if err != nil || singleAtt.Status != domain.NodeStatusSucceeded || implCountB.Load() != 2 {
+		t.Fatalf("expected non-cascading implement step retry to succeed once: att=%+v count=%d err=%v", singleAtt, implCountB.Load(), err)
+	}
+	receiptsAfterSingle, _ := store.ListDeliveryReceiptsByTask(ctx, createdB.Task.ID)
+	for _, rc := range receiptsAfterSingle {
+		if !rc.Stale {
+			t.Fatalf("expected prior receipt to become stale and NO premature receipt created on single-step implement retry")
+		}
+	}
+	runBAfterSingle, _ := store.GetRun(ctx, runB.ID)
+	attsAfterSingle, _ := store.ListNodeAttempts(ctx, runB.ID)
+	actsAfterSingle, _ := store.ListNodeActivations(ctx, runB.ID)
+	progAfterSingle := engine.BuildRunProgress(ctx, taskB, runBAfterSingle, actsAfterSingle, attsAfterSingle, nil, receiptsAfterSingle)
+	if !progAfterSingle.Stages[implProgIdx].Steps[1].Stale || !progAfterSingle.Stages[implProgIdx].Steps[3].Stale {
+		t.Fatalf("expected downstream steps marked stale in BuildRunProgress after non-cascading implement retry: %+v", progAfterSingle.Stages[implProgIdx].Steps)
+	}
+
+	// Complete verification steps so we have a fresh receipt for acceptance reject test.
+	_, err = engine.RetryStageStep(ctx, workflow.RetryStageStepInput{
+		RunID:    runB.ID,
+		StageKey: domain.StageImplement,
+		StepKey:  "tsc-check",
+		Cascade:  true,
+	})
+	if err != nil {
+		t.Fatalf("complete cascade verification failed: %v", err)
+	}
+	receiptsFresh, _ := store.ListDeliveryReceiptsByTask(ctx, createdB.Task.ID)
+	if len(receiptsFresh) == 0 || receiptsFresh[0].Stale {
+		t.Fatalf("expected fresh receipt before acceptance reject, got %+v", receiptsFresh)
+	}
+
+	// Scenario 5: Acceptance reject opens Round 2 StageActivation, marks Round 1 receipt stale,
+	// AND picks up newly updated Project B StageSOP in Round 2 while keeping Round 1 SOPSnapshot untouched!
+	_, err = engine.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{
+		TaskID:            createdB.Task.ID,
+		DeliveryReceiptID: receiptsFresh[0].ID,
+		Outcome:           domain.AcceptanceOutcomeRejected,
+		Reason:            "补充 Round 2 校验",
+		TargetReworkNode:  "implement",
+	})
+	if err != nil {
+		t.Fatalf("acceptance reject failed: %v", err)
+	}
+	updatedSOPB := domain.StageSOP{
+		ID:        domain.ProjectStageSOPID(projB.ID, domain.StageImplement),
+		ProjectID: projB.ID,
+		StageKey:  domain.StageImplement,
+		Name:      "ProjectB Round2 新版 SOP",
+		Steps: []domain.StepSpec{
+			{Key: "implement", Name: "编码实现", Kind: domain.StepKindAgent, ModelAlias: "implementer", GateTool: "submit_implement_result"},
+			{Key: "extra-lint", Name: "新增Lint检查", Kind: domain.StepKindCheck, Commands: []string{"test -f extra.ok"}},
+		},
+		CreatedAt: now,
+		UpdatedAt: time.Now().UTC(),
+	}
+	if err := store.UpsertStageSOP(ctx, updatedSOPB); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 2 implement
+	_ = os.WriteFile(filepath.Join(runB.WorkspacePath, "extra.ok"), []byte("ok\n"), 0o644)
+	r2Att, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: runB.ID})
+	if err != nil || r2Att.EffectiveStepKey() != "extra-lint" || r2Att.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected Round 2 to run newly updated SOP step extra-lint: att=%+v err=%v", r2Att, err)
+	}
+	actsFinal, _ := store.ListNodeActivations(ctx, runB.ID)
+	var implActsFinal []domain.NodeActivation
+	for _, a := range actsFinal {
+		if a.EffectiveStageKey() == domain.StageImplement {
+			implActsFinal = append(implActsFinal, a)
+		}
+	}
+	if len(implActsFinal) != 2 || implActsFinal[0].Round != 1 || implActsFinal[1].Round != 2 {
+		t.Fatalf("expected Round 1 and Round 2 implement activations, got %+v", implActsFinal)
+	}
+	if len(implActsFinal[0].SOPSnapshot.Steps) != 4 || len(implActsFinal[1].SOPSnapshot.Steps) != 2 || implActsFinal[1].SOPSnapshot.Steps[1].Key != "extra-lint" {
+		t.Fatalf("expected Round 1 SOPSnapshot preserved (4 steps) and Round 2 frozen with new SOP (2 steps): r1=%+v r2=%+v", implActsFinal[0].SOPSnapshot, implActsFinal[1].SOPSnapshot)
+	}
+}
+
+func TestPlanStageWithHeterogeneousReviewAndNoPrematureReceipt(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	repoDir := initTempGitRepo(t)
+	proj := domain.Project{
+		ID:                "proj-plan-rev",
+		Name:              "PlanReviewProj",
+		RepoPath:          repoDir,
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		DefaultModelAlias: "strong",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure multi-step L2 StageSOP on `plan`: [plan -> plan-review].
+	planSOP := domain.StageSOP{
+		ID:        domain.ProjectStageSOPID(proj.ID, domain.StagePlan),
+		ProjectID: proj.ID,
+		StageKey:  domain.StagePlan,
+		Name:      "双模型方案评审 SOP",
+		Steps: []domain.StepSpec{
+			{Key: "plan", Name: "编写技术方案", Kind: domain.StepKindAgent, ModelAlias: "strong", GateTool: "submit_plan_result"},
+			{Key: "plan-review", Name: "方案架构评审", Kind: domain.StepKindReview, ModelAlias: "reviewer", GateTool: "submit_review_result"},
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := domain.ValidateAndNormalizeStageSOP(&planSOP); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertStageSOP(ctx, planSOP); err != nil {
+		t.Fatal(err)
+	}
+
+	var planReviewCount atomic.Int32
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			switch req.GateTool {
+			case "submit_clarify_result":
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":        "pass",
+					"draft_markdown": "### 需求\n完成需求澄清",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-clarify",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			case "submit_plan_result":
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":         "need_human",
+					"assistant_reply": "方案草案已生成",
+					"plan_markdown":   "### 方案概述\n支持分层 SOP 执行引擎",
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-plan",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "need_human", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			case "submit_review_result":
+				n := planReviewCount.Add(1)
+				if n == 1 {
+					payload, _ := json.Marshal(map[string]any{
+						"verdict":         "rework",
+						"review_summary":  "方案缺少回滚策略说明",
+						"blocking_issues": []string{"补充回滚方案"},
+						"ac_coverage":     []map[string]any{},
+					})
+					return runtime.ExecuteResult{
+						SessionID: "sess-prev",
+						GateSubmission: &runtime.GateSubmission{
+							ToolName: req.GateTool, Verdict: "rework", Payload: payload, SubmittedAt: time.Now().UTC(),
+						},
+					}, nil
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":        "pass",
+					"review_summary": "方案评审通过",
+					"ac_coverage":    []map[string]any{},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-prev",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			case "submit_implement_result":
+				_ = os.WriteFile(filepath.Join(req.WorkspacePath, "impl.txt"), []byte("ok\n"), 0o644)
+				payload, _ := json.Marshal(map[string]any{
+					"verdict":       "pass",
+					"summary":       "编码完成",
+					"changed_files": []string{"impl.txt"},
+				})
+				return runtime.ExecuteResult{
+					SessionID: "sess-impl",
+					GateSubmission: &runtime.GateSubmission{
+						ToolName: req.GateTool, Verdict: "pass", Payload: payload, SubmittedAt: time.Now().UTC(),
+					},
+				}, nil
+			}
+			return (&runtime.MockExecutor{}).Execute(ctx, req)
+		},
+	}
+
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		Title:           "验证方案阶段评审不会误发交付回执",
+		BusinessSymptom: "plan stage review must pause in waiting_human without delivery receipt",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 0. Run clarify -> confirm clarify -> enter plan.
+	if _, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "clarify"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First run blocks on plan-review verdict="rework".
+	att1, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || att1.EffectiveStepKey() != "plan-review" || att1.Status != domain.NodeStatusFailed {
+		t.Fatalf("expected block on plan-review rework: att=%+v err=%v", att1, err)
+	}
+	gates0, _ := store.ListHumanGatesByRun(ctx, created.Run.ID)
+	for _, g := range gates0 {
+		if g.NodeKey == "plan" || g.Status == domain.HumanGatePending {
+			t.Fatalf("expected no plan or pending HumanGate while plan-review rejected, got %+v", gates0)
+		}
+	}
+	// R1 Guard: ConfirmStage("plan") MUST reject while configured plan-review step failed!
+	if _, blockConfirmErr := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: created.Run.ID, NodeKey: "plan"}); !errors.Is(blockConfirmErr, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected ConfirmStage(plan) to reject failed plan-review with ErrInvalidAdvance, got %v", blockConfirmErr)
+	}
+
+	// 2. Cascade retry from "plan" -> plan-review passes -> pauses in waiting_human with HumanGate and ZERO premature receipts!
+	att2, err := engine.RetryStageStep(ctx, workflow.RetryStageStepInput{
+		RunID:          created.Run.ID,
+		StageKey:       domain.StagePlan,
+		StepKey:        "plan",
+		Cascade:        true,
+		PromptOverride: "已补充回滚策略",
+	})
+	if err != nil || att2.EffectiveStepKey() != "plan-review" || att2.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("expected plan cascade retry to pass plan-review: att=%+v err=%v", att2, err)
+	}
+	receiptsAfterPlan, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if len(receiptsAfterPlan) != 0 {
+		t.Fatalf("BUG REGRESSION: plan-review pass must NEVER publish premature DeliveryReceipt! got %+v", receiptsAfterPlan)
+	}
+	gates1, _ := store.ListHumanGatesByRun(ctx, created.Run.ID)
+	var pendingPlanGates []domain.HumanGate
+	for _, g := range gates1 {
+		if g.Status == domain.HumanGatePending || g.NodeKey == "plan" {
+			pendingPlanGates = append(pendingPlanGates, g)
+		}
+	}
+	if len(pendingPlanGates) != 1 || pendingPlanGates[0].Status != domain.HumanGatePending || pendingPlanGates[0].NodeKey != "plan" {
+		t.Fatalf("expected 1 pending HumanGate on plan stage, got %+v (all=%+v)", pendingPlanGates, gates1)
+	}
+
+	// 3. Confirming plan approves draft and proceeds cleanly to implement -> publishes 1 DeliveryReceipt!
+	confirmRes, err := engine.ConfirmStage(ctx, workflow.ConfirmStageInput{
+		RunID:   created.Run.ID,
+		NodeKey: "plan",
+	})
+	if err != nil || confirmRes.Attempt == nil || confirmRes.Attempt.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("confirm plan into implement failed: res=%+v err=%v", confirmRes, err)
+	}
+	receiptsFinal, _ := store.ListDeliveryReceiptsByTask(ctx, created.Task.ID)
+	if len(receiptsFinal) != 1 {
+		t.Fatalf("expected 1 DeliveryReceipt after implement completes, got %d", len(receiptsFinal))
+	}
+}
+
+func TestReplyStageClearsResumeSessionWhenAliasModelChanges(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := pgtest.Open(t)
+
+	now := time.Now().UTC()
+	proj := domain.Project{
+		ID:                "proj-reply-model-switch",
+		Name:              "ReplyModelSwitchProj",
+		RepoPath:          initTempGitRepo(t),
+		DefaultWorkflowID: domain.TemplateIDStandardDelivery,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls []runtime.ExecuteRequest
+	mockExec := &runtime.MockExecutor{
+		Handler: func(_ context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+			calls = append(calls, req)
+			payload, _ := json.Marshal(map[string]any{
+				"verdict":         "need_human",
+				"assistant_reply": "已收到，草案更新如下",
+				"draft_markdown":  "### 核心目标\n测试模型切换后不复用旧会话",
+			})
+			return runtime.ExecuteResult{
+				SessionID: "sess-" + req.Model.Model,
+				GateSubmission: &runtime.GateSubmission{
+					ToolName: req.GateTool, Verdict: "need_human", Payload: payload, SubmittedAt: time.Now().UTC(),
+				},
+			}, nil
+		},
+	}
+
+	aliases := runtime.DefaultAliasConfig()
+	engine := workflow.NewEngine(store, mockExec, knowledge.NewService(store), aliases, nil)
+
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
+		ProjectID:       proj.ID,
+		Title:           "验证切换全局别名模型后不复用旧 CLI 会话",
+		BusinessSymptom: "clarify reply after alias model edit must open fresh CLI session",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: fast -> codebuddy / glm-5.3-flash
+	att1, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID})
+	if err != nil || att1.ResolvedModel != "glm-5.3-flash" {
+		t.Fatalf("turn 1 unexpected: att=%+v err=%v", att1, err)
+	}
+
+	// Turn 2: same model -> MUST resume prior SessionID
+	if _, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:   created.Run.ID,
+		NodeKey: "clarify",
+		Message: "补充第一条细节",
+	}); err != nil {
+		t.Fatalf("turn 2 reply failed: %v", err)
+	}
+	if calls[1].ResumeSession != "sess-glm-5.3-flash" {
+		t.Fatalf("expected same-model reply to resume sess-glm-5.3-flash, got %q", calls[1].ResumeSession)
+	}
+
+	// Update global alias `fast` from glm-5.3-flash -> hy4flash-free
+	updated := aliases.Clone()
+	updated.Aliases["fast"] = domain.ModelSpec{
+		Provider:       "codebuddy",
+		Model:          "hy4flash-free",
+		PermissionMode: "acceptEdits",
+	}
+	engine.UpdateAliases(updated)
+
+	// Turn 3: fast now resolves to hy4flash-free -> MUST NOT pass old glm-5.3-flash SessionID!
+	att3, err := engine.ReplyStage(ctx, workflow.ReplyStageInput{
+		RunID:   created.Run.ID,
+		NodeKey: "clarify",
+		Message: "切换模型后补充第二条细节",
+	})
+	if err != nil {
+		t.Fatalf("turn 3 reply failed: %v", err)
+	}
+	if att3.ResolvedModel != "hy4flash-free" || calls[2].Model.Model != "hy4flash-free" {
+		t.Fatalf("expected resolved model hy4flash-free, got attempt=%q req=%q", att3.ResolvedModel, calls[2].Model.Model)
+	}
+	if calls[2].ResumeSession != "" {
+		t.Fatalf("expected model change to clear ResumeSession, got %q", calls[2].ResumeSession)
+	}
+	if !strings.Contains(calls[2].Prompt, "补充第一条细节") {
+		t.Fatalf("expected fresh session prompt to carry conversation context, got: %s", calls[2].Prompt)
+	}
+}
+
+func TestRetryFailedCheckWithLatestCommands(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	project := seedProjectSubSOPs(t, ctx, store, initTempGitRepo(t))
+	sop, err := store.GetStageSOPByKey(ctx, project.ID, domain.StageImplement, "backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sop.Steps = []domain.StepSpec{
+		sop.Steps[0],
+		{Key: "check", Name: "构建检查", Kind: domain.StepKindCheck, Commands: []string{"false"}},
+	}
+	if err := store.UpsertStageSOP(ctx, sop); err != nil {
+		t.Fatal(err)
+	}
+	engine := workflow.NewEngine(store, &runtime.MockExecutor{}, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	engine.WorktreeRoot = t.TempDir()
+	created, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: project.ID, Title: "更新构建命令", BusinessSymptom: "构建脚本更新"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveClarifyAndPlan(t, ctx, engine, created.Run.ID, &domain.ExecutionPlan{
+		Version: 1,
+		Nodes:   []domain.PlanNodeSpec{{ID: "api", Title: "接口实现", SOPKey: "backend"}},
+	})
+	activations, err := store.ListNodeActivations(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activation domain.NodeActivation
+	for _, candidate := range activations {
+		if candidate.EffectiveStageKey() == domain.StageImplement {
+			activation = candidate
+		}
+	}
+	node, err := store.GetStagePlanNodeByKey(ctx, activation.ID, "api")
+	if err != nil || node.Status != domain.PlanNodeStatusFailed {
+		t.Fatalf("expected failed work package: %+v %v", node, err)
+	}
+	attempts, err := store.ListNodeAttempts(ctx, created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldCheck domain.NodeAttempt
+	for _, attempt := range attempts {
+		if attempt.PlanNodeID == node.ID && attempt.EffectiveStepKey() == "check" {
+			oldCheck = attempt
+		}
+	}
+	if oldCheck.Status != domain.NodeStatusFailed {
+		t.Fatalf("expected initial failed check: %+v", oldCheck)
+	}
+	sop.Steps[1].Commands = []string{"echo latest-command"}
+	if err := store.UpsertStageSOP(ctx, sop); err != nil {
+		t.Fatal(err)
+	}
+	input := workflow.RetryStageStepInput{
+		RunID: created.Run.ID, StageKey: domain.StageImplement, PlanNodeKey: "api",
+		StepKey: "check", LatestCheckCommands: []string{"echo stale-command"},
+	}
+	for _, commands := range [][]string{input.LatestCheckCommands, {}} {
+		input.LatestCheckCommands = commands
+		if _, err := engine.RetryStageStep(ctx, input); !errors.Is(err, workflow.ErrInvalidAdvance) {
+			t.Fatalf("expected unconfirmed commands rejected: %v", err)
+		}
+		unchanged, _ := store.GetStagePlanNodeByKey(ctx, activation.ID, "api")
+		currentAttempts, _ := store.ListNodeAttempts(ctx, created.Run.ID)
+		if unchanged.Status != domain.PlanNodeStatusFailed || len(currentAttempts) != len(attempts) {
+			t.Fatal("rejected command selection mutated the work package or attempts")
+		}
+	}
+	input.StepKey = "implement"
+	input.LatestCheckCommands = slices.Clone(sop.Steps[1].Commands)
+	if _, err := engine.RetryStageStep(ctx, input); !errors.Is(err, workflow.ErrInvalidAdvance) {
+		t.Fatalf("expected command override for agent step to be rejected: %v", err)
+	}
+	input.StepKey = "check"
+	input.LatestCheckCommands = slices.Clone(sop.Steps[1].Commands)
+	check, err := engine.RetryStageStep(ctx, input)
+	if err != nil || check.Status != domain.NodeStatusSucceeded {
+		t.Fatalf("latest-command retry failed: %+v %v", check, err)
+	}
+	var artifacts struct {
+		CheckerReport domain.CheckerReport `json:"checkerReport"`
+	}
+	if err := json.Unmarshal([]byte(check.ArtifactsJSON), &artifacts); err != nil {
+		t.Fatal(err)
+	}
+	if len(artifacts.CheckerReport.CommandResults) != 1 || artifacts.CheckerReport.CommandResults[0].Command != "echo latest-command" {
+		t.Fatalf("attempt must record commands actually executed: %+v", artifacts.CheckerReport)
+	}
+	frozen, err := store.GetNodeActivation(ctx, activation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commands := frozen.SubSOPSnapshots["backend"].Steps[1].Commands; !slices.Equal(commands, []string{"false"}) {
+		t.Fatalf("frozen SOP changed: %v", commands)
+	}
+	oldAfter, err := store.GetNodeAttempt(ctx, oldCheck.ID)
+	if err != nil || oldAfter.ArtifactsJSON != oldCheck.ArtifactsJSON {
+		t.Fatalf("historical check report changed: %v", err)
 	}
 }
