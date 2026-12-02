@@ -2,6 +2,9 @@ package adapter
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
@@ -34,4 +37,17 @@ type ExternalDoc struct {
 type DocSourceAdapter interface {
 	Name() string
 	FetchDoc(ctx context.Context, urlOrPath string) (ExternalDoc, error)
+}
+
+// DecodeTrackerResponse limits issue and comment responses before decoding them.
+func DecodeTrackerResponse(body io.Reader, out any) error {
+	const limit = 8 << 20
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > limit {
+		return errors.New("tracker response exceeds 8 MiB")
+	}
+	return json.Unmarshal(data, out)
 }

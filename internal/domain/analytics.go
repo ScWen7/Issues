@@ -168,6 +168,17 @@ type AnalyticsChatTrace struct {
 }
 
 type AnalyticsDeliveryStats struct {
+	AvgTimeToReadyForAcceptMS int64                  `json:"avgTimeToReadyForAcceptMs,omitempty"`
+	P50TimeToReadyForAcceptMS int64                  `json:"p50TimeToReadyForAcceptMs,omitempty"`
+	P95TimeToReadyForAcceptMS int64                  `json:"p95TimeToReadyForAcceptMs,omitempty"`
+	AvgAcceptanceWaitMS       int64                  `json:"avgAcceptanceWaitMs,omitempty"`
+	P50AcceptanceWaitMS       int64                  `json:"p50AcceptanceWaitMs,omitempty"`
+	P95AcceptanceWaitMS       int64                  `json:"p95AcceptanceWaitMs,omitempty"`
+	BreakpointBreakdown       map[BreakpointKind]int `json:"breakpointBreakdown,omitempty"`
+	BreakpointCount           int                    `json:"breakpointCount,omitempty"`
+	WaiverCount               int                    `json:"waiverCount,omitempty"`
+	TakeoverCount             int                    `json:"takeoverCount,omitempty"`
+
 	TotalTasks          int                     `json:"totalTasks"`
 	TasksWithRuns       int                     `json:"tasksWithRuns"`
 	TasksWithReceipts   int                     `json:"tasksWithReceipts"`
@@ -191,6 +202,9 @@ type AnalyticsDeliveryStats struct {
 }
 
 type AnalyticsDeliveryItem struct {
+	TimeToReadyForAcceptMS int64 `json:"timeToReadyForAcceptMs,omitempty"`
+	AcceptanceWaitMS       int64 `json:"acceptanceWaitMs,omitempty"`
+
 	TaskID              string     `json:"taskId"`
 	Title               string     `json:"title"`
 	Status              string     `json:"status"`

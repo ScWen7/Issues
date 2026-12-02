@@ -19,7 +19,18 @@ var database = sync.OnceValues(func() (*pgxpool.Pool, error) {
 	if dsn == "" {
 		dsn = "postgres://localhost:5432/agentplatform_test?sslmode=disable"
 	}
-	return postgres.ConnectDatabase(context.Background(), dsn)
+	ctx := context.Background()
+	db, err := postgres.ConnectDatabase(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	// Test packages run in separate processes. Serialize only the database-wide
+	// extension installation, using the same lock as production migration.
+	if _, err := db.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('agentplatform schema'));"+postgres.TestDatabaseExtension); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 })
 
 func Open(t testing.TB) *postgres.Store {
@@ -48,10 +59,14 @@ func Open(t testing.TB) *postgres.Store {
 	q.Set("search_path", schema+",public")
 	q.Set("pool_max_conns", "4")
 	target.RawQuery = q.Encode()
-	store, err := postgres.Open(ctx, target.String())
+	pool, err := pgxpool.New(ctx, target.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { store.Close() })
+	t.Cleanup(pool.Close)
+	store, err := postgres.OpenTestSchema(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return store
 }

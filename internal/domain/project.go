@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"time"
+)
 
 // ModelSpec defines the concrete CLI provider and model selected by an alias or node.
 type ModelSpec struct {
@@ -32,13 +36,36 @@ type Project struct {
 	DefaultWorkflowID    string               `json:"defaultWorkflowId"`
 	DefaultModelAlias    string               `json:"defaultModelAlias"`
 	ModelAliases         map[string]ModelSpec `json:"modelAliases,omitempty"`
-	CheckerProfileRef    string               `json:"checkerProfileRef,omitempty"`
 	KnowledgeDir         string               `json:"knowledgeDir,omitempty"`
 	PreviewURLTemplate   string               `json:"previewUrlTemplate,omitempty"`
 	ImplementMaxParallel int                  `json:"implementMaxParallel,omitempty"`
 	DefaultStageOwners   map[StageKey]string  `json:"defaultStageOwners,omitempty"`
 	CreatedAt            time.Time            `json:"createdAt"`
 	UpdatedAt            time.Time            `json:"updatedAt"`
+}
+
+// WithRunnerPaths returns a project with its mapped repository paths on the runner.
+func (p Project) WithRunnerPaths(repoPaths map[string]string) Project {
+	p.Repos = slices.Clone(p.Repos)
+	if len(p.Repos) == 0 {
+		p.RepoPath = cmp.Or(repoPaths[p.ID], repoPaths[p.ID+":default"], repoPaths[p.ID+":primary"],
+			repoPaths["default"], repoPaths["primary"], p.RepoPath)
+		return p
+	}
+	primary := p.PrimaryRepoName()
+	for i, r := range p.Repos {
+		path := cmp.Or(repoPaths[p.ID+":"+r.Name], repoPaths[r.Name])
+		if len(p.Repos) == 1 {
+			path = cmp.Or(path, repoPaths[p.ID])
+		}
+		if path != "" {
+			p.Repos[i].Path = path
+			if r.Name == primary {
+				p.RepoPath = path
+			}
+		}
+	}
+	return p
 }
 
 // EffectiveImplementMaxParallel returns the bounded concurrency limit for cross-repo

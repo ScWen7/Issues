@@ -36,6 +36,7 @@ type DecisionRecord struct {
 	Prompt     string    `json:"prompt"`
 	Answer     string    `json:"answer"`
 	DecidedAt  time.Time `json:"decidedAt"`
+	DecidedBy  string    `json:"decidedBy,omitempty"`
 }
 
 // WorkAgreement captures the frozen product goals, user stories, scope boundaries,
@@ -52,6 +53,7 @@ type WorkAgreement struct {
 	UpstreamSamples []string              `json:"upstreamSamples,omitempty"`
 	Decisions       []DecisionRecord      `json:"decisions,omitempty"`
 	UpdatedAt       time.Time             `json:"updatedAt"`
+	UpdatedBy       string                `json:"updatedBy,omitempty"`
 }
 
 // ExternalRef optionally links a native Task to an external tracker or document source.
@@ -65,22 +67,23 @@ type ExternalRef struct {
 
 // Task is the single business home for a unit of engineering work.
 type Task struct {
-	ID                string              `json:"id"`
-	ProjectID         string              `json:"projectId"`
-	Title             string              `json:"title"`
-	BusinessSymptom   string              `json:"businessSymptom"`
-	AgreementVersion  int                 `json:"agreementVersion"`
-	Agreement         WorkAgreement       `json:"agreement"`
-	Status            TaskStatus          `json:"status"`
-	CreatedBy         string              `json:"createdBy"`
-	CurrentAssigneeID string              `json:"currentAssigneeId"`
-	StageOwners       map[StageKey]string `json:"stageOwners"`
-	HandoffNote       string              `json:"handoffNote"`
-	ExternalRef       *ExternalRef        `json:"externalRef,omitempty"`
-	CreatedAt         time.Time           `json:"createdAt"`
-	ReadyForAcceptAt  *time.Time          `json:"readyForAcceptAt,omitempty"`
-	AcceptedAt        *time.Time          `json:"acceptedAt,omitempty"`
-	UpdatedAt         time.Time           `json:"updatedAt"`
+	ID                    string              `json:"id"`
+	ProjectID             string              `json:"projectId"`
+	Title                 string              `json:"title"`
+	BusinessSymptom       string              `json:"businessSymptom"`
+	AgreementVersion      int                 `json:"agreementVersion"`
+	Agreement             WorkAgreement       `json:"agreement"`
+	Status                TaskStatus          `json:"status"`
+	CreatedBy             string              `json:"createdBy"`
+	CurrentAssigneeID     string              `json:"currentAssigneeId"`
+	StageOwners           map[StageKey]string `json:"stageOwners"`
+	HandoffNote           string              `json:"handoffNote"`
+	ExternalRef           *ExternalRef        `json:"externalRef,omitempty"`
+	CreatedAt             time.Time           `json:"createdAt"`
+	FirstReadyForAcceptAt *time.Time          `json:"firstReadyForAcceptAt,omitempty"`
+	ReadyForAcceptAt      *time.Time          `json:"readyForAcceptAt,omitempty"`
+	AcceptedAt            *time.Time          `json:"acceptedAt,omitempty"`
+	UpdatedAt             time.Time           `json:"updatedAt"`
 }
 
 // BreakpointKind classifies lightweight friction/waiting/rework telemetry on a Task.

@@ -41,6 +41,7 @@ type HumanGate struct {
 	ResolvesAgreement bool               `json:"resolvesAgreement"`
 	CreatedAt         time.Time          `json:"createdAt"`
 	ResolvedAt        *time.Time         `json:"resolvedAt,omitempty"`
+	ResolvedBy        string             `json:"resolvedBy,omitempty"`
 }
 
 // ACVerificationStatus tracks whether each AC has fresh verification evidence.
@@ -241,15 +242,19 @@ func (r DeliveryReceipt) CanAcceptWithConfirmations(task Task, currentHeadCommit
 	if !r.CheckerPassed {
 		return false, "确定性机器自检未通过，不允许直接验收通过"
 	}
+	unconfirmed := map[string]bool{}
+	for _, ac := range task.Agreement.ACs {
+		unconfirmed[ac.ID] = !ac.Confirmed
+	}
 	covered := make(map[string]ACVerificationItem, len(r.ACCoverage))
 	for _, item := range r.ACCoverage {
 		covered[item.ACID] = item
-		if item.Status != ACStatusVerified && !(item.Status == ACStatusPendingVerification && confirmedACIDs[item.ACID]) {
+		if !unconfirmed[item.ACID] && item.Status != ACStatusVerified && !(item.Status == ACStatusPendingVerification && confirmedACIDs[item.ACID]) {
 			return false, fmt.Sprintf("AC %s 当前状态为 %s，需补齐最新验证证据后才允许验收通过", item.ACID, item.Status)
 		}
 	}
 	for _, ac := range task.Agreement.ACs {
-		if _, ok := covered[ac.ID]; !ok {
+		if _, ok := covered[ac.ID]; ac.Confirmed && !ok {
 			return false, fmt.Sprintf("新增或变更的 AC %s（%s）尚未验证，请补齐证据后再验收", ac.ID, ac.Text)
 		}
 	}

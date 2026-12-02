@@ -5,15 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/text/cases"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
+
+func jsonArray[T any](values []T) string {
+	if values == nil {
+		values = []T{}
+	}
+	return mustJSON(values)
+}
 
 // --- Human Gates ---
 
@@ -21,20 +28,20 @@ func (s *Store) CreateHumanGate(ctx context.Context, g domain.HumanGate) error {
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO human_gates (
 			id, task_id, run_id, node_key, attempt_id, title, summary,
-			questions_json, status, resolves_agreement, created_at, resolved_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+			questions_json, status, resolves_agreement, created_at, resolved_at, resolved_by
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
 		g.ID, g.TaskID, g.RunID, g.NodeKey, g.AttemptID, g.Title, g.Summary,
-		mustJSON(g.Questions), string(g.Status), g.ResolvesAgreement,
-		g.CreatedAt, g.ResolvedAt,
+		jsonArray(g.Questions), string(g.Status), g.ResolvesAgreement,
+		g.CreatedAt, g.ResolvedAt, g.ResolvedBy,
 	)
 	return err
 }
 
 func (s *Store) UpdateHumanGate(ctx context.Context, g domain.HumanGate) error {
 	res, err := s.db.Exec(ctx, `
-		UPDATE human_gates SET questions_json = $1, status = $2, resolved_at = $3
-		WHERE id = $4`,
-		mustJSON(g.Questions), string(g.Status), g.ResolvedAt, g.ID,
+		UPDATE human_gates SET questions_json = $1, status = $2, resolved_at = $3, resolved_by = $4
+		WHERE id = $5`,
+		jsonArray(g.Questions), string(g.Status), g.ResolvedAt, g.ResolvedBy, g.ID,
 	)
 	if err != nil {
 		return err
@@ -49,7 +56,7 @@ func (s *Store) UpdateHumanGate(ctx context.Context, g domain.HumanGate) error {
 func (s *Store) GetHumanGate(ctx context.Context, id string) (domain.HumanGate, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT id, task_id, run_id, node_key, attempt_id, title, summary,
-			questions_json, status, resolves_agreement, created_at, resolved_at
+			questions_json, status, resolves_agreement, created_at, resolved_at, resolved_by
 		FROM human_gates WHERE id = $1`, id)
 	return scanHumanGate(row)
 }
@@ -57,7 +64,7 @@ func (s *Store) GetHumanGate(ctx context.Context, id string) (domain.HumanGate, 
 func (s *Store) ListHumanGatesByRun(ctx context.Context, runID string) ([]domain.HumanGate, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, task_id, run_id, node_key, attempt_id, title, summary,
-			questions_json, status, resolves_agreement, created_at, resolved_at
+			questions_json, status, resolves_agreement, created_at, resolved_at, resolved_by
 		FROM human_gates WHERE run_id = $1 ORDER BY created_at DESC`, runID)
 	if err != nil {
 		return nil, err
@@ -82,7 +89,7 @@ func scanHumanGate(sc scanner) (domain.HumanGate, error) {
 	var resolvedAt *time.Time
 	err := sc.Scan(
 		&g.ID, &g.TaskID, &g.RunID, &g.NodeKey, &g.AttemptID, &g.Title, &g.Summary,
-		&questionsJSON, &status, &resolvesAgreement, &createdAt, &resolvedAt,
+		&questionsJSON, &status, &resolvesAgreement, &createdAt, &resolvedAt, &g.ResolvedBy,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return g, repo.ErrNotFound
@@ -118,9 +125,9 @@ func (s *Store) CreateDeliveryReceipt(ctx context.Context, r domain.DeliveryRece
 			stale, stale_reason, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
 		r.ID, r.TaskID, r.RunID, r.AttemptID, r.AgreementVersion, r.HeadCommit,
-		r.VerifiableVersion, r.ExperienceEntry, r.ReviewSummary, mustJSON(r.ChangeScope),
-		r.CheckerResultsJSON, r.CheckerPassed, mustJSON(r.ACCoverage), mustJSON(r.SecurityChecks),
-		mustJSON(r.FoundButUntouched), mustJSON(r.ManualConfirmItems), mustJSON(waived), mustJSON(repoSnaps),
+		r.VerifiableVersion, r.ExperienceEntry, r.ReviewSummary, jsonArray(r.ChangeScope),
+		r.CheckerResultsJSON, r.CheckerPassed, jsonArray(r.ACCoverage), jsonArray(r.SecurityChecks),
+		jsonArray(r.FoundButUntouched), jsonArray(r.ManualConfirmItems), mustJSON(waived), mustJSON(repoSnaps),
 		r.Stale, r.StaleReason, r.CreatedAt,
 	)
 	return err
@@ -131,7 +138,7 @@ func (s *Store) UpdateDeliveryReceipt(ctx context.Context, r domain.DeliveryRece
 		UPDATE delivery_receipts SET
 			ac_coverage_json = $1, stale = $2, stale_reason = $3
 		WHERE id = $4`,
-		mustJSON(r.ACCoverage), r.Stale, r.StaleReason, r.ID,
+		jsonArray(r.ACCoverage), r.Stale, r.StaleReason, r.ID,
 	)
 	if err != nil {
 		return err
@@ -283,11 +290,72 @@ func (s *Store) ListAcceptanceDecisionsByTask(ctx context.Context, taskID string
 
 const knowledgeColumns = "id, project_id, tags_json, kind, title, content, evidence_anchor, confidence, ttl_days, status, negative_feedback_count, version, expires_at, created_at, updated_at, source_type, source_task_id, source_run_id, promoted_rule_asset_id, flag_reason, reviewed_at"
 
+// Clients use the promotion link to decide whether a rule draft can be created.
+// Resolve old links on read as well, including assets archived before slug reuse.
+var knowledgeReadColumns = strings.Replace(knowledgeColumns, "promoted_rule_asset_id",
+	`CASE WHEN promoted_rule_asset_id <> '' AND EXISTS (
+		SELECT 1 FROM harness_assets a WHERE a.id = promoted_rule_asset_id AND a.archived_at IS NOT NULL
+	) THEN '' ELSE promoted_rule_asset_id END AS promoted_rule_asset_id`, 1)
+
 func knowledgeValues(item domain.KnowledgeItem) []any {
-	return []any{item.ID, item.ProjectID, mustJSON(item.Tags), string(item.Kind), item.Title, item.Content, item.EvidenceAnchor, item.Confidence, item.TTLDays, string(item.Status), item.NegativeFeedbackCount, item.Version, item.ExpiresAt, item.CreatedAt, item.UpdatedAt, item.SourceType, item.SourceTaskID, item.SourceRunID, item.PromotedRuleAssetID, item.FlagReason, item.ReviewedAt}
+	return []any{item.ID, item.ProjectID, jsonArray(item.Tags), string(item.Kind), item.Title, item.Content, item.EvidenceAnchor, item.Confidence, item.TTLDays, string(item.Status), item.NegativeFeedbackCount, item.Version, item.ExpiresAt, item.CreatedAt, item.UpdatedAt, item.SourceType, item.SourceTaskID, item.SourceRunID, item.PromotedRuleAssetID, item.FlagReason, item.ReviewedAt}
 }
 
+type existingKnowledgeItem struct {
+	item domain.KnowledgeItem
+}
+
+func (e *existingKnowledgeItem) Error() string { return "同名知识已存在" }
+
+func (e *existingKnowledgeItem) ExistingKnowledgeItem() domain.KnowledgeItem { return e.item }
+
 func (s *Store) CreateKnowledgeItem(ctx context.Context, item domain.KnowledgeItem) error {
+	if item.Status != domain.KnowledgeStatusCandidate {
+		return s.insertKnowledgeItem(ctx, item)
+	}
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		normalize := func(title string) string {
+			return cases.Fold().String(strings.Join(strings.Fields(title), " "))
+		}
+		title := normalize(item.Title)
+		key := mustJSON([]string{item.ProjectID, string(item.Kind), title})
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", key); err != nil {
+			return err
+		}
+		// Compare in Go so stored titles use the same Unicode case and whitespace folding as the lock key.
+		rows, err := tx.Query(ctx, "SELECT id,title FROM knowledge_items WHERE project_id=$1 AND kind=$2 AND status IN ('candidate','active') ORDER BY updated_at DESC,id", item.ProjectID, item.Kind)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var existingID string
+		for rows.Next() {
+			var id, priorTitle string
+			if err := rows.Scan(&id, &priorTitle); err != nil {
+				return err
+			}
+			if normalize(priorTitle) == title {
+				existingID = id
+				break
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		store := &Store{db: tx}
+		if existingID != "" {
+			prior, err := store.GetKnowledgeItem(ctx, existingID)
+			if err != nil {
+				return err
+			}
+			return &existingKnowledgeItem{item: prior}
+		}
+		return store.insertKnowledgeItem(ctx, item)
+	})
+}
+
+func (s *Store) insertKnowledgeItem(ctx context.Context, item domain.KnowledgeItem) error {
 	if item.Version <= 0 {
 		item.Version = 1
 	}
@@ -315,7 +383,7 @@ func (s *Store) UpdateKnowledgeItem(ctx context.Context, item domain.KnowledgeIt
 }
 
 func (s *Store) GetKnowledgeItem(ctx context.Context, id string) (domain.KnowledgeItem, error) {
-	query := "SELECT " + knowledgeColumns + " FROM knowledge_items WHERE id = $1"
+	query := "SELECT " + knowledgeReadColumns + " FROM knowledge_items WHERE id = $1"
 	if _, inTransaction := s.db.(pgx.Tx); inTransaction {
 		query += " FOR UPDATE"
 	}
@@ -360,10 +428,20 @@ func (s *Store) ListKnowledgeItems(ctx context.Context, filter repo.KnowledgeFil
 	if len(filter.Tags) > 0 {
 		add("tags_json ?| $%d", filter.Tags)
 	}
+	query := "SELECT " + knowledgeReadColumns + " FROM knowledge_items"
 	if filter.Query != "" {
-		add("strpos(lower(title || ' ' || content || ' ' || tags_json::text), lower($%d)) > 0", filter.Query)
+		// Keep literal substring semantics for tags while giving the title/content
+		// branch the exact expression covered by idx_knowledge_items_trgm.
+		escaped := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(filter.Query)
+		args = append(args, "%"+escaped+"%")
+		pattern := fmt.Sprintf("$%d", len(args))
+		textMatch := "(title || ' ' || content) ILIKE " + pattern
+		query = "SELECT " + knowledgeReadColumns + " FROM (" +
+			"SELECT * FROM knowledge_items WHERE " + textMatch +
+			" UNION ALL SELECT * FROM knowledge_items WHERE (tags_json::text ILIKE " + pattern +
+			" OR evidence_anchor ILIKE " + pattern + ")" +
+			" AND NOT (" + textMatch + ")) matches"
 	}
-	query := "SELECT " + knowledgeColumns + " FROM knowledge_items"
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -401,7 +479,7 @@ func scanKnowledgeItem(sc scanner) (domain.KnowledgeItem, error) {
 }
 
 func (s *Store) CreateContextReceipt(ctx context.Context, cr domain.ContextReceipt) error {
-	_, err := s.db.Exec(ctx, `INSERT INTO context_receipts (id, task_id, run_id, attempt_id, node_key, injected_items_json, created_at, searched_queries_json, read_items_json, flagged_items_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, cr.ID, cr.TaskID, cr.RunID, cr.AttemptID, cr.NodeKey, mustJSON(cr.InjectedItems), cr.CreatedAt, mustJSON(cr.SearchedQueries), mustJSON(cr.ReadItems), mustJSON(cr.FlaggedItems))
+	_, err := s.db.Exec(ctx, `INSERT INTO context_receipts (id, task_id, run_id, attempt_id, node_key, injected_items_json, created_at, searched_queries_json, read_items_json, flagged_items_json) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, cr.ID, cr.TaskID, cr.RunID, cr.AttemptID, cr.NodeKey, jsonArray(cr.InjectedItems), cr.CreatedAt, jsonArray(cr.SearchedQueries), jsonArray(cr.ReadItems), jsonArray(cr.FlaggedItems))
 	return err
 }
 

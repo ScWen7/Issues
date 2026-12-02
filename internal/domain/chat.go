@@ -31,7 +31,7 @@ const (
 // the Copilot via built-in MCP so the UI renders rich, clickable action cards that survive reloads.
 type PlatformAction struct {
 	ActionID   string `json:"actionId"`
-	Status     string `json:"status"` // completed | failed | pending_confirmation
+	Status     string `json:"status"`     // completed | failed | pending_confirmation
 	EntityType string `json:"entityType"` // project | agent | workflow | task | run | knowledge
 	EntityID   string `json:"entityId,omitempty"`
 	Title      string `json:"title"`
@@ -41,7 +41,7 @@ type PlatformAction struct {
 }
 
 // ChatStep captures one structured thinking block or tool execution step inside an assistant message,
-// persisted in SQLite so page reloads preserve full execution traceability.
+// persisted with the message so page reloads preserve the execution trace.
 type ChatStep struct {
 	ID            string          `json:"id"`
 	Kind          string          `json:"kind"` // thinking | tool
@@ -57,18 +57,19 @@ type ChatStep struct {
 
 // ChatMessage stores one user or assistant message inside a ChatSession.
 type ChatMessage struct {
-	ID           string                `json:"id"`
-	SessionID    string                `json:"sessionId"`
-	Role         string                `json:"role"` // user | assistant | system
-	Content      string                `json:"content"`
-	Steps        []ChatStep            `json:"steps,omitempty"`
-	Usage        map[string]TokenUsage `json:"usage,omitempty"`
-	ModelAlias   string                `json:"modelAlias,omitempty"`
-	Provider     string                `json:"provider,omitempty"`
-	Model        string                `json:"model,omitempty"`
-	Status       ChatMessageStatus     `json:"status"`
-	ErrorMessage string                `json:"errorMessage,omitempty"`
-	DurationMS   int64                 `json:"durationMs,omitempty"`
-	Version      int                   `json:"version"`
-	CreatedAt    time.Time             `json:"createdAt"`
+	ID            string                `json:"id"`
+	SessionID     string                `json:"sessionId"`
+	Role          string                `json:"role"` // user | assistant | system
+	Content       string                `json:"content"`
+	WorkspacePath string                `json:"workspacePath,omitempty"`
+	Steps         []ChatStep            `json:"steps,omitempty"`
+	Usage         map[string]TokenUsage `json:"usage,omitempty"`
+	ModelAlias    string                `json:"modelAlias,omitempty"`
+	Provider      string                `json:"provider,omitempty"`
+	Model         string                `json:"model,omitempty"`
+	Status        ChatMessageStatus     `json:"status"`
+	ErrorMessage  string                `json:"errorMessage,omitempty"`
+	DurationMS    int64                 `json:"durationMs,omitempty"`
+	Version       int                   `json:"version"`
+	CreatedAt     time.Time             `json:"createdAt"`
 }

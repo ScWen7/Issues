@@ -37,12 +37,12 @@ func (s *Store) CreateRun(ctx context.Context, r domain.Run) error {
 		INSERT INTO runs (
 			id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, human_takeover_json, status, created_at, updated_at, completed_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+			model_overrides_json, human_takeover_json, status, created_at, updated_at, completed_at, runner_id
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
 		r.ID, r.TaskID, r.ProjectID, r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
 		string(r.WorkspaceMode), r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
 		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.CreatedAt, r.UpdatedAt,
-		r.CompletedAt,
+		r.CompletedAt, r.RunnerID,
 	)
 	return err
 }
@@ -68,11 +68,11 @@ func (s *Store) UpdateRun(ctx context.Context, r domain.Run) error {
 		UPDATE runs SET
 			workflow_template_id = $1, template_snapshot_json = $2, flow_snapshot_json = $3,
 			workspace_mode = $4, workspace_path = $5, repo_workspaces_json = $6, worktree_branch = $7, base_commit = $8, current_head_commit = $9,
-			model_overrides_json = $10, human_takeover_json = $11, status = $12, updated_at = $13, completed_at = $14
-		WHERE id = $15`,
+			model_overrides_json = $10, human_takeover_json = $11, status = $12, updated_at = $13, completed_at = $14, runner_id = $15
+		WHERE id = $16`,
 		r.WorkflowTemplateID, mustJSON(r.TemplateSnapshot), flowSnapJSON,
 		string(r.WorkspaceMode), r.WorkspacePath, mustJSON(repoWorkspaces), r.WorktreeBranch, r.BaseCommit, r.CurrentHeadCommit,
-		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.UpdatedAt, r.CompletedAt,
+		mustJSON(overrides), humanTakeoverJSON, string(r.Status), r.UpdatedAt, r.CompletedAt, r.RunnerID,
 		r.ID,
 	)
 	if err != nil {
@@ -89,7 +89,7 @@ func (s *Store) GetRun(ctx context.Context, id string) (domain.Run, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
+			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at, runner_id, last_event_seq
 		FROM runs WHERE id = $1`, id)
 	return scanRun(row)
 }
@@ -98,7 +98,7 @@ func (s *Store) ListRunsByTask(ctx context.Context, taskID string) ([]domain.Run
 	rows, err := s.db.Query(ctx, `
 		SELECT id, task_id, project_id, workflow_template_id, template_snapshot_json, flow_snapshot_json,
 			workspace_mode, workspace_path, repo_workspaces_json, worktree_branch, base_commit, current_head_commit,
-			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at
+			model_overrides_json, human_takeover_json::text, status, created_at, updated_at, completed_at, runner_id, last_event_seq
 		FROM runs WHERE task_id = $1 ORDER BY created_at DESC`, taskID)
 	if err != nil {
 		return nil, err
@@ -123,7 +123,7 @@ func scanRun(sc scanner) (domain.Run, error) {
 	err := sc.Scan(
 		&r.ID, &r.TaskID, &r.ProjectID, &r.WorkflowTemplateID, &snapJSON, &flowSnapJSON,
 		&workspaceMode, &r.WorkspacePath, &repoWorkspacesJSON, &r.WorktreeBranch, &r.BaseCommit, &r.CurrentHeadCommit,
-		&overridesJSON, &humanTakeoverJSON, &status, &createdAt, &updatedAt, &completedAt,
+		&overridesJSON, &humanTakeoverJSON, &status, &createdAt, &updatedAt, &completedAt, &r.RunnerID, &r.LastEventSeq,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, repo.ErrNotFound
@@ -249,30 +249,41 @@ func (s *Store) ListNodeActivations(ctx context.Context, runID string) ([]domain
 }
 
 func (s *Store) DeleteNodeActivation(ctx context.Context, id string) error {
-	res, err := s.db.Exec(ctx, `DELETE FROM node_activations WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	n := res.RowsAffected()
-	if n == 0 {
-		return repo.ErrNotFound
-	}
-	return nil
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "DELETE FROM stage_plan_nodes WHERE activation_id = $1", id); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, "DELETE FROM node_activations WHERE id = $1", id)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected() == 0 {
+			return repo.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteNodeAttempt(ctx context.Context, id string) error {
-	_, _ = s.db.Exec(ctx, `DELETE FROM human_gates WHERE attempt_id = $1`, id)
-	_, _ = s.db.Exec(ctx, `DELETE FROM attempt_events WHERE attempt_id = $1`, id)
-	_, _ = s.db.Exec(ctx, `DELETE FROM context_receipts WHERE attempt_id = $1`, id)
-	res, err := s.db.Exec(ctx, `DELETE FROM node_attempts WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	n := res.RowsAffected()
-	if n == 0 {
-		return repo.ErrNotFound
-	}
-	return nil
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "DELETE FROM human_gates WHERE attempt_id = $1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM attempt_events WHERE attempt_id = $1", id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "DELETE FROM context_receipts WHERE attempt_id = $1", id); err != nil {
+			return err
+		}
+		res, err := tx.Exec(ctx, "DELETE FROM node_attempts WHERE id = $1", id)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected() == 0 {
+			return repo.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func scanNodeActivation(sc scanner) (domain.NodeActivation, error) {
@@ -356,8 +367,10 @@ func (s *Store) UpdateNodeAttempt(ctx context.Context, a domain.NodeAttempt) err
 			agreement_version = $5, head_commit = $6, resolved_provider = $7, resolved_model = $8, session_id = $9,
 			status = $10, gate_verdict = $11, gate_payload_json = $12, artifacts_json = $13,
 			error_message = $14, gate_retry_count = $15, duration_ms = $16, usage_json = $17,
-			stale = $18, stale_reason = $19, finished_at = $20
-		WHERE id = $21`,
+			stale = $18 OR ($5::bigint > 0 AND $5::bigint < t.agreement_version),
+			stale_reason = CASE WHEN NOT $18 AND $5::bigint > 0 AND $5::bigint < t.agreement_version
+                THEN COALESCE(NULLIF(stale_reason, ''), '工作约定已更新') ELSE $19 END, finished_at = $20
+        FROM tasks t WHERE node_attempts.id = $21 AND t.id = node_attempts.task_id`,
 		string(a.StageKey), a.PlanNodeID, a.StepKey, string(a.StepKind),
 		a.AgreementVersion, a.HeadCommit, a.ResolvedProvider, a.ResolvedModel, a.SessionID,
 		string(a.Status), a.GateVerdict, a.GatePayloadJSON, a.ArtifactsJSON,
@@ -545,7 +558,7 @@ func (s *Store) ListRunProgressInputs(ctx context.Context, runIDs []string) (map
 
 		// 3. Pending HumanGates
 		gateRows, err := s.db.Query(ctx, `
-			SELECT id, task_id, run_id, node_key, attempt_id, title, summary, questions_json, status, resolves_agreement, created_at, resolved_at
+			SELECT id, task_id, run_id, node_key, attempt_id, title, summary, questions_json, status, resolves_agreement, created_at, resolved_at, resolved_by
 			FROM human_gates WHERE run_id IN (`+inClause+`) AND status = 'pending' ORDER BY created_at DESC`, args...)
 		if err != nil {
 			return nil, err
@@ -684,14 +697,7 @@ func scanNodeAttempt(sc scanner) (domain.NodeAttempt, error) {
 // --- Attempt Events ---
 
 func (s *Store) AppendAttemptEvent(ctx context.Context, ev domain.AttemptEvent) error {
-	if ev.PayloadJSON == "" {
-		ev.PayloadJSON = "{}"
-	}
-	_, err := s.db.Exec(ctx, `
-		INSERT INTO attempt_events (id, attempt_id, run_id, seq, type, payload_json, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		ev.ID, ev.AttemptID, ev.RunID, ev.Seq, string(ev.Type), ev.PayloadJSON, ev.CreatedAt,
-	)
+	_, err := s.AppendRunEvent(ctx, ev)
 	return err
 }
 
@@ -710,8 +716,8 @@ func (s *Store) GetAttemptExecutionAgentID(ctx context.Context, attemptID string
 
 func (s *Store) ListAttemptEvents(ctx context.Context, attemptID string, afterSeq int64) ([]domain.AttemptEvent, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, attempt_id, run_id, seq, type, payload_json, created_at
-		FROM attempt_events WHERE attempt_id = $1 AND seq > $2 ORDER BY created_at ASC, seq ASC, id ASC`, attemptID, afterSeq)
+		SELECT id, COALESCE(attempt_id,''), run_id, seq, type, payload_json, created_at
+		FROM attempt_events WHERE attempt_id = $1 AND seq > $2 ORDER BY seq, created_at, id`, attemptID, afterSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -732,8 +738,8 @@ func (s *Store) LatestRunEventID(ctx context.Context, runID string) (string, err
 
 func (s *Store) ListRunEvents(ctx context.Context, runID string, afterSeq int64) ([]domain.AttemptEvent, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT id, attempt_id, run_id, seq, type, payload_json, created_at
-		FROM attempt_events WHERE run_id = $1 AND seq > $2 ORDER BY created_at ASC, seq ASC, id ASC`, runID, afterSeq)
+		SELECT id, COALESCE(attempt_id,''), run_id, seq, type, payload_json, created_at
+		FROM attempt_events WHERE run_id = $1 AND seq > $2 ORDER BY seq, created_at, id`, runID, afterSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -748,7 +754,7 @@ func (s *Store) ListRunEventsAfterID(ctx context.Context, runID, afterID string)
 		WITH cursor AS (
 			SELECT created_at, seq, id FROM attempt_events WHERE run_id = $1 AND id = $2
 		)
-		SELECT e.id, e.attempt_id, e.run_id, e.seq, e.type, e.payload_json, e.created_at
+		SELECT e.id, COALESCE(e.attempt_id,''), e.run_id, e.seq, e.type, e.payload_json, e.created_at
 		FROM attempt_events e
 		WHERE e.run_id = $1 AND (
 			NOT EXISTS (SELECT 1 FROM cursor) OR
@@ -776,4 +782,50 @@ func scanAttemptEvents(rows pgx.Rows) ([]domain.AttemptEvent, error) {
 		out = append(out, ev)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) DeleteStagePlanNode(ctx context.Context, id string) error {
+	_, err := s.db.Exec(ctx, "DELETE FROM stage_plan_nodes WHERE id=$1", id)
+	return err
+}
+
+// AppendRunEvent serializes cursor allocation with insertion so replay cannot skip a late commit.
+func (s *Store) AppendRunEvent(ctx context.Context, ev domain.AttemptEvent) (int64, error) {
+	if ev.PayloadJSON == "" {
+		ev.PayloadJSON = "{}"
+	}
+	var seq int64
+	err := s.db.QueryRow(ctx, `
+        WITH cursor AS (
+            UPDATE runs SET last_event_seq = GREATEST(last_event_seq + 1, $4)
+            WHERE id = $3 RETURNING last_event_seq
+        )
+        INSERT INTO attempt_events (id, attempt_id, run_id, seq, type, payload_json, created_at)
+        SELECT $1, NULLIF($2, ''), $3, last_event_seq, $5, $6, $7 FROM cursor
+        RETURNING seq`,
+		ev.ID, ev.AttemptID, ev.RunID, ev.Seq, ev.Type, ev.PayloadJSON, ev.CreatedAt).Scan(&seq)
+	return seq, err
+}
+
+func (s *Store) ListRunningRunIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.Query(ctx, `SELECT id FROM runs WHERE status='running'
+ UNION SELECT run_id FROM node_activations WHERE status='running'
+ UNION SELECT run_id FROM node_attempts WHERE status='running'
+ UNION SELECT run_id FROM stage_plan_nodes WHERE status='running'`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+func (s *Store) MarkOlderAttemptsStale(ctx context.Context, taskID string, version int, exceptID, reason string) (bool, error) {
+	res, err := s.db.Exec(ctx, `UPDATE node_attempts SET stale=TRUE,stale_reason=$4
+ WHERE task_id=$1 AND agreement_version<$2 AND id<>$3 AND NOT stale`, taskID, version, exceptID, reason)
+	return res.RowsAffected() > 0, err
+}
+
+func (s *Store) ResetCompletedPlanNodes(ctx context.Context, runID, reason string) error {
+	_, err := s.db.Exec(ctx, `UPDATE stage_plan_nodes SET status='pending',error_message=$2,output_json='',human_signal_json='',started_at=NULL,finished_at=NULL,updated_at=now()
+ WHERE run_id=$1 AND status IN ('succeeded','skipped')`, runID, reason)
+	return err
 }

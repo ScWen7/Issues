@@ -35,19 +35,24 @@ func (s *Store) CreateUser(ctx context.Context, u domain.User) error {
 }
 
 func (s *Store) UpdateUser(ctx context.Context, u domain.User) error {
-	res, err := s.db.Exec(ctx, `
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		res, err := tx.Exec(ctx, `
 		UPDATE users SET
 			display_name = $1, email = $2, role = $3, title = $4, disabled = $5, password_hash = $6, updated_at = $7
 		WHERE id = $8`,
-		u.DisplayName, u.Email, string(u.Role), u.Title, u.Disabled, u.PasswordHash, u.UpdatedAt, u.ID,
-	)
-	if err != nil {
+			u.DisplayName, u.Email, string(u.Role), u.Title, u.Disabled, u.PasswordHash, u.UpdatedAt, u.ID,
+		)
+		if err != nil {
+			return err
+		}
+		if res.RowsAffected() == 0 {
+			return repo.ErrNotFound
+		}
+		if u.Disabled {
+			_, err = tx.Exec(ctx, `UPDATE user_runner_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, u.ID)
+		}
 		return err
-	}
-	if res.RowsAffected() == 0 {
-		return repo.ErrNotFound
-	}
-	return nil
+	})
 }
 
 func (s *Store) GetUser(ctx context.Context, id string) (domain.User, error) {
@@ -135,6 +140,50 @@ func (s *Store) DeleteUserSession(ctx context.Context, tokenHash string) error {
 func (s *Store) DeleteUserSessionsByUser(ctx context.Context, userID string) error {
 	_, err := s.db.Exec(ctx, `DELETE FROM user_sessions WHERE user_id = $1`, userID)
 	return err
+}
+
+// Serialize issuance against disabling the owner so re-enabling an account cannot revive an old token.
+func (s *Store) CreateRunnerToken(ctx context.Context, tok domain.RunnerToken) error {
+	res, err := s.db.Exec(ctx, `INSERT INTO user_runner_tokens (token_sha256, token_prefix, user_id, label, created_at, revoked_at)
+		SELECT $1, $2, id, $4, $5, $6 FROM users WHERE id = $3 AND NOT disabled FOR SHARE`,
+		tok.TokenSHA256, tok.TokenPrefix, tok.UserID, tok.Label, tok.CreatedAt, tok.RevokedAt)
+	if err == nil && res.RowsAffected() == 0 {
+		return repo.ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) ListRunnerTokensByUser(ctx context.Context, userID string) ([]domain.RunnerToken, error) {
+	rows, err := s.db.Query(ctx, `SELECT token_sha256, token_prefix, user_id, label, created_at, revoked_at
+		FROM user_runner_tokens WHERE user_id = $1 ORDER BY created_at DESC, token_sha256`, userID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[domain.RunnerToken])
+}
+
+func (s *Store) RevokeRunnerToken(ctx context.Context, userID, prefixOrDigest string) error {
+	res, err := s.db.Exec(ctx, `UPDATE user_runner_tokens SET revoked_at = COALESCE(revoked_at, now())
+		WHERE user_id = $1 AND (token_prefix = $2 OR token_sha256 = $2)`, userID, prefixOrDigest)
+	if err == nil && res.RowsAffected() == 0 {
+		return repo.ErrNotFound
+	}
+	return err
+}
+
+func (s *Store) AuthenticateRunnerToken(ctx context.Context, rawToken string) (domain.User, domain.RunnerToken, error) {
+	var u domain.User
+	var tok domain.RunnerToken
+	err := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.display_name, u.email, u.role, u.title, u.disabled, u.created_at, u.updated_at,
+		t.token_sha256, t.token_prefix, t.user_id, t.label, t.created_at, t.revoked_at
+		FROM user_runner_tokens t JOIN users u ON u.id = t.user_id
+		WHERE t.token_sha256 = $1 AND t.revoked_at IS NULL AND NOT u.disabled`, domain.RunnerTokenDigest(rawToken)).
+		Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &u.Title, &u.Disabled, &u.CreatedAt, &u.UpdatedAt,
+			&tok.TokenSHA256, &tok.TokenPrefix, &tok.UserID, &tok.Label, &tok.CreatedAt, &tok.RevokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return u, tok, repo.ErrNotFound
+	}
+	return u, tok, err
 }
 
 func (s *Store) CreateTaskAssignmentEvent(ctx context.Context, ev domain.TaskAssignmentEvent) error {

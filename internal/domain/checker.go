@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// DiffRuleSeverity classifies the enforcement level of a diff redline rule.
+// DiffRuleSeverity records the enforcement level of a historical diff finding.
 type DiffRuleSeverity string
 
 const (
@@ -17,33 +17,12 @@ const (
 
 // CheckerCommand defines one deterministic shell check (build, unit test, lint, typecheck).
 type CheckerCommand struct {
-	ID             string `json:"id" yaml:"id"`
-	Name           string `json:"name" yaml:"name"`
-	WorkDir        string `json:"workDir,omitempty" yaml:"work_dir,omitempty"`
-	Command        string `json:"command" yaml:"command"`
-	TimeoutSeconds int    `json:"timeoutSeconds,omitempty" yaml:"timeout_seconds,omitempty"`
-	Required       bool   `json:"required" yaml:"required"`
-}
-
-// DiffRedlineRule defines an incremental git diff static redline or manual confirmation trigger.
-type DiffRedlineRule struct {
-	ID             string           `json:"id" yaml:"id"`
-	Name           string           `json:"name" yaml:"name"`
-	Description    string           `json:"description,omitempty" yaml:"description,omitempty"`
-	FileGlobs      []string         `json:"fileGlobs,omitempty" yaml:"file_globs,omitempty"`
-	Pattern        string           `json:"pattern,omitempty" yaml:"pattern,omitempty"`
-	Severity       DiffRuleSeverity `json:"severity" yaml:"severity"`
-	AddedLinesOnly bool             `json:"addedLinesOnly" yaml:"added_lines_only"`
-}
-
-// CheckerProfile declares self-contained deterministic checks for a repository.
-type CheckerProfile struct {
-	ID        string            `json:"id" yaml:"id"`
-	ProjectID string            `json:"projectId,omitempty" yaml:"project_id,omitempty"`
-	Name      string            `json:"name" yaml:"name"`
-	BaseRef   string            `json:"baseRef,omitempty" yaml:"base_ref,omitempty"`
-	Commands  []CheckerCommand  `json:"commands,omitempty" yaml:"commands,omitempty"`
-	DiffRules []DiffRedlineRule `json:"diffRules,omitempty" yaml:"diff_rules,omitempty"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	WorkDir        string `json:"workDir,omitempty"`
+	Command        string `json:"command"`
+	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+	Required       bool   `json:"required"`
 }
 
 // CheckerCommandResult captures real exit code and output from a command check.
@@ -87,10 +66,11 @@ func (c CommitCheck) DriftReason() string {
 	return fmt.Sprintf("检查「%s」绑定的 Git 提交已变化或不可读取，请重跑该检查", c.Step)
 }
 
-// CheckerReport aggregates command and diff redline results for a commit range.
+// CheckerReport records checks and the workspace snapshot, including findings in older receipts.
 type CheckerReport struct {
 	CommitChecks       []CommitCheck          `json:"commitChecks,omitempty"`
 	ProfileID          string                 `json:"profileId"`
+	Name               string                 `json:"name,omitempty"`
 	BaseRef            string                 `json:"baseRef,omitempty"`
 	BaseCommit         string                 `json:"baseCommit,omitempty"`
 	HeadCommit         string                 `json:"headCommit,omitempty"`

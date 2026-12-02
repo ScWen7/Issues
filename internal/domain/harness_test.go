@@ -107,3 +107,26 @@ func TestCanonicalizeHarnessBundleInvariantsAndHash(t *testing.T) {
 		t.Fatal("expected non-empty snapshot digest")
 	}
 }
+
+func TestHarnessForEachStepLookup(t *testing.T) {
+	parent := domain.HarnessStepSnapshot{PlanNodeKey: "impl", StepKey: "code", Items: []domain.HarnessResolvedItem{
+		{Kind: domain.HarnessKindRule, VersionID: "rule-v1"},
+		{Kind: domain.HarnessKindSkill, VersionID: "skill-v1"},
+	}}
+	snapshot := domain.HarnessSnapshot{Steps: map[string]domain.HarnessStepSnapshot{
+		"impl:code": parent, "impl[2]:code": {PlanNodeKey: "impl[2]", StepKey: "code"},
+	}}
+	for _, key := range []string{"impl[0]", "impl[svc-a]"} {
+		got := snapshot.ForStep(key, "code")
+		if got == nil || got.PlanNodeKey != key || len(got.Items) != 2 ||
+			got.Items[0].VersionID != "rule-v1" || got.Items[1].VersionID != "skill-v1" {
+			t.Fatalf("%s did not inherit parent versions: %+v", key, got)
+		}
+	}
+	if exact := snapshot.ForStep("impl[2]", "code"); exact == nil || len(exact.Items) != 0 {
+		t.Fatalf("explicit child snapshot overwritten: %+v", exact)
+	}
+	if snapshot.ForStep("impl[0]", "check") != nil || snapshot.ForStep("impl[0]extra", "code") != nil {
+		t.Fatal("unrelated step inherited the parent snapshot")
+	}
+}

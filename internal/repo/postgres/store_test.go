@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -24,11 +25,11 @@ func TestStoreFullLifecycle(t *testing.T) {
 		t.Fatalf("expected >=2 built-in templates, got %d", len(tpls))
 	}
 
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	proj := domain.Project{
 		ID:                 "proj-reporthub",
 		Name:               "ReportHub",
-		RepoPath:           "/Users/scwen/ReportExcel/reportHub-api",
+		RepoPath:           t.TempDir(),
 		DefaultWorkflowID:  domain.TemplateIDStandardDelivery,
 		DefaultModelAlias:  "implementer",
 		PreviewURLTemplate: "http://localhost:8080/preview",
@@ -76,6 +77,30 @@ func TestStoreFullLifecycle(t *testing.T) {
 		t.Fatalf("task timestamps/version not persisted: %+v", gotTask)
 	}
 
+	if gotTask.FirstReadyForAcceptAt == nil || !gotTask.FirstReadyForAcceptAt.Equal(readyAt) {
+		t.Fatal("first ready timestamp missing after task creation")
+	}
+	later := readyAt.Add(time.Hour)
+	task.ReadyForAcceptAt = &later
+	if err := store.UpdateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	gotTask, err = store.GetTask(ctx, task.ID)
+	if err != nil || gotTask.FirstReadyForAcceptAt == nil || !gotTask.FirstReadyForAcceptAt.Equal(readyAt) ||
+		gotTask.ReadyForAcceptAt == nil || !gotTask.ReadyForAcceptAt.Equal(later) {
+		t.Fatalf("first ready timestamp changed on rework: %v", err)
+	}
+
+	// Before the first-ready column existed, handoff history survived a second delivery.
+	if err := store.CreateTaskAssignmentEvent(ctx, domain.TaskAssignmentEvent{
+		ID: "first-handoff", TaskID: task.ID, Reason: domain.AssignReasonReadyForAccept, CreatedAt: readyAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx, "ALTER TABLE tasks DROP COLUMN first_ready_for_accept_at"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Run + NodeActivation(branchKey) + NodeAttempt(agreementVersion, headCommit)
 	tpl := domain.StandardDeliveryTemplate()
 	run := domain.Run{
@@ -92,6 +117,44 @@ func TestStoreFullLifecycle(t *testing.T) {
 	}
 	if err := store.CreateRun(ctx, run); err != nil {
 		t.Fatalf("create run: %v", err)
+	}
+
+	// Upgrade a pre-runner schema with an existing local run.
+	if _, err := store.Pool().Exec(ctx, "ALTER TABLE runs DROP COLUMN runner_id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gotTask, err = store.GetTask(ctx, task.ID)
+	if err != nil || gotTask.FirstReadyForAcceptAt == nil || !gotTask.FirstReadyForAcceptAt.Equal(readyAt) {
+		t.Fatalf("historical handoff missing after upgrade: %v", err)
+	}
+	gotRun, err := store.GetRun(ctx, run.ID)
+	if err != nil || gotRun.RunnerID != "" {
+		t.Fatalf("local run runner = %q, %v", gotRun.RunnerID, err)
+	}
+	run.ID, run.RunnerID, run.CreatedAt = "remote-run", "runner-1", now.Add(time.Second)
+	if err := store.CreateRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	gotRun, err = store.GetRun(ctx, run.ID)
+	if err != nil || gotRun.RunnerID != run.RunnerID {
+		t.Fatalf("created runner = %q, %v", gotRun.RunnerID, err)
+	}
+	run.RunnerID = "runner-2"
+	if err := store.UpdateRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	for _, projectID := range []string{proj.ID, ""} {
+		latest, err := store.ListLatestRunsByProject(ctx, projectID)
+		if err != nil || latest[task.ID].RunnerID != run.RunnerID {
+			t.Fatalf("latest runner = %q, %v", latest[task.ID].RunnerID, err)
+		}
+	}
+	runs, err := store.ListRunsByTask(ctx, task.ID)
+	if err != nil || len(runs) != 2 || runs[0].RunnerID != run.RunnerID || runs[1].RunnerID != "" {
+		t.Fatalf("list runs = %+v, %v", runs, err)
 	}
 
 	act := domain.NodeActivation{
@@ -129,6 +192,23 @@ func TestStoreFullLifecycle(t *testing.T) {
 		t.Fatalf("create attempt: %v", err)
 	}
 
+	gate := domain.HumanGate{ID: "gate", RunID: run.ID, TaskID: task.ID, AttemptID: attempt.ID, Status: domain.HumanGatePending, CreatedAt: now}
+	if err := store.CreateHumanGate(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := store.ListRunProgressInputs(ctx, []string{run.ID})
+	if err != nil || len(progress[run.ID].HumanGates) != 1 || progress[run.ID].HumanGates[0].ID != gate.ID {
+		t.Fatalf("pending gate missing from run progress: %v", err)
+	}
+	gate.ResolvedBy, gate.ResolvedAt, gate.Status = "reviewer", &now, domain.HumanGateResolved
+	if err := store.UpdateHumanGate(ctx, gate); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := store.GetHumanGate(ctx, gate.ID)
+	if err != nil || resolved.ResolvedBy != gate.ResolvedBy {
+		t.Fatalf("gate resolver missing: %v", err)
+	}
+
 	// KnowledgeItem & ContextReceipt
 	kItem := domain.KnowledgeItem{
 		ID:             "know-1",
@@ -151,6 +231,18 @@ func TestStoreFullLifecycle(t *testing.T) {
 	items, err := store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{ProjectID: proj.ID, Tags: []string{"cors"}})
 	if err != nil || len(items) != 1 {
 		t.Fatalf("list knowledge failed: len=%d err=%v", len(items), err)
+	}
+
+	items, err = store.ListKnowledgeItems(ctx, repo.KnowledgeFilter{Query: "COMMIT:AB58CA3"})
+	if err != nil || len(items) != 1 || items[0].ID != kItem.ID {
+		t.Fatalf("evidence anchor search = %d, %v", len(items), err)
+	}
+	candidate := kItem
+	candidate.ID, candidate.Status, candidate.Title = "duplicate", domain.KnowledgeStatusCandidate, " cors   由 NGINX 统一处理 "
+	var existing interface{ ExistingKnowledgeItem() domain.KnowledgeItem }
+	err = store.CreateKnowledgeItem(ctx, candidate)
+	if !errors.As(err, &existing) || existing.ExistingKnowledgeItem().ID != kItem.ID {
+		t.Fatalf("expected the matching active knowledge item: %v", err)
 	}
 
 	cr := domain.ContextReceipt{
@@ -216,6 +308,10 @@ func TestDistillSourceBackfill(t *testing.T) {
 	if err := store.CreateKnowledgeItem(ctx, domain.KnowledgeItem{ID: "candidate", Kind: domain.KnowledgeKindPitfall, Status: domain.KnowledgeStatusCandidate, Title: "candidate", Content: "content", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
+	// Recreate the upgrade boundary after inserting legacy rows into the fresh test schema.
+	if _, err := store.Pool().Exec(ctx, "DELETE FROM schema_backfills WHERE name='knowledge_provenance_v1'"); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := store.Migrate(ctx); err != nil {
 			t.Fatal(err)
@@ -224,5 +320,153 @@ func TestDistillSourceBackfill(t *testing.T) {
 		if err != nil || item.SourceTaskID != "task" || item.SourceRunID != "run" || item.SourceType != "distill" {
 			t.Fatalf("backfill %+v: %v", item, err)
 		}
+	}
+}
+
+func TestMigrateRetiresUnusedProjectSchema(t *testing.T) {
+	store := pgtest.Open(t)
+	ctx := t.Context()
+	_, err := store.Pool().Exec(ctx, `ALTER TABLE projects ADD COLUMN checker_profile_ref TEXT;
+		CREATE TABLE harness_sync_files (id TEXT PRIMARY KEY);
+		INSERT INTO harness_sync_files VALUES ('legacy')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var retired bool
+		if err := store.Pool().QueryRow(ctx, `SELECT
+			NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema=current_schema()
+				AND table_name='projects' AND column_name='checker_profile_ref')
+			AND to_regclass(current_schema() || '.harness_sync_files') IS NULL`).Scan(&retired); err != nil || !retired {
+			t.Fatalf("obsolete schema remains: retired=%v, err=%v", retired, err)
+		}
+	}
+}
+
+func TestRunEventCursorUpgradeAndAtomicAppend(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	now := time.Now().UTC()
+	if err := store.CreateProject(ctx, domain.Project{ID: "p", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateTask(ctx, domain.Task{ID: "task", ProjectID: "p", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRun(ctx, domain.Run{ID: "r", TaskID: "task", ProjectID: "p", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Pool().Exec(ctx, `ALTER TABLE runs DROP COLUMN last_event_seq;
+		INSERT INTO attempt_events(id, run_id, seq, type, created_at) VALUES ('old', 'r', 32, 'system', now())`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := store.Migrate(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := domain.AttemptEvent{ID: "old", RunID: "r", Type: domain.EventTypeSystem, CreatedAt: now.Add(time.Hour)}
+	if _, err := store.AppendRunEvent(ctx, event); err == nil {
+		t.Fatal("duplicate event committed")
+	}
+	event.ID = "new"
+	seq, err := store.AppendRunEvent(ctx, event)
+	if err != nil || seq != 33 {
+		t.Fatalf("next sequence = %d, %v", seq, err)
+	}
+	run, err := store.GetRun(ctx, event.RunID)
+	if err != nil || run.LastEventSeq != seq {
+		t.Fatalf("stored sequence = %d, %v", run.LastEventSeq, err)
+	}
+	replay, err := store.ListRunEventsAfterID(ctx, event.RunID, "old")
+	if err != nil || len(replay) != 1 || replay[0].ID != event.ID || replay[0].AttemptID != "" {
+		t.Fatalf("expected the run-level event during UUID replay, got %v, %v", replay, err)
+	}
+}
+
+func TestUserRunnerTokenLifecycle(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	now := time.Now().UTC()
+	owner := domain.User{ID: "owner", Username: "owner", DisplayName: "Runner owner", Role: domain.UserRoleAdmin, CreatedAt: now, UpdatedAt: now}
+	other := domain.User{ID: "other", Username: "other", Role: domain.UserRoleMember, CreatedAt: now, UpdatedAt: now}
+	for _, u := range []domain.User{owner, other} {
+		if err := store.CreateUser(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	issue := func(u domain.User, label string) (string, domain.RunnerToken) {
+		t.Helper()
+		raw, tok, err := domain.NewRunnerToken(u.ID, label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateRunnerToken(ctx, tok); err != nil {
+			t.Fatal(err)
+		}
+		return raw, tok
+	}
+	raw, tok := issue(owner, "first")
+	otherRaw, _ := issue(other, "other")
+	u, auth, err := store.AuthenticateRunnerToken(ctx, raw)
+	if err != nil || u.ID != owner.ID || u.Role != owner.Role || u.DisplayName != owner.DisplayName ||
+		auth.UserID != owner.ID || auth.TokenSHA256 != tok.TokenSHA256 || auth.Label != tok.Label {
+		t.Fatalf("incorrect runner identity: %v", err)
+	}
+	for _, invalid := range []string{"", tok.TokenPrefix, tok.TokenSHA256} {
+		if _, _, err := store.AuthenticateRunnerToken(ctx, invalid); !errors.Is(err, repo.ErrNotFound) {
+			t.Fatalf("display metadata authenticated: %v", err)
+		}
+	}
+	for _, key := range []string{tok.TokenPrefix, tok.TokenSHA256} {
+		if err := store.RevokeRunnerToken(ctx, other.ID, key); !errors.Is(err, repo.ErrNotFound) {
+			t.Fatalf("cross-user revocation: %v", err)
+		}
+	}
+	if err := store.RevokeRunnerToken(ctx, owner.ID, tok.TokenPrefix); err != nil {
+		t.Fatal(err)
+	}
+	secondRaw, second := issue(owner, "second")
+	if err := store.RevokeRunnerToken(ctx, owner.ID, second.TokenSHA256); err != nil {
+		t.Fatal(err)
+	}
+	thirdRaw, _ := issue(owner, "third")
+	owner.Disabled = true
+	if err := store.UpdateUser(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	_, disabledToken, err := domain.NewRunnerToken(owner.ID, "disabled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateRunnerToken(ctx, disabledToken); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("disabled user issued a token: %v", err)
+	}
+	if _, _, err := store.AuthenticateRunnerToken(ctx, thirdRaw); !errors.Is(err, repo.ErrNotFound) {
+		t.Fatalf("disabled user authenticated: %v", err)
+	}
+	owner.Disabled = false
+	if err := store.UpdateUser(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []string{raw, secondRaw, thirdRaw} {
+		if _, _, err := store.AuthenticateRunnerToken(ctx, revoked); !errors.Is(err, repo.ErrNotFound) {
+			t.Fatalf("revoked token authenticated: %v", err)
+		}
+	}
+	list, err := store.ListRunnerTokensByUser(ctx, owner.ID)
+	if err != nil || len(list) != 3 {
+		t.Fatalf("owner token count = %d, %v", len(list), err)
+	}
+	for _, entry := range list {
+		if entry.UserID != owner.ID || entry.RevokedAt == nil {
+			t.Fatal("incorrect token owner or revocation state")
+		}
+	}
+	if _, _, err := store.AuthenticateRunnerToken(ctx, otherRaw); err != nil {
+		t.Fatalf("other user's token revoked: %v", err)
 	}
 }

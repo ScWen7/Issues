@@ -89,6 +89,7 @@ type Store interface {
 	GetTaskForUpdate(ctx context.Context, id string) (domain.Task, error)
 	ListTasks(ctx context.Context, projectID string) ([]domain.Task, error)
 	DeleteTaskCascade(ctx context.Context, id string) error
+	ListRunningRunIDs(context.Context) ([]string, error)
 	ListLatestRunsByProject(ctx context.Context, projectID string) (map[string]domain.Run, error)
 	AppendBreakpointEvent(ctx context.Context, ev domain.BreakpointEvent) error
 	ListBreakpointEvents(ctx context.Context, taskID string) ([]domain.BreakpointEvent, error)
@@ -110,6 +111,8 @@ type Store interface {
 	GetNodeAttempt(ctx context.Context, id string) (domain.NodeAttempt, error)
 	ListNodeAttempts(ctx context.Context, runID string) ([]domain.NodeAttempt, error)
 	DeleteNodeAttempt(ctx context.Context, id string) error
+	MarkOlderAttemptsStale(ctx context.Context, taskID string, version int, exceptID, reason string) (bool, error)
+	ResetCompletedPlanNodes(ctx context.Context, runID, reason string) error
 	MarkAttemptsStale(ctx context.Context, runID string, nodeKeys []string, reason string) error
 	MarkAttemptsStaleByStages(ctx context.Context, runID string, stages []domain.StageKey, reason string) error
 	MarkAttemptsStaleByActivation(ctx context.Context, activationID string, stepKeys []string, reason string) error
@@ -123,6 +126,8 @@ type Store interface {
 	ListStagePlanNodesByRun(ctx context.Context, runID string) ([]domain.StagePlanNode, error)
 	GetStagePlanNodeByKey(ctx context.Context, activationID, nodeKey string) (domain.StagePlanNode, error)
 
+	DeleteStagePlanNode(context.Context, string) error
+	AppendRunEvent(context.Context, domain.AttemptEvent) (int64, error)
 	AppendAttemptEvent(ctx context.Context, ev domain.AttemptEvent) error
 	GetAttemptExecutionAgentID(ctx context.Context, attemptID string) (string, error)
 	ListAttemptEvents(ctx context.Context, attemptID string, afterSeq int64) ([]domain.AttemptEvent, error)
@@ -197,10 +202,6 @@ type Store interface {
 	DeleteHarnessBinding(ctx context.Context, id string) error
 	ListHarnessBindings(ctx context.Context, filter HarnessBindingFilter) ([]domain.HarnessBinding, error)
 
-	ListHarnessSyncFiles(ctx context.Context, projectID, repoKey, targetFormat string) ([]domain.HarnessSyncFile, error)
-	UpsertHarnessSyncFile(ctx context.Context, f domain.HarnessSyncFile) error
-	DeleteHarnessSyncFile(ctx context.Context, id string) error
-
 	// Users, Sessions, Task Assignments & In-App Notifications
 	LockUsers(ctx context.Context) error
 	CountUsers(ctx context.Context) (int, error)
@@ -215,6 +216,11 @@ type Store interface {
 	TouchUserSession(ctx context.Context, tokenHash string, lastSeenAt time.Time) error
 	DeleteUserSession(ctx context.Context, tokenHash string) error
 	DeleteUserSessionsByUser(ctx context.Context, userID string) error
+
+	CreateRunnerToken(ctx context.Context, tok domain.RunnerToken) error
+	ListRunnerTokensByUser(ctx context.Context, userID string) ([]domain.RunnerToken, error)
+	RevokeRunnerToken(ctx context.Context, userID, prefixOrDigest string) error
+	AuthenticateRunnerToken(ctx context.Context, rawToken string) (domain.User, domain.RunnerToken, error)
 
 	CreateTaskAssignmentEvent(ctx context.Context, ev domain.TaskAssignmentEvent) error
 	ListTaskAssignmentEvents(ctx context.Context, taskID string) ([]domain.TaskAssignmentEvent, error)

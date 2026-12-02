@@ -181,11 +181,17 @@ func ValidateExecutionPlan(plan *ExecutionPlan, catalog PlanCatalog) (ExecutionP
 		}
 		switch n.Kind {
 		case PlanNodeKindSubSOP:
+			if n.Checkpoint != nil {
+				return ExecutionPlan{}, nil, fmt.Errorf("节点 %q 配置了 checkpoint，kind 须为 checkpoint", n.ID)
+			}
 			if n.SOPKey == "" {
 				n.SOPKey = SOPKeyDefault
 			}
 			if n.SOPKey == SOPKeyFinalGate {
 				return ExecutionPlan{}, nil, fmt.Errorf("节点 %q 不能显式引用保留模板 %q（项目最终门禁会自动附加）", n.ID, SOPKeyFinalGate)
+			}
+			if !isValidStageSOPSlug(n.SOPKey) {
+				return ExecutionPlan{}, nil, fmt.Errorf("节点 %q 的 sopKey=%q 不合法", n.ID, n.SOPKey)
 			}
 			sopMeta, ok := sopMap[n.SOPKey]
 			if !ok {
@@ -297,7 +303,7 @@ func ValidateExecutionPlan(plan *ExecutionPlan, catalog PlanCatalog) (ExecutionP
 				if len(fe.Items) > 20 {
 					return ExecutionPlan{}, nil, fmt.Errorf("节点 %q 的 forEach 静态 items 最多允许 20 项，当前 %d 项", n.ID, len(fe.Items))
 				}
-				if err := validateStaticForEachItems(n.ID, fe.Items); err != nil {
+				if err := validateStaticForEachItems(n.ID, fe.Items, fe.MaxItems); err != nil {
 					return ExecutionPlan{}, nil, err
 				}
 			} else {
@@ -499,10 +505,9 @@ func computeLoopRangeSet(nodes []PlanNodeSpec, upstreamMap map[string]map[string
 	return out
 }
 
-func validateStaticForEachItems(parentID string, items []any) error {
-	itemIDs := make(map[string]bool)
+func validateStaticForEachItems(parentID string, items []any, maxItems int) error {
+	itemIndex := make(map[string]int)
 	afterEdges := make(map[string][]string)
-	hasGraph := false
 
 	for idx, raw := range items {
 		m, ok := raw.(map[string]any)
@@ -514,16 +519,15 @@ func validateStaticForEachItems(parentID string, items []any) error {
 		if !hasID && !hasAfter {
 			continue
 		}
-		hasGraph = true
 		idStr, _ := rawID.(string)
 		idStr = strings.TrimSpace(idStr)
 		if idStr == "" {
 			return fmt.Errorf("节点 %q 的 forEach.items[%d] 使用组内依赖时必须提供非空字符串 id", parentID, idx)
 		}
-		if itemIDs[idStr] {
+		if _, exists := itemIndex[idStr]; exists {
 			return fmt.Errorf("节点 %q 的 forEach.items 存在重复 id %q", parentID, idStr)
 		}
-		itemIDs[idStr] = true
+		itemIndex[idStr] = idx
 
 		if rawAfter, ok := m["after"]; ok && rawAfter != nil {
 			arr := toAnySlice(rawAfter)
@@ -539,13 +543,20 @@ func validateStaticForEachItems(parentID string, items []any) error {
 			}
 		}
 	}
-	if !hasGraph {
+	if len(itemIndex) == 0 {
 		return nil
 	}
 
 	// Build virtual PlanNodeSpecs to reuse ComputePlanBatches cycle detection.
-	virtual := make([]PlanNodeSpec, 0, len(itemIDs))
-	for id := range itemIDs {
+	virtual := make([]PlanNodeSpec, 0, len(itemIndex))
+	for id, idx := range itemIndex {
+		if idx < maxItems {
+			for _, dep := range afterEdges[id] {
+				if itemIndex[dep] >= maxItems {
+					return fmt.Errorf("节点 %q 的 forEach.maxItems 会截去 %q 的前置项 %q", parentID, id, dep)
+				}
+			}
+		}
 		virtual = append(virtual, PlanNodeSpec{
 			ID:    id,
 			Needs: afterEdges[id],

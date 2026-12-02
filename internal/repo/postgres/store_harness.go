@@ -14,13 +14,27 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
 
+func harnessBundleJSON(bundle domain.HarnessBundle) string {
+	if bundle.Files == nil {
+		bundle.Files = []domain.HarnessFile{}
+	}
+	return mustJSON(bundle)
+}
+
 func (s *Store) CreateHarnessAsset(ctx context.Context, a domain.HarnessAsset) error {
-	bundleJSON := mustJSON(a.DraftBundle)
+	bundleJSON := harnessBundleJSON(a.DraftBundle)
+	// Release legacy archives that still occupy the public slug. '@' is reserved
+	// outside the public slug alphabet and the full row ID makes the suffix unique.
 	_, err := s.db.Exec(ctx, `
+		WITH released AS (
+			UPDATE harness_assets SET slug = slug || '@' || id
+			WHERE project_id = $2 AND kind = $3 AND slug = $4 AND archived_at IS NOT NULL
+			RETURNING id
+		)
 		INSERT INTO harness_assets (
 			id, project_id, kind, slug, name, description, draft_bundle_json, draft_sha256,
 			published_version_id, published_version_no, published_sha256, archived_at, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14 FROM (SELECT count(*) FROM released) r`,
 		a.ID, strings.TrimSpace(a.ProjectID), string(a.Kind), strings.TrimSpace(a.Slug), strings.TrimSpace(a.Name),
 		strings.TrimSpace(a.Description), bundleJSON, a.DraftSHA256,
 		a.PublishedVersionID, a.PublishedVersionNo, a.PublishedSHA256,
@@ -30,13 +44,23 @@ func (s *Store) CreateHarnessAsset(ctx context.Context, a domain.HarnessAsset) e
 }
 
 func (s *Store) UpdateHarnessAsset(ctx context.Context, a domain.HarnessAsset) error {
-	bundleJSON := mustJSON(a.DraftBundle)
+	if a.ArchivedAt != nil {
+		res, err := s.db.Exec(ctx, `UPDATE harness_assets
+			SET slug = split_part(slug, '@', 1) || '@' || id,
+				archived_at = COALESCE(archived_at, $2), updated_at = COALESCE(archived_at, $2)
+			WHERE id = $1`, a.ID, a.ArchivedAt)
+		if err == nil && res.RowsAffected() == 0 {
+			return repo.ErrNotFound
+		}
+		return err
+	}
+	bundleJSON := harnessBundleJSON(a.DraftBundle)
 	res, err := s.db.Exec(ctx, `
 		UPDATE harness_assets
 		SET name = $1, description = $2, slug = $3, draft_bundle_json = $4, draft_sha256 = $5,
 			published_version_id = $6, published_version_no = $7, published_sha256 = $8,
 			archived_at = $9, updated_at = $10
-		WHERE id = $11`,
+		WHERE id = $11 AND archived_at IS NULL`,
 		strings.TrimSpace(a.Name), strings.TrimSpace(a.Description), strings.TrimSpace(a.Slug),
 		bundleJSON, a.DraftSHA256,
 		a.PublishedVersionID, a.PublishedVersionNo, a.PublishedSHA256,
@@ -53,18 +77,21 @@ func (s *Store) UpdateHarnessAsset(ctx context.Context, a domain.HarnessAsset) e
 }
 
 func (s *Store) GetHarnessAsset(ctx context.Context, id string) (domain.HarnessAsset, error) {
-	row := s.db.QueryRow(ctx, `
+	query := `
 		SELECT id, project_id, kind, slug, name, description, draft_bundle_json, draft_sha256,
 			published_version_id, published_version_no, published_sha256, archived_at, created_at, updated_at
-		FROM harness_assets WHERE id = $1`, id)
-	return scanHarnessAsset(row)
+		FROM harness_assets WHERE id = $1`
+	if _, inTx := s.db.(pgx.Tx); inTx {
+		query += " FOR UPDATE"
+	}
+	return scanHarnessAsset(s.db.QueryRow(ctx, query, id))
 }
 
 func (s *Store) GetHarnessAssetBySlug(ctx context.Context, projectID string, kind domain.HarnessKind, slug string) (domain.HarnessAsset, error) {
 	row := s.db.QueryRow(ctx, `
 		SELECT id, project_id, kind, slug, name, description, draft_bundle_json, draft_sha256,
 			published_version_id, published_version_no, published_sha256, archived_at, created_at, updated_at
-		FROM harness_assets WHERE project_id = $1 AND kind = $2 AND slug = $3`,
+		FROM harness_assets WHERE project_id = $1 AND kind = $2 AND slug = $3 AND archived_at IS NULL`,
 		strings.TrimSpace(projectID), string(kind), strings.TrimSpace(slug))
 	return scanHarnessAsset(row)
 }
@@ -184,7 +211,7 @@ func (s *Store) PublishHarnessAsset(ctx context.Context, assetID, releaseNote st
 		ReleaseNote:   strings.TrimSpace(releaseNote),
 		PublishedAt:   now,
 	}
-	verBundleJSON := mustJSON(canonBundle)
+	verBundleJSON := harnessBundleJSON(canonBundle)
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO harness_versions (id, asset_id, version_no, content_sha256, bundle_json, release_note, published_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -290,7 +317,7 @@ func (s *Store) ListHarnessBindings(ctx context.Context, filter repo.HarnessBind
 			clauses = append(clauses, fmt.Sprintf("project_id = $%d", len(args)+1))
 			args = append(args, pid)
 		}
-	} else if !filter.IncludeTeamDefaults && strings.TrimSpace(filter.AssetID) == "" {
+	} else {
 		clauses = append(clauses, "project_id = ''")
 	}
 	if strings.TrimSpace(filter.AssetID) != "" {
@@ -322,79 +349,6 @@ func (s *Store) ListHarnessBindings(ctx context.Context, filter repo.HarnessBind
 	return out, rows.Err()
 }
 
-func (s *Store) ListHarnessSyncFiles(ctx context.Context, projectID, repoKey, targetFormat string) ([]domain.HarnessSyncFile, error) {
-	var (
-		clauses []string
-		args    []any
-	)
-	if strings.TrimSpace(projectID) != "" {
-		clauses = append(clauses, fmt.Sprintf("project_id = $%d", len(args)+1))
-		args = append(args, strings.TrimSpace(projectID))
-	}
-	if strings.TrimSpace(repoKey) != "" {
-		clauses = append(clauses, fmt.Sprintf("repo_key = $%d", len(args)+1))
-		args = append(args, strings.TrimSpace(repoKey))
-	}
-	if strings.TrimSpace(targetFormat) != "" {
-		clauses = append(clauses, fmt.Sprintf("target_format = $%d", len(args)+1))
-		args = append(args, strings.TrimSpace(targetFormat))
-	}
-	q := `
-		SELECT id, project_id, repo_key, checkout_root, rel_path, target_format, asset_id, version_id, file_sha256, synced_at
-		FROM harness_sync_files`
-	if len(clauses) > 0 {
-		q += " WHERE " + strings.Join(clauses, " AND ")
-	}
-	q += " ORDER BY rel_path ASC"
-
-	rows, err := s.db.Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []domain.HarnessSyncFile
-	for rows.Next() {
-		var f domain.HarnessSyncFile
-		var syncedAt time.Time
-		if err := rows.Scan(&f.ID, &f.ProjectID, &f.RepoKey, &f.CheckoutRoot, &f.RelPath, &f.TargetFormat, &f.AssetID, &f.VersionID, &f.FileSHA256, &syncedAt); err != nil {
-			return nil, err
-		}
-		f.SyncedAt = syncedAt
-		out = append(out, f)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) UpsertHarnessSyncFile(ctx context.Context, f domain.HarnessSyncFile) error {
-	_, err := s.db.Exec(ctx, `
-		INSERT INTO harness_sync_files (
-			id, project_id, repo_key, checkout_root, rel_path, target_format, asset_id, version_id, file_sha256, synced_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT(checkout_root, rel_path) DO UPDATE SET
-			project_id = excluded.project_id,
-			repo_key = excluded.repo_key,
-			target_format = excluded.target_format,
-			asset_id = excluded.asset_id,
-			version_id = excluded.version_id,
-			file_sha256 = excluded.file_sha256,
-			synced_at = excluded.synced_at`,
-		f.ID, f.ProjectID, f.RepoKey, f.CheckoutRoot, f.RelPath, f.TargetFormat, f.AssetID, f.VersionID, f.FileSHA256, f.SyncedAt,
-	)
-	return err
-}
-
-func (s *Store) DeleteHarnessSyncFile(ctx context.Context, id string) error {
-	res, err := s.db.Exec(ctx, `DELETE FROM harness_sync_files WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	n := res.RowsAffected()
-	if n == 0 {
-		return repo.ErrNotFound
-	}
-	return nil
-}
-
 func scanHarnessAsset(sc scanner) (domain.HarnessAsset, error) {
 	var a domain.HarnessAsset
 	var kind, bundleJSON string
@@ -415,6 +369,9 @@ func scanHarnessAsset(sc scanner) (domain.HarnessAsset, error) {
 		_ = json.Unmarshal([]byte(bundleJSON), &a.DraftBundle)
 	}
 	a.ArchivedAt = archivedAt
+	if archivedAt != nil {
+		a.Slug, _, _ = strings.Cut(a.Slug, "@")
+	}
 	a.CreatedAt = createdAt
 	a.UpdatedAt = updatedAt
 	a.HasUnpublishedChanges = a.ComputeUnpublishedChanges()

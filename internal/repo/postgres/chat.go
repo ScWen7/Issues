@@ -95,11 +95,14 @@ func (s *Store) UpdateChatSessionCLI(ctx context.Context, id, provider, cliSessi
 }
 
 func (s *Store) GetChatSession(ctx context.Context, id string) (domain.ChatSession, error) {
-	row := s.db.QueryRow(ctx, `
+	query := `
 		SELECT id, project_id, title, pinned, agent_id, model_alias, cli_provider, cli_session_id,
 			promoted_task_id, created_at, updated_at
-		FROM chat_sessions WHERE id = $1`, id)
-	return scanChatSession(row)
+		FROM chat_sessions WHERE id = $1`
+	if _, inTx := s.db.(pgx.Tx); inTx {
+		query += " FOR UPDATE"
+	}
+	return scanChatSession(s.db.QueryRow(ctx, query, id))
 }
 
 func (s *Store) ListChatSessions(ctx context.Context, projectID string) ([]domain.ChatSession, error) {
@@ -166,14 +169,26 @@ func scanChatSession(sc scanner) (domain.ChatSession, error) {
 	return sess, nil
 }
 
+type userTurnContext struct {
+	WorkspacePath string            `json:"workspacePath"`
+	Steps         []domain.ChatStep `json:"steps,omitempty"`
+}
+
+func chatStepsJSON(m domain.ChatMessage) string {
+	if m.Role == "user" && m.WorkspacePath != "" {
+		return mustJSON(userTurnContext{WorkspacePath: m.WorkspacePath, Steps: m.Steps})
+	}
+	if len(m.Steps) == 0 {
+		return "[]"
+	}
+	return mustJSON(m.Steps)
+}
+
 func (s *Store) CreateChatMessage(ctx context.Context, m domain.ChatMessage) error {
 	if m.Version <= 0 {
 		m.Version = 1
 	}
-	stepsJSON := "[]"
-	if len(m.Steps) > 0 {
-		stepsJSON = mustJSON(m.Steps)
-	}
+	stepsJSON := chatStepsJSON(m)
 	usageJSON := ""
 	if len(m.Usage) > 0 {
 		usageJSON = mustJSON(m.Usage)
@@ -193,10 +208,7 @@ func (s *Store) UpdateChatMessage(ctx context.Context, m domain.ChatMessage) err
 	if m.Version <= 0 {
 		m.Version = 1
 	}
-	stepsJSON := "[]"
-	if len(m.Steps) > 0 {
-		stepsJSON = mustJSON(m.Steps)
-	}
+	stepsJSON := chatStepsJSON(m)
 	usageJSON := ""
 	if len(m.Usage) > 0 {
 		usageJSON = mustJSON(m.Usage)
@@ -253,7 +265,13 @@ func (s *Store) ListChatMessages(ctx context.Context, sessionID string) ([]domai
 			return nil, err
 		}
 		m.Status = domain.ChatMessageStatus(status)
-		if stepsJSON != "" && stepsJSON != "[]" {
+		if m.Role == "user" && strings.HasPrefix(stepsJSON, "{") {
+			var turn userTurnContext
+			if err := json.Unmarshal([]byte(stepsJSON), &turn); err != nil {
+				return nil, err
+			}
+			m.WorkspacePath, m.Steps = turn.WorkspacePath, turn.Steps
+		} else if stepsJSON != "" && stepsJSON != "[]" {
 			_ = json.Unmarshal([]byte(stepsJSON), &m.Steps)
 		}
 		if usageJSON != "" {

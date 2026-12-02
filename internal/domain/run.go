@@ -79,6 +79,8 @@ type Run struct {
 	ID                 string                   `json:"id"`
 	TaskID             string                   `json:"taskId"`
 	ProjectID          string                   `json:"projectId"`
+	LastEventSeq       int64                    `json:"lastEventSeq,omitempty"`
+	RunnerID           string                   `json:"runnerId,omitempty"`
 	WorkflowTemplateID string                   `json:"workflowTemplateId"`
 	TemplateSnapshot   WorkflowTemplate         `json:"templateSnapshot"`
 	FlowSnapshot       *DeliveryFlow            `json:"flowSnapshot,omitempty"`

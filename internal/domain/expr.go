@@ -3,11 +3,14 @@ package domain
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type exprTokKind int
@@ -51,8 +54,9 @@ func tokenizeExpr(src string) ([]exprToken, error) {
 	n := len(src)
 	for i < n {
 		c := src[i]
-		if unicode.IsSpace(rune(c)) {
-			i++
+		r, size := utf8.DecodeRuneInString(src[i:])
+		if unicode.IsSpace(r) {
+			i += size
 			continue
 		}
 		if i+1 < n {
@@ -183,7 +187,7 @@ func tokenizeExpr(src string) ([]exprToken, error) {
 					toks = append(toks, exprToken{kind: tokIdent, val: ident, pos: start})
 				}
 			} else {
-				return nil, fmt.Errorf("表达式存在不支持的字符 %q (位置 %d)", string(c), i)
+				return nil, fmt.Errorf("表达式存在不支持的字符 %q (位置 %d)", r, i)
 			}
 		}
 	}
@@ -201,7 +205,6 @@ func isIdentContinue(c byte) bool {
 
 type exprNode interface {
 	eval(env map[string]any) (any, error)
-	collectNodeRefs(out map[string]bool)
 }
 
 // Expr is a parsed safe pure-Go expression AST.
@@ -222,7 +225,6 @@ type literalExpr struct {
 }
 
 func (l literalExpr) eval(_ map[string]any) (any, error) { return l.val, nil }
-func (l literalExpr) collectNodeRefs(_ map[string]bool)  {}
 
 type identExpr struct {
 	name string
@@ -234,7 +236,6 @@ func (id identExpr) eval(env map[string]any) (any, error) {
 	}
 	return env[id.name], nil
 }
-func (id identExpr) collectNodeRefs(_ map[string]bool) {}
 
 type memberExpr struct {
 	target exprNode
@@ -247,13 +248,6 @@ func (m memberExpr) eval(env map[string]any) (any, error) {
 		return nil, err
 	}
 	return lookupField(base, m.field), nil
-}
-
-func (m memberExpr) collectNodeRefs(out map[string]bool) {
-	if id, ok := m.target.(identExpr); ok && id.name == "nodes" && m.field != "" {
-		out[m.field] = true
-	}
-	m.target.collectNodeRefs(out)
 }
 
 type indexExpr struct {
@@ -275,29 +269,19 @@ func (ix indexExpr) eval(env map[string]any) (any, error) {
 		return lookupField(base, k), nil
 	default:
 		if num, ok := asFloat(k); ok {
-			idx := int(num)
 			rv := reflect.ValueOf(base)
 			if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
-				if idx < 0 || idx >= rv.Len() {
+				// The exclusive int bound is an exact power of two, even on 64-bit hosts.
+				if math.IsNaN(num) || math.IsInf(num, 0) || math.Trunc(num) != num || num < 0 || num >= -float64(math.MinInt) {
 					return nil, nil
 				}
-				return rv.Index(idx).Interface(), nil
+				if idx := int(num); idx < rv.Len() {
+					return rv.Index(idx).Interface(), nil
+				}
 			}
 		}
 	}
 	return nil, nil
-}
-
-func (ix indexExpr) collectNodeRefs(out map[string]bool) {
-	if id, ok := ix.target.(identExpr); ok && id.name == "nodes" {
-		if lit, ok := ix.index.(literalExpr); ok {
-			if s, ok := lit.val.(string); ok && s != "" {
-				out[s] = true
-			}
-		}
-	}
-	ix.target.collectNodeRefs(out)
-	ix.index.collectNodeRefs(out)
 }
 
 type unaryExpr struct {
@@ -316,15 +300,13 @@ func (u unaryExpr) eval(env map[string]any) (any, error) {
 	case tokMinus:
 		num, ok := asFloat(v)
 		if !ok {
-			return nil, fmt.Errorf("一元负号只能作用于数字，实际值=%v", v)
+			return nil, fmt.Errorf("一元负号只能作用于数字，实际类型为 %T", v)
 		}
 		return -num, nil
 	default:
 		return nil, fmt.Errorf("未知一元操作符")
 	}
 }
-
-func (u unaryExpr) collectNodeRefs(out map[string]bool) { u.body.collectNodeRefs(out) }
 
 type binaryExpr struct {
 	op    exprTokKind
@@ -392,11 +374,6 @@ func (b binaryExpr) eval(env map[string]any) (any, error) {
 		}
 	}
 	return nil, fmt.Errorf("未知二元操作符")
-}
-
-func (b binaryExpr) collectNodeRefs(out map[string]bool) {
-	b.left.collectNodeRefs(out)
-	b.right.collectNodeRefs(out)
 }
 
 type callExpr struct {
@@ -506,12 +483,6 @@ func (c callExpr) eval(env map[string]any) (any, error) {
 	}
 }
 
-func (c callExpr) collectNodeRefs(out map[string]bool) {
-	for _, a := range c.args {
-		a.collectNodeRefs(out)
-	}
-}
-
 type exprParser struct {
 	toks []exprToken
 	pos  int
@@ -532,152 +503,147 @@ func (p *exprParser) next() exprToken {
 	return t
 }
 
-func (p *exprParser) parseOr() (exprNode, error) {
-	left, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	for p.peek().kind == tokOr {
-		op := p.next().kind
-		right, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		left = binaryExpr{op: op, left: left, right: right}
-	}
-	return left, nil
+const maxExprDepth = 64
+
+var errExprDepth = fmt.Errorf("表达式嵌套深度超过 %d 层", maxExprDepth)
+
+type parsedExpr struct {
+	node  exprNode
+	depth int
 }
 
-func (p *exprParser) parseAnd() (exprNode, error) {
-	left, err := p.parseEq()
-	if err != nil {
-		return nil, err
+func binaryPrecedence(op exprTokKind) int {
+	switch op {
+	case tokOr:
+		return 1
+	case tokAnd:
+		return 2
+	case tokEq, tokNeq:
+		return 3
+	case tokLt, tokLte, tokGt, tokGte:
+		return 4
+	default:
+		return 0
 	}
-	for p.peek().kind == tokAnd {
-		op := p.next().kind
-		right, err := p.parseEq()
-		if err != nil {
-			return nil, err
-		}
-		left = binaryExpr{op: op, left: left, right: right}
-	}
-	return left, nil
 }
 
-func (p *exprParser) parseEq() (exprNode, error) {
-	left, err := p.parseCmp()
+// remaining bounds recursive descent. The returned depth also bounds trees
+// built iteratively by left-associative operators and postfix accesses.
+func (p *exprParser) parseBinary(minPrecedence, remaining int) (parsedExpr, error) {
+	left, err := p.parseUnary(remaining)
 	if err != nil {
-		return nil, err
-	}
-	for p.peek().kind == tokEq || p.peek().kind == tokNeq {
-		op := p.next().kind
-		right, err := p.parseCmp()
-		if err != nil {
-			return nil, err
-		}
-		left = binaryExpr{op: op, left: left, right: right}
-	}
-	return left, nil
-}
-
-func (p *exprParser) parseCmp() (exprNode, error) {
-	left, err := p.parseUnary()
-	if err != nil {
-		return nil, err
-	}
-	for p.peek().kind == tokLt || p.peek().kind == tokLte || p.peek().kind == tokGt || p.peek().kind == tokGte {
-		op := p.next().kind
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		left = binaryExpr{op: op, left: left, right: right}
-	}
-	return left, nil
-}
-
-func (p *exprParser) parseUnary() (exprNode, error) {
-	if p.peek().kind == tokBang || p.peek().kind == tokMinus {
-		op := p.next().kind
-		body, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		return unaryExpr{op: op, body: body}, nil
-	}
-	return p.parsePostfix()
-}
-
-func (p *exprParser) parsePostfix() (exprNode, error) {
-	base, err := p.parsePrimary()
-	if err != nil {
-		return nil, err
+		return parsedExpr{}, err
 	}
 	for {
+		prec := binaryPrecedence(p.peek().kind)
+		if prec < minPrecedence {
+			return left, nil
+		}
+		if left.depth >= remaining {
+			return parsedExpr{}, errExprDepth
+		}
+		op := p.next().kind
+		right, err := p.parseBinary(prec+1, remaining-1)
+		if err != nil {
+			return parsedExpr{}, err
+		}
+		left = parsedExpr{binaryExpr{op: op, left: left.node, right: right.node}, 1 + max(left.depth, right.depth)}
+	}
+}
+
+func (p *exprParser) parseUnary(remaining int) (parsedExpr, error) {
+	if remaining < 0 {
+		return parsedExpr{}, errExprDepth
+	}
+	if p.peek().kind == tokBang || p.peek().kind == tokMinus {
+		op := p.next().kind
+		body, err := p.parseUnary(remaining - 1)
+		if err != nil {
+			return parsedExpr{}, err
+		}
+		return parsedExpr{unaryExpr{op: op, body: body.node}, 1 + body.depth}, nil
+	}
+	return p.parsePostfix(remaining)
+}
+
+func (p *exprParser) parsePostfix(remaining int) (parsedExpr, error) {
+	base, err := p.parsePrimary(remaining)
+	if err != nil {
+		return parsedExpr{}, err
+	}
+	for p.peek().kind == tokDot || p.peek().kind == tokLBracket {
+		if base.depth >= remaining {
+			return parsedExpr{}, errExprDepth
+		}
 		switch p.peek().kind {
 		case tokDot:
 			p.next()
 			fieldTok := p.peek()
 			if fieldTok.kind != tokIdent && fieldTok.kind != tokBool && fieldTok.kind != tokNull {
-				return nil, fmt.Errorf("'.' 后期望字段名，实际为 %q", fieldTok.val)
+				return parsedExpr{}, fmt.Errorf("'.' 后期望字段名，实际为 %q", fieldTok.val)
 			}
 			p.next()
-			base = memberExpr{target: base, field: fieldTok.val}
+			base = parsedExpr{memberExpr{target: base.node, field: fieldTok.val}, 1 + base.depth}
 		case tokLBracket:
 			p.next()
-			idx, err := p.parseOr()
+			idx, err := p.parseBinary(1, remaining-1)
 			if err != nil {
-				return nil, err
+				return parsedExpr{}, err
 			}
 			if p.peek().kind != tokRBracket {
-				return nil, fmt.Errorf("缺少右括号 ']'")
+				return parsedExpr{}, fmt.Errorf("缺少右括号 ']'")
 			}
 			p.next()
-			base = indexExpr{target: base, index: idx}
-		default:
-			return base, nil
+			base = parsedExpr{indexExpr{target: base.node, index: idx.node}, 1 + max(base.depth, idx.depth)}
 		}
 	}
+	return base, nil
 }
 
-func (p *exprParser) parsePrimary() (exprNode, error) {
+func (p *exprParser) parsePrimary(remaining int) (parsedExpr, error) {
 	t := p.peek()
 	switch t.kind {
 	case tokLParen:
 		p.next()
-		inner, err := p.parseOr()
+		inner, err := p.parseBinary(1, remaining-1)
 		if err != nil {
-			return nil, err
+			return parsedExpr{}, err
 		}
 		if p.peek().kind != tokRParen {
-			return nil, fmt.Errorf("缺少右括号 ')'")
+			return parsedExpr{}, fmt.Errorf("缺少右括号 ')'")
 		}
 		p.next()
+		inner.depth++
 		return inner, nil
 	case tokString:
 		p.next()
-		return literalExpr{val: t.val}, nil
+		return parsedExpr{node: literalExpr{val: t.val}}, nil
 	case tokNumber:
 		p.next()
-		return literalExpr{val: t.num}, nil
+		return parsedExpr{node: literalExpr{val: t.num}}, nil
 	case tokBool:
 		p.next()
-		return literalExpr{val: t.b}, nil
+		return parsedExpr{node: literalExpr{val: t.b}}, nil
 	case tokNull:
 		p.next()
-		return literalExpr{val: nil}, nil
+		return parsedExpr{node: literalExpr{val: nil}}, nil
 	case tokIdent:
 		p.next()
 		if p.peek().kind == tokLParen {
 			p.next()
+			if remaining == 0 {
+				return parsedExpr{}, errExprDepth
+			}
+			depth := 1
 			var args []exprNode
 			if p.peek().kind != tokRParen {
 				for {
-					arg, err := p.parseOr()
+					arg, err := p.parseBinary(1, remaining-1)
 					if err != nil {
-						return nil, err
+						return parsedExpr{}, err
 					}
-					args = append(args, arg)
+					args = append(args, arg.node)
+					depth = max(depth, 1+arg.depth)
 					if p.peek().kind == tokComma {
 						p.next()
 						continue
@@ -686,25 +652,20 @@ func (p *exprParser) parsePrimary() (exprNode, error) {
 				}
 			}
 			if p.peek().kind != tokRParen {
-				return nil, fmt.Errorf("函数调用 %s 缺少右括号 ')'", t.val)
+				return parsedExpr{}, fmt.Errorf("函数调用 %s 缺少右括号 ')'", t.val)
 			}
 			p.next()
-			switch t.val {
-			case "length", "contains", "any", "all", "filter":
-			default:
-				return nil, fmt.Errorf("不支持的函数 %q", t.val)
-			}
 			if (t.val == "length" && len(args) != 1) ||
 				(t.val == "contains" && len(args) != 2) ||
 				((t.val == "any" || t.val == "all") && (len(args) < 1 || len(args) > 2)) ||
 				(t.val == "filter" && len(args) != 2) {
-				return nil, fmt.Errorf("函数 %s() 参数数量不合法", t.val)
+				return parsedExpr{}, fmt.Errorf("函数 %s() 参数数量不合法", t.val)
 			}
-			return callExpr{fn: t.val, args: args}, nil
+			return parsedExpr{callExpr{fn: t.val, args: args}, depth}, nil
 		}
-		return identExpr{name: t.val}, nil
+		return parsedExpr{node: identExpr{name: t.val}}, nil
 	default:
-		return nil, fmt.Errorf("表达式语法错误，意外标记 %q (位置 %d)", t.val, t.pos)
+		return parsedExpr{}, fmt.Errorf("表达式语法错误，意外标记 %q (位置 %d)", t.val, t.pos)
 	}
 }
 
@@ -719,14 +680,14 @@ func ParseExpr(src string) (Expr, error) {
 		return Expr{}, err
 	}
 	p := &exprParser{toks: toks}
-	root, err := p.parseOr()
+	root, err := p.parseBinary(1, maxExprDepth)
 	if err != nil {
 		return Expr{}, err
 	}
 	if p.peek().kind != tokEOF {
 		return Expr{}, fmt.Errorf("表达式末尾存在多余标记 %q", p.peek().val)
 	}
-	return Expr{root: root}, nil
+	return Expr{root: root.node}, nil
 }
 
 // EvalExpr parses and evaluates src against env.
@@ -747,22 +708,84 @@ func EvalBoolExpr(src string, env map[string]any) (bool, error) {
 	return IsExprTruthy(v), nil
 }
 
-// ExtractReferencedNodeIDs returns all distinct <id> tokens referenced via nodes.<id> or nodes["<id>"].
+// collectPlanRefs checks that each read from nodes identifies a statically
+// verifiable dependency. Evaluation of ordinary expressions allows dynamic keys.
+func collectPlanRefs(n exprNode, refs map[string]bool) error {
+	switch n := n.(type) {
+	case memberExpr:
+		if id, ok := n.target.(identExpr); ok && id.name == "nodes" {
+			refs[n.field] = true
+			return nil
+		}
+		return collectPlanRefs(n.target, refs)
+	case indexExpr:
+		if id, ok := n.target.(identExpr); ok && id.name == "nodes" {
+			lit, _ := n.index.(literalExpr)
+			key, ok := lit.val.(string)
+			if !ok || key == "" {
+				return fmt.Errorf("nodes 的索引必须是非空字符串字面量")
+			}
+			refs[key] = true
+			return nil
+		}
+		if err := collectPlanRefs(n.target, refs); err != nil {
+			return err
+		}
+		return collectPlanRefs(n.index, refs)
+	case identExpr:
+		if n.name == "nodes" {
+			return fmt.Errorf("计划表达式访问 nodes 时须指定节点 id")
+		}
+	case unaryExpr:
+		return collectPlanRefs(n.body, refs)
+	case binaryExpr:
+		if err := collectPlanRefs(n.left, refs); err != nil {
+			return err
+		}
+		return collectPlanRefs(n.right, refs)
+	case callExpr:
+		switch n.fn {
+		case "contains":
+			// A membership test with a literal key identifies one dependency too.
+			if id, ok := n.args[0].(identExpr); ok && id.name == "nodes" {
+				lit, _ := n.args[1].(literalExpr)
+				if key, ok := lit.val.(string); ok && key != "" {
+					refs[key] = true
+					return nil
+				}
+			}
+		case "length", "any", "all", "filter":
+		default:
+			return fmt.Errorf("不支持的函数 %q", n.fn)
+		}
+		for _, arg := range n.args {
+			if err := collectPlanRefs(arg, refs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ExtractReferencedNodeIDs checks a plan expression and returns its distinct node IDs.
 func ExtractReferencedNodeIDs(src string) ([]string, error) {
 	e, err := ParseExpr(src)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]bool)
-	e.root.collectNodeRefs(seen)
+	if err := collectPlanRefs(e.root, seen); err != nil {
+		return nil, err
+	}
 	out := make([]string, 0, len(seen))
 	for k := range seen {
 		out = append(out, k)
 	}
+	slices.Sort(out)
 	return out, nil
 }
 
-var templateExprPattern = regexp.MustCompile(`\{\{([^{}]+)\}\}`)
+var templateExprPattern = regexp.MustCompile(`\{\{([^{}]*)\}\}`)
 
 // RenderExprTemplate replaces {{expr}} placeholders in tmpl safely using env.
 func RenderExprTemplate(tmpl string, env map[string]any) string {
@@ -795,7 +818,7 @@ func RenderExprTemplate(tmpl string, env map[string]any) string {
 		default:
 			b, err := json.Marshal(typed)
 			if err != nil {
-				return fmt.Sprint(typed)
+				return ""
 			}
 			return string(b)
 		}
@@ -844,34 +867,32 @@ func withItemEnv(base map[string]any, item any, idx int) map[string]any {
 }
 
 func lookupField(base any, field string) any {
-	switch m := base.(type) {
-	case map[string]any:
+	if m, ok := base.(map[string]any); ok {
 		return m[field]
-	case map[string]string:
-		return m[field]
-	default:
-		rv := reflect.ValueOf(base)
-		if rv.Kind() == reflect.Ptr {
-			if rv.IsNil() {
-				return nil
-			}
-			rv = rv.Elem()
+	}
+	rv := reflect.ValueOf(base)
+	if rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return nil
 		}
-		if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
-			val := rv.MapIndex(reflect.ValueOf(field))
-			if !val.IsValid() {
-				return nil
-			}
+		rv = rv.Elem()
+	}
+	if rv.Kind() == reflect.Map && rv.Type().Key().Kind() == reflect.String {
+		val := rv.MapIndex(reflect.ValueOf(field).Convert(rv.Type().Key()))
+		if val.IsValid() {
 			return val.Interface()
 		}
-		if rv.Kind() == reflect.Struct {
-			rt := rv.Type()
-			for i := 0; i < rt.NumField(); i++ {
-				sf := rt.Field(i)
-				tag := strings.Split(sf.Tag.Get("json"), ",")[0]
-				if tag == field || strings.EqualFold(sf.Name, field) {
-					return rv.Field(i).Interface()
-				}
+	}
+	if rv.Kind() == reflect.Struct {
+		rt := rv.Type()
+		for i := 0; i < rt.NumField(); i++ {
+			sf := rt.Field(i)
+			tag, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
+			if !sf.IsExported() || tag == "-" {
+				continue
+			}
+			if (tag != "" && tag == field) || strings.EqualFold(sf.Name, field) {
+				return rv.Field(i).Interface()
 			}
 		}
 	}
@@ -915,6 +936,8 @@ func compareValues(a, b any) (int, bool) {
 	if fa, okA := asFloat(a); okA {
 		if fb, okB := asFloat(b); okB {
 			switch {
+			case math.IsNaN(fa) || math.IsNaN(fb):
+				return 0, false
 			case fa < fb:
 				return -1, true
 			case fa > fb:
@@ -976,7 +999,7 @@ func exprContains(container, needle any) bool {
 		}
 	case reflect.Map:
 		if ks, ok := needle.(string); ok && rv.Type().Key().Kind() == reflect.String {
-			return rv.MapIndex(reflect.ValueOf(ks)).IsValid()
+			return rv.MapIndex(reflect.ValueOf(ks).Convert(rv.Type().Key())).IsValid()
 		}
 	}
 	return false

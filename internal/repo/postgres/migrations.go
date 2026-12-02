@@ -26,7 +26,6 @@ CREATE TABLE IF NOT EXISTS projects (
 	default_workflow_id TEXT NOT NULL,
 	default_model_alias TEXT NOT NULL DEFAULT 'implementer',
 	model_aliases_json JSONB NOT NULL DEFAULT '{}',
-	checker_profile_ref TEXT NOT NULL DEFAULT '',
 	knowledge_dir TEXT NOT NULL DEFAULT '',
 	preview_url_template TEXT NOT NULL DEFAULT '',
 	created_at TIMESTAMPTZ NOT NULL,
@@ -76,6 +75,7 @@ CREATE TABLE IF NOT EXISTS breakpoint_events (
 CREATE INDEX IF NOT EXISTS idx_breakpoint_events_task_id ON breakpoint_events(task_id);
 
 CREATE TABLE IF NOT EXISTS runs (
+	runner_id TEXT NOT NULL DEFAULT '',
 	repo_workspaces_json JSONB NOT NULL DEFAULT '{}',
 	id TEXT PRIMARY KEY,
 	task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	updated_at TIMESTAMPTZ NOT NULL,
 	completed_at TIMESTAMPTZ
 );
+CREATE INDEX IF NOT EXISTS idx_runs_project_created ON runs(project_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);
 
 CREATE TABLE IF NOT EXISTS node_activations (
@@ -159,6 +160,13 @@ CREATE TABLE IF NOT EXISTS attempt_events (
 	payload_json JSONB NOT NULL DEFAULT '{}',
 	created_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE attempt_events ALTER COLUMN attempt_id DROP NOT NULL;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='runs' AND column_name='last_event_seq') THEN
+  ALTER TABLE runs ADD COLUMN last_event_seq BIGINT NOT NULL DEFAULT 0;
+  UPDATE runs r SET last_event_seq=e.seq FROM (SELECT run_id, MAX(seq) AS seq FROM attempt_events GROUP BY run_id) e WHERE e.run_id=r.id;
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_attempt_events_attempt_seq ON attempt_events(attempt_id, seq);
 CREATE INDEX IF NOT EXISTS idx_attempt_events_run_seq ON attempt_events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_attempt_events_run_position ON attempt_events(run_id, created_at, seq, id);
@@ -396,20 +404,6 @@ CREATE TABLE IF NOT EXISTS harness_bindings (
 );
 CREATE INDEX IF NOT EXISTS idx_harness_bindings_project ON harness_bindings(project_id, asset_id);
 
-CREATE TABLE IF NOT EXISTS harness_sync_files (
-	id TEXT PRIMARY KEY,
-	project_id TEXT NOT NULL,
-	repo_key TEXT NOT NULL DEFAULT '',
-	checkout_root TEXT NOT NULL,
-	rel_path TEXT NOT NULL,
-	target_format TEXT NOT NULL,
-	asset_id TEXT NOT NULL,
-	version_id TEXT NOT NULL,
-	file_sha256 TEXT NOT NULL,
-	synced_at TIMESTAMPTZ NOT NULL,
-	UNIQUE(checkout_root, rel_path)
-);
-CREATE INDEX IF NOT EXISTS idx_harness_sync_project ON harness_sync_files(project_id, repo_key);
 CREATE INDEX IF NOT EXISTS idx_node_attempts_plan_node ON node_attempts(activation_id, plan_node_id);
 ALTER TABLE knowledge_items ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'human';
 ALTER TABLE knowledge_items ADD COLUMN IF NOT EXISTS source_task_id TEXT NOT NULL DEFAULT '';
@@ -426,6 +420,10 @@ DO $$ BEGIN
   ALTER TABLE knowledge_items DROP COLUMN repo;
  END IF;
 END $$;
+CREATE TABLE IF NOT EXISTS schema_backfills (name TEXT PRIMARY KEY);
+DO $$ DECLARE attempt RECORD; artifacts JSONB; BEGIN
+ INSERT INTO schema_backfills VALUES ('knowledge_provenance_v1') ON CONFLICT DO NOTHING;
+ IF NOT FOUND THEN RETURN; END IF;
 UPDATE knowledge_items SET kind = CASE kind
  WHEN 'architecture' THEN 'technical'
  WHEN 'plan_template' THEN 'reference' WHEN 'prd_template' THEN 'reference' WHEN 'runbook' THEN 'reference'
@@ -433,7 +431,6 @@ UPDATE knowledge_items SET kind = CASE kind
  WHERE kind IN ('architecture','plan_template','prd_template','runbook','redline_candidate','lesson');
 UPDATE knowledge_items SET source_type = 'seed' WHERE id LIKE 'rh-know-%' AND source_type = 'human';
 UPDATE knowledge_items SET source_type = 'distill' WHERE status = 'candidate' AND source_type = 'human';
-DO $$ DECLARE attempt RECORD; artifacts JSONB; BEGIN
  FOR attempt IN SELECT task_id, run_id, artifacts_json FROM node_attempts
   WHERE node_key = 'distill' AND status = 'succeeded' AND artifacts_json LIKE '%"candidateIds"%'
   ORDER BY started_at DESC, id DESC
@@ -469,9 +466,11 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_access_created ON knowledge_access_logs
 CREATE INDEX IF NOT EXISTS idx_knowledge_access_item ON knowledge_access_logs(knowledge_item_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_knowledge_access_run ON knowledge_access_logs(run_id, created_at ASC);
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS human_takeover_json JSONB NOT NULL DEFAULT 'null';
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS runner_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS workspace_mode TEXT NOT NULL DEFAULT '';
 
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS default_stage_owners_json JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE human_gates ADD COLUMN IF NOT EXISTS resolved_by TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS current_assignee_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stage_owners_json JSONB NOT NULL DEFAULT '{}';
@@ -488,6 +487,16 @@ CREATE TABLE IF NOT EXISTS users (
  password_hash TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL,
  updated_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_runner_tokens (
+ token_sha256 TEXT PRIMARY KEY,
+ token_prefix TEXT NOT NULL,
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ label TEXT NOT NULL DEFAULT '',
+ created_at TIMESTAMPTZ NOT NULL,
+ revoked_at TIMESTAMPTZ,
+ UNIQUE (user_id, token_prefix)
 );
 
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -514,6 +523,18 @@ CREATE TABLE IF NOT EXISTS task_assignment_events (
 );
 CREATE INDEX IF NOT EXISTS idx_task_assignment_events_task ON task_assignment_events(task_id, created_at DESC);
 
+-- Preserve the earliest recorded handoff for tasks that went through rework.
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='tasks' AND column_name='first_ready_for_accept_at') THEN
+  ALTER TABLE tasks ADD COLUMN first_ready_for_accept_at TIMESTAMPTZ;
+  UPDATE tasks t SET first_ready_for_accept_at = LEAST(t.ready_for_accept_at, e.first_handoff)
+   FROM (SELECT task_id, MIN(created_at) AS first_handoff FROM task_assignment_events WHERE reason='ready_for_accept' GROUP BY task_id) e
+   WHERE e.task_id=t.id;
+  UPDATE tasks SET first_ready_for_accept_at=ready_for_accept_at
+   WHERE first_ready_for_accept_at IS NULL AND ready_for_accept_at IS NOT NULL;
+ END IF;
+END $$;
+
 CREATE TABLE IF NOT EXISTS notifications (
  id TEXT PRIMARY KEY,
  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -535,6 +556,8 @@ ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS decided_by_user_id TEX
 ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS confirmed_ac_ids_json JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE acceptance_decisions ADD COLUMN IF NOT EXISTS confirmed_manual_items_json JSONB NOT NULL DEFAULT '[]';
 
+ALTER TABLE projects DROP COLUMN IF EXISTS checker_profile_ref;
+DROP TABLE IF EXISTS harness_sync_files;
 `
 
 // ConnectDatabase opens the target, creating it through the maintenance database on first use.
@@ -591,7 +614,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('agentplatform schema'))"); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, schema)
+		_, err := tx.Exec(ctx, "SELECT set_config('search_path', quote_ident(current_schema()), true);"+schema)
 		return err
 	})
 }

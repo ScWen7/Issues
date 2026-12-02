@@ -2,6 +2,8 @@ package bootstrap_test
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,6 +13,45 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/repo/pgtest"
 )
+
+func TestReportHubSeedWorkspaceDiscovery(t *testing.T) {
+	store := pgtest.Open(t)
+	ctx := t.Context()
+	seed := func() domain.Project {
+		t.Helper()
+		if err := bootstrap.EnsureDefaults(ctx, store, knowledge.NewService(store)); err != nil {
+			t.Fatal(err)
+		}
+		p, err := store.GetProject(ctx, bootstrap.DefaultReportHubProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AGENTPLATFORM_SEED_REPORTHUB_ROOT", "")
+	serviceDir := t.TempDir()
+	t.Chdir(serviceDir)
+	if err := os.Mkdir(filepath.Join(serviceDir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p := seed()
+	if p.RepoPath != "" || len(p.Repos) != 0 || p.DefaultWorkflowID != domain.TemplateIDStandardDelivery {
+		t.Fatalf("expected a logical project without a checkout, got %+v", p)
+	}
+	root := t.TempDir()
+	for _, name := range []string{"reportHub-base", "reportHub-api"} {
+		if err := os.MkdirAll(filepath.Join(root, name, ".git"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("AGENTPLATFORM_SEED_REPORTHUB_ROOT", root)
+	p = seed()
+	if p.RepoPath != root || len(p.Repos) != 2 || !p.Repos[0].Primary ||
+		p.Repos[0].Path != filepath.Join(root, "reportHub-api") || p.Repos[1].Name != "reportHub-base" {
+		t.Fatalf("expected configured repositories, got %+v", p)
+	}
+}
 
 func TestEnsureDefaultsIdempotent(t *testing.T) {
 	ctx := context.Background()

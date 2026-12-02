@@ -13,11 +13,43 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
 
-const (
-	DefaultReportHubProjectID     = "reporthub"
-	DefaultReportHubWorkspaceRoot = "/Users/scwen/ReportExcel"
-	DefaultReportHubRepoPath      = "/Users/scwen/ReportExcel/reportHub-api"
+const DefaultReportHubProjectID = "reporthub"
+
+// Keep the legacy path exports for callers that probe the developer checkout.
+// A missing home directory must never turn either path into a relative lookup.
+var (
+	DefaultReportHubWorkspaceRoot = reportHubHomePath("ReportExcel")
+	DefaultReportHubRepoPath      = reportHubHomePath("ReportExcel", "reportHub-api")
 )
+
+func reportHubHomePath(parts ...string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(append([]string{home}, parts...)...)
+}
+
+func reportHubSeedWorkspace() (string, []domain.ProjectRepo) {
+	root := os.Getenv("AGENTPLATFORM_SEED_REPORTHUB_ROOT")
+	if root == "" {
+		root = reportHubHomePath("ReportExcel")
+	}
+	if root == "" {
+		return "", nil
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", nil
+	}
+	if repos := discoverReportHubRepos(root); len(repos) > 0 {
+		return root, repos
+	}
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		return root, []domain.ProjectRepo{{Name: filepath.Base(root), Path: root, Primary: true}}
+	}
+	return "", nil
+}
 
 func discoverReportHubRepos(root string) []domain.ProjectRepo {
 	entries, err := os.ReadDir(root)
@@ -64,25 +96,14 @@ func discoverReportHubRepos(root string) []domain.ProjectRepo {
 func EnsureDefaults(ctx context.Context, store repo.Store, knowledgeSvc *knowledge.Service) error {
 	now := time.Now().UTC()
 
-	workspaceRoot := DefaultReportHubWorkspaceRoot
-	discoveredRepos := discoverReportHubRepos(workspaceRoot)
-	if len(discoveredRepos) == 0 {
-		if _, err := os.Stat(DefaultReportHubRepoPath); err == nil {
-			workspaceRoot = DefaultReportHubRepoPath
-			discoveredRepos = []domain.ProjectRepo{{Name: "reportHub-api", Path: DefaultReportHubRepoPath, Primary: true}}
-		} else if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-			workspaceRoot = cwd
-		}
-	}
+	workspaceRoot, discoveredRepos := reportHubSeedWorkspace()
 
 	existing, err := store.GetProject(ctx, DefaultReportHubProjectID)
 	if err == nil {
 		needsUpdate := false
-		if len(existing.Repos) == 0 && len(discoveredRepos) > 0 {
-			// Upgrade single-repo ReportHub seed to full multi-repo workspace!
-			if existing.RepoPath == DefaultReportHubRepoPath {
-				existing.RepoPath = workspaceRoot
-			}
+		if len(existing.Repos) == 0 && len(discoveredRepos) > 0 &&
+			(existing.RepoPath == "" || existing.RepoPath == workspaceRoot || existing.RepoPath == DefaultReportHubRepoPath) {
+			existing.RepoPath = workspaceRoot
 			existing.Repos = discoveredRepos
 			needsUpdate = true
 		}

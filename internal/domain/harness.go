@@ -152,20 +152,6 @@ func (b HarnessBinding) EffectiveMode() HarnessBindingMode {
 	return HarnessModeDefault
 }
 
-// HarnessSyncFile tracks a platform-managed Rule/Skill file synced into a business repo checkout.
-type HarnessSyncFile struct {
-	ID           string    `json:"id"`
-	ProjectID    string    `json:"projectId"`
-	RepoKey      string    `json:"repoKey,omitempty"`
-	CheckoutRoot string    `json:"checkoutRoot"`
-	RelPath      string    `json:"relPath"`
-	TargetFormat string    `json:"targetFormat"`
-	AssetID      string    `json:"assetId"`
-	VersionID    string    `json:"versionId"`
-	FileSHA256   string    `json:"fileSha256"`
-	SyncedAt     time.Time `json:"syncedAt"`
-}
-
 // HarnessResolvedItem captures one published asset version selected for a specific scope.
 type HarnessResolvedItem struct {
 	AssetID          string             `json:"assetId"`
@@ -217,11 +203,20 @@ func (s *HarnessSnapshot) ForStep(planNodeKey, stepKey string) *HarnessStepSnaps
 	if s == nil || len(s.Steps) == 0 {
 		return nil
 	}
-	if step, ok := s.Steps[HarnessStepSnapshotKey(planNodeKey, stepKey)]; ok {
-		cp := step
-		return &cp
+	planNodeKey = strings.TrimSpace(planNodeKey)
+	step, ok := s.Steps[HarnessStepSnapshotKey(planNodeKey, stepKey)]
+	if !ok {
+		parent, suffix, child := strings.Cut(planNodeKey, "[")
+		if !child || parent == "" || !strings.HasSuffix(suffix, "]") || len(suffix) < 2 {
+			return nil
+		}
+		step, ok = s.Steps[HarnessStepSnapshotKey(parent, stepKey)]
+		if !ok {
+			return nil
+		}
+		step.PlanNodeKey = planNodeKey
 	}
-	return nil
+	return &step
 }
 
 // VersionDigest returns a deterministic SHA-256 digest representing every frozen step/version pair.

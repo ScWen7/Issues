@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"maps"
 	"strings"
 	"testing"
 )
@@ -63,7 +64,7 @@ func TestExprEvalAndExtractRefs(t *testing.T) {
 
 func TestValidateExecutionPlanRules(t *testing.T) {
 	cat := PlanCatalog{
-		ProjectID: "proj-1",
+		ProjectID:   "proj-1",
 		MaxParallel: 2,
 		SubSOPs: []PlanCatalogSOPItem{
 			{SOPKey: "default", Name: "默认"},
@@ -181,4 +182,94 @@ func TestValidateExecutionPlanRules(t *testing.T) {
 			t.Fatalf("expected overlapping loop range error")
 		}
 	})
+}
+
+func TestExecutionPlanAdmissionErrors(t *testing.T) {
+	cat := PlanCatalog{SubSOPs: []PlanCatalogSOPItem{{SOPKey: "default"}, {SOPKey: "bad/key"}}}
+	prompt := &PlanCheckpointSpec{Prompt: "review"}
+	items := &PlanForEachSpec{Items: []any{"a"}}
+	loop := &PlanLoopSpec{BackTo: "b", Until: "true"}
+	for _, tt := range []struct {
+		name    string
+		node    PlanNodeSpec
+		message string
+	}{
+		{"duplicate normalized ID", PlanNodeSpec{ID: " a "}, "重复"},
+		{"invalid ID", PlanNodeSpec{ID: "-bad"}, "不合法"},
+		{"overlong ID", PlanNodeSpec{ID: strings.Repeat("a", 49)}, "不合法"},
+		{"self dependency", PlanNodeSpec{Needs: []string{" b "}}, "自身"},
+		{"unknown dependency", PlanNodeSpec{Needs: []string{"missing"}}, "不存在"},
+		{"unknown kind", PlanNodeSpec{Kind: "unknown"}, "kind"},
+		{"invalid catalog slug", PlanNodeSpec{SOPKey: "bad/key"}, "sopKey"},
+		{"reserved SOP", PlanNodeSpec{SOPKey: SOPKeyFinalGate}, "保留"},
+		{"when syntax", PlanNodeSpec{When: "a &&"}, "when"},
+		{"unknown call in skipped branch", PlanNodeSpec{When: "true || unknown_call()"}, "不支持的函数"},
+		{"dynamic node read", PlanNodeSpec{When: "nodes[nodes.a.output.key].status", Needs: []string{"a"}}, "索引"},
+		{"checkpoint missing kind", PlanNodeSpec{Checkpoint: prompt}, "kind"},
+		{"checkpoint missing prompt", PlanNodeSpec{Kind: PlanNodeKindCheckpoint, Checkpoint: &PlanCheckpointSpec{Prompt: "  "}}, "prompt"},
+		{"checkpoint with iteration", PlanNodeSpec{Kind: PlanNodeKindCheckpoint, Checkpoint: prompt, ForEach: items}, "forEach"},
+		{"checkpoint with loop", PlanNodeSpec{Kind: PlanNodeKindCheckpoint, Checkpoint: prompt, Loop: loop}, "loop"},
+		{"both iterations", PlanNodeSpec{ForEach: items, Loop: loop}, "同时"},
+		{"no items source", PlanNodeSpec{ForEach: &PlanForEachSpec{}}, "二选一"},
+		{"two items sources", PlanNodeSpec{ForEach: &PlanForEachSpec{Items: []any{0}, ItemsExpr: "nodes.a.output"}}, "二选一"},
+		{"items syntax", PlanNodeSpec{ForEach: &PlanForEachSpec{ItemsExpr: "nodes.a["}}, "itemsExpr"},
+		{"items reference to sibling", PlanNodeSpec{ForEach: &PlanForEachSpec{ItemsExpr: "nodes.a.output"}}, "上游"},
+		{"items overflow", PlanNodeSpec{ForEach: &PlanForEachSpec{Items: make([]any, 21)}}, "20"},
+		{"after unknown", PlanNodeSpec{ForEach: &PlanForEachSpec{Items: []any{map[string]any{"id": "x", "after": []string{"y"}}}}}, "不存在"},
+		{"after malformed", PlanNodeSpec{ForEach: &PlanForEachSpec{Items: []any{map[string]any{"id": "x", "after": "y"}}}}, "字符串数组"},
+		{"after truncated", PlanNodeSpec{ForEach: &PlanForEachSpec{MaxItems: 1, Items: []any{
+			map[string]any{"id": "x", "after": []string{"y"}}, map[string]any{"id": "y"},
+		}}}, "maxItems"},
+		{"loop without target", PlanNodeSpec{Loop: &PlanLoopSpec{Until: "true"}}, "backTo"},
+		{"loop target sibling", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "a", Until: "true"}}, "上游"},
+		{"loop missing until", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "b", Until: " "}}, "终止条件"},
+		{"loop until syntax", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "b", Until: "a ||"}}, "until"},
+		{"loop until sibling", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "b", Until: "nodes.a.output"}}, "上游"},
+		{"loop underflow", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "b", Until: "true", MaxIterations: -1}}, "1..10"},
+		{"loop overflow", PlanNodeSpec{Loop: &PlanLoopSpec{BackTo: "b", Until: "true", MaxIterations: 11}}, "1..10"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := tt.node
+			if n.ID == "" {
+				n.ID = "b"
+			}
+			n.Title = "work"
+			plan := ExecutionPlan{Nodes: []PlanNodeSpec{{ID: "a", Title: "root"}, n}}
+			if _, _, err := ValidateExecutionPlan(&plan, cat); err == nil || !strings.Contains(err.Error(), tt.message) {
+				t.Fatalf("wanted %q diagnostic, got %v", tt.message, err)
+			}
+		})
+	}
+}
+
+func TestExecutionPlanValidTopologies(t *testing.T) {
+	cat := PlanCatalog{SubSOPs: []PlanCatalogSOPItem{{SOPKey: ""}}}
+	for rounds, want := range map[int]int{0: 3, 1: 1, 10: 10} {
+		plan := ExecutionPlan{Nodes: []PlanNodeSpec{
+			{ID: "review", Title: "check", Needs: []string{" expand ", "expand", ""}, When: `nodes.root.status == "succeeded"`,
+				Loop: &PlanLoopSpec{BackTo: " review ", Until: " nodes.review.pass >= 1 ", MaxIterations: rounds}},
+			{ID: "other", Title: "independent"},
+			{ID: "root", Title: "collect"},
+			{ID: "expand", Title: "expand", Needs: []string{"root"}, ForEach: &PlanForEachSpec{ItemsExpr: `nodes["root"].output.items`}},
+		}}
+		norm, _, err := ValidateExecutionPlan(&plan, cat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ComputePlanBatches(norm.Nodes)
+		if err != nil || !maps.Equal(got, map[string]int{"root": 0, "other": 0, "expand": 1, "review": 2}) {
+			t.Fatalf("batches = %v, %v", got, err)
+		}
+		node := norm.Nodes[0]
+		if len(node.Needs) != 1 || node.Needs[0] != "expand" || node.Loop.MaxIterations != want ||
+			node.Loop.BackTo != "review" || norm.Nodes[3].ForEach.MaxItems != 20 || plan.Nodes[0].Loop.MaxIterations != rounds {
+			t.Fatalf("wrong defaults or input changed: rounds=%d, node=%+v", rounds, node)
+		}
+	}
+	plan := ExecutionPlan{Nodes: []PlanNodeSpec{{ID: "jobs", Title: "run", ForEach: &PlanForEachSpec{MaxItems: 2, Items: []any{
+		map[string]any{"id": "second", "after": []string{"first"}}, map[string]any{"id": "first"}, "discarded",
+	}}}}}
+	if _, _, err := ValidateExecutionPlan(&plan, cat); err != nil {
+		t.Fatalf("valid bounded item DAG: %v", err)
+	}
 }

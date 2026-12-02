@@ -462,6 +462,9 @@ func isValidStageSOPSlug(s string) bool {
 // ValidateStageSOPKey normalizes sopKey and validates stage-specific rules including
 // reserving non-default keys and _final_gate (check/review steps only) for StageImplement.
 func ValidateStageSOPKey(stageKey StageKey, sopKey string, steps []StepSpec) (string, error) {
+	if !SupportsStageSOP(stageKey) {
+		return "", fmt.Errorf("阶段 %q 不支持配置 SOP", stageKey)
+	}
 	k := strings.TrimSpace(sopKey)
 	if k == "" {
 		k = SOPKeyDefault
