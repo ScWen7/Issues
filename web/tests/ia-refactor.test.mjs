@@ -186,6 +186,30 @@ test('PlatformSettingsView exposes pure platform tabs and scopes rescan button t
   assert.match(runtimeHtml, /重新扫描本机 CLI/)
   assert.match(runtimeHtml, /PostgreSQL/)
 
+  const hintProviders = {
+    ...runtimeProviders,
+    providers: [
+      ...runtimeProviders.providers,
+      {
+        provider: 'http-llm',
+        label: 'HTTP LLM API',
+        binary: '',
+        available: false,
+        hint: '设置 AGENTPLATFORM_LLM_BASE_URL 后可用',
+      },
+    ],
+  }
+  const runtimeHintHtml = renderToStaticMarkup(createElement(PlatformSettingsView, {
+    ...commonProps,
+    runtimeProviders: hintProviders,
+    cliInventory: hintProviders.providers,
+    initialTab: 'runtime',
+  }))
+  assert.match(runtimeHintHtml, /平台服务所在宿主/)
+  assert.match(runtimeHintHtml, /团队在线执行机/)
+  assert.match(runtimeHintHtml, /设置 AGENTPLATFORM_LLM_BASE_URL 后可用/)
+  assert.doesNotMatch(aliasesHtml, /团队在线执行机/)
+
   const projectsHtml = renderToStaticMarkup(createElement(PlatformSettingsView, {
     ...commonProps,
     initialTab: 'projects',
@@ -234,6 +258,27 @@ test('PersonalSettingsView renders user preferences and account security panels'
   assert.match(accountHtml, /@alice/)
   assert.match(accountHtml, /修改登录密码/)
   assert.match(accountHtml, /退出登录/)
+  assert.doesNotMatch(accountHtml, /连接令牌/)
+
+  const runnersHtml = renderToStaticMarkup(createElement(PersonalSettingsView, {
+    currentUser: user,
+    theme: 'light',
+    onChangeTheme: () => {},
+    runtimeProviders,
+    defaultProvider: 'codex',
+    defaultModel: 'gpt-6.2',
+    defaultThinkingLevel: '',
+    onChangeDefaultCli: () => {},
+    initialTab: 'runners',
+    onOpenPlatformRuntime: () => {},
+    onLogout: async () => {},
+    onNotify: () => {},
+  }))
+  assert.match(prefHtml, />我的开发机</)
+  assert.match(runnersHtml, />我的开发机</)
+  assert.match(runnersHtml, /连接我的开发机/)
+  assert.match(runnersHtml, />生成连接令牌</)
+  assert.doesNotMatch(runnersHtml, /修改登录密码/)
 })
 
 test('ProjectSettingsView organizes into 3 cohesive tabs with multi-repo concurrency and delivery owners', () => {

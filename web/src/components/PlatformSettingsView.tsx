@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpRight,
@@ -21,6 +21,7 @@ import type {
   AliasConfig,
   ModelSpec,
   Project,
+  RunnerSummary,
   RuntimeProvidersResponse,
   User,
   WorkflowTemplate,
@@ -35,6 +36,7 @@ import {
   getThinkingCatalog,
 } from '../utils'
 import { MembersPanel } from './MembersPanel'
+import { RunnerMachineRow } from './MyRunnersPanel'
 import { PopoverSelect } from './PopoverSelect'
 
 export type PlatformTab = 'aliases' | 'runtime' | 'projects' | 'members'
@@ -60,6 +62,7 @@ interface Props {
   onSelectProject: (id: string) => void
   onOpenProjectSettings: (id: string, tab?: 'general' | 'delivery' | 'aliases') => void
   onOpenNewProject: () => void
+  onOpenPersonalRunners?: () => void
   onNotify: (msg: string, isErr?: boolean) => void
 }
 
@@ -84,11 +87,15 @@ export function PlatformSettingsView({
   onSelectProject,
   onOpenProjectSettings,
   onOpenNewProject,
+  onOpenPersonalRunners,
   onNotify,
 }: Props) {
   const [tab, setTab] = useState<PlatformTab>(initialTab || 'aliases')
   const [scanning, setScanning] = useState(false)
   const [showUninstalled, setShowUninstalled] = useState(false)
+  const [runners, setRunners] = useState<RunnerSummary[] | null>(null)
+  const [runnersError, setRunnersError] = useState('')
+  const [refreshingRunners, setRefreshingRunners] = useState(false)
 
   // All workflows across all projects so platform-level alias mapping discovers every SOP slot
   const [allWorkflows, setAllWorkflows] = useState<WorkflowTemplate[]>(workflows)
@@ -133,11 +140,53 @@ export function PlatformSettingsView({
   const providers = runtimeProviders?.providers ?? []
   const localCLIs = runtimeProviders?.providers ?? cliInventory ?? []
   const installedProviders = useMemo(() => localCLIs.filter((p) => p.available), [localCLIs])
-  const missingProviders = useMemo(() => localCLIs.filter((p) => !p.available), [localCLIs])
+  const needsConfigProviders = useMemo(() => localCLIs.filter((p) => !p.available && Boolean(p.hint)), [localCLIs])
+  const uninstalledProviders = useMemo(() => localCLIs.filter((p) => !p.available && !p.hint), [localCLIs])
   const installedProviderSet = useMemo(
     () => new Set(installedProviders.map((p) => p.provider)),
     [installedProviders],
   )
+
+  const loadRunners = useCallback(async (showSpinner = false) => {
+    if (showSpinner) setRefreshingRunners(true)
+    try {
+      const res = await api.listRunners()
+      setRunners(res.runners ?? [])
+      setRunnersError('')
+    } catch (err) {
+      setRunnersError(err instanceof Error ? err.message : String(err))
+    } finally {
+      if (showSpinner) setRefreshingRunners(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (tab !== 'runtime') return
+    void loadRunners(false)
+    const timer = window.setInterval(() => {
+      void loadRunners(false)
+    }, 15000)
+    return () => window.clearInterval(timer)
+  }, [tab, loadRunners])
+
+  const userDisplayNameById = useMemo(
+    () => new Map(users.map((u) => [u.id, u.displayName])),
+    [users],
+  )
+  const sortedRunners = useMemo(() => {
+    const list = [...(runners ?? [])]
+    list.sort((a, b) => {
+      const aMine = a.memberId === currentUser.id
+      const bMine = b.memberId === currentUser.id
+      if (aMine !== bMine) return aMine ? -1 : 1
+      const aOwner = userDisplayNameById.get(a.memberId) || a.memberName || a.memberId
+      const bOwner = userDisplayNameById.get(b.memberId) || b.memberName || b.memberId
+      const ownerCmp = aOwner.localeCompare(bOwner)
+      if (ownerCmp !== 0) return ownerCmp
+      return (a.hostname || a.runnerId).localeCompare(b.hostname || b.runnerId)
+    })
+    return list
+  }, [runners, currentUser.id, userDisplayNameById])
 
   const sopAliasUsages = useMemo(() => collectWorkflowAliasUsages(allWorkflows), [allWorkflows])
   const agentAliasUsages = useMemo(() => collectAgentAliasUsages(agents), [agents])
@@ -407,7 +456,7 @@ export function PlatformSettingsView({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               <section>
                 <div className="list-group-head">
-                  <span>本机已安装且可用的 Coding CLI</span>
+                  <span>平台服务所在宿主 · 已安装且可用的 Coding CLI</span>
                   <span className="tabular-nums">{installedProviders.length} 个可用</span>
                 </div>
                 {installedProviders.length === 0 ? (
@@ -428,10 +477,12 @@ export function PlatformSettingsView({
                         <div className="list-row-main">
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                             <span className="list-row-title">{p.label}</span>
-                            <span className="mono muted-3" style={{ fontSize: 12 }}>
-                              {p.binary}
-                              {p.version ? ` v${p.version}` : ''}
-                            </span>
+                            {(p.binary || p.version) && (
+                              <span className="mono muted-3" style={{ fontSize: 12 }}>
+                                {p.binary}
+                                {p.version ? ` v${p.version}` : ''}
+                              </span>
+                            )}
                             {p.models && p.models.length > 0 && (
                               <span className="muted-3 tabular-nums" style={{ fontSize: 12 }}>
                                 · {p.models.length} 个模型
@@ -441,6 +492,15 @@ export function PlatformSettingsView({
                           {p.binaryPath && (
                             <div className="mono muted-3" style={{ fontSize: 11.5, marginTop: 2 }}>
                               {p.binaryPath}
+                            </div>
+                          )}
+                          {p.hint && (
+                            <div
+                              className="list-row-sub"
+                              style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 4, whiteSpace: 'normal' }}
+                            >
+                              <AlertCircle size={12} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                              <span>{p.hint}</span>
                             </div>
                           )}
                           {p.models && p.models.length > 0 && (
@@ -467,7 +527,44 @@ export function PlatformSettingsView({
                 )}
               </section>
 
-              {missingProviders.length > 0 && (
+              {needsConfigProviders.length > 0 && (
+                <section>
+                  <div className="list-group-head">
+                    <span>需要配置后才能使用</span>
+                    <span className="tabular-nums">{needsConfigProviders.length} 项待配置</span>
+                  </div>
+                  <div className="list-table">
+                    {needsConfigProviders.map((p) => (
+                      <div
+                        key={p.provider}
+                        className="list-row"
+                        style={{ alignItems: 'flex-start', padding: '12px 14px', cursor: 'default' }}
+                      >
+                        <span className="status-dot warn" style={{ marginTop: 6 }} />
+                        <div className="list-row-main">
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span className="list-row-title">{p.label}</span>
+                            {p.binary && (
+                              <span className="mono muted-3" style={{ fontSize: 12 }}>{p.binary}</span>
+                            )}
+                          </div>
+                          {p.hint && (
+                            <div
+                              className="list-row-sub"
+                              style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 4, whiteSpace: 'normal' }}
+                            >
+                              <AlertCircle size={12} style={{ color: 'var(--warn)', flexShrink: 0 }} />
+                              <span>{p.hint}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {uninstalledProviders.length > 0 && (
                 <section>
                   <button
                     type="button"
@@ -476,19 +573,96 @@ export function PlatformSettingsView({
                     onClick={() => setShowUninstalled((v) => !v)}
                   >
                     {showUninstalled ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <span>支持但本机未安装的 CLI（{missingProviders.length} 个）</span>
+                    <span>支持但本机未安装的 CLI（{uninstalledProviders.length} 个）</span>
                   </button>
                   {showUninstalled && (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-                      {missingProviders.map((p) => (
+                      {uninstalledProviders.map((p) => (
                         <span key={p.provider} className="tag" style={{ height: 26, padding: '0 9px' }}>
-                          {p.label} <span className="mono muted-3">({p.binary})</span>
+                          {p.label}
+                          {p.binary && <span className="mono muted-3"> ({p.binary})</span>}
                         </span>
                       ))}
                     </div>
                   )}
                 </section>
               )}
+
+              <section>
+                <div
+                  className="list-group-head"
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}
+                >
+                  <span>团队在线执行机（Runner）</span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+                    {runners !== null && (
+                      <span className="tabular-nums">
+                        {sortedRunners.filter((r) => r.online).length} 台在线
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn ghost xs"
+                      disabled={refreshingRunners}
+                      onClick={() => void loadRunners(true)}
+                    >
+                      <RefreshCw size={12} className={refreshingRunners ? 'spin' : ''} />
+                      <span>刷新</span>
+                    </button>
+                    {onOpenPersonalRunners && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ fontSize: 12 }}
+                        onClick={onOpenPersonalRunners}
+                      >
+                        <span>连接我的开发机</span>
+                        <ArrowUpRight size={12} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="muted" style={{ fontSize: 12.5, marginTop: 0, marginBottom: 10 }}>
+                  成员通过个人连接令牌接入的开发机，任务可调度到这些机器执行。同事机器只显示仓库名称，不显示本机路径。
+                </p>
+
+                {runnersError ? (
+                  <div className="step-inline-notice danger" style={{ borderRadius: 8, margin: 0 }}>
+                    <AlertCircle size={14} />
+                    <span>加载失败：{runnersError}</span>
+                    <button type="button" className="link-btn" onClick={() => void loadRunners(true)}>
+                      重试
+                    </button>
+                  </div>
+                ) : runners === null ? (
+                  <div className="surface-card muted-3" style={{ fontSize: 12.5 }}>
+                    正在加载…
+                  </div>
+                ) : sortedRunners.length === 0 ? (
+                  <div className="empty-state" style={{ padding: '24px 16px' }}>
+                    <Terminal size={24} />
+                    <h3>当前没有成员接入开发机</h3>
+                    <p>任务会在平台服务所在宿主上执行。</p>
+                    {onOpenPersonalRunners && (
+                      <button type="button" className="link-btn" onClick={onOpenPersonalRunners}>
+                        <span>连接我的开发机 →</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="list-table">
+                    {sortedRunners.map((r) => (
+                      <RunnerMachineRow
+                        key={r.runnerId}
+                        runner={r}
+                        isMine={r.memberId === currentUser.id}
+                        ownerName={userDisplayNameById.get(r.memberId) || r.memberName || r.memberId}
+                        showOwnerMeta
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
 
               <section className="surface-card">
                 <div className="section-heading">平台运行时信息</div>

@@ -1424,6 +1424,9 @@ function Workspace({ currentUser, onCurrentUserChanged, onLogout, theme, setThem
               })
             }
             onOpenNewProject={() => setNewProjectOpen(true)}
+            onOpenPersonalRunners={() =>
+              navigateTo('personal-settings', () => setPersonalInitialTab('runners'))
+            }
             onNotify={notify}
           />
         )}

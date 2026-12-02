@@ -28,6 +28,8 @@ export interface ProviderModelOption {
 
 export interface ProviderHealth {
   readOnlySupported?: boolean
+  executable?: boolean
+  hint?: string
   provider: string
   label: string
   binary: string
@@ -37,6 +39,37 @@ export interface ProviderHealth {
   defaultModel?: string
   models?: ProviderModelOption[]
   thinkingLevels?: ThinkingLevelOption[]
+}
+
+export interface RunnerTokenInfo {
+  tokenPrefix: string
+  userId?: string
+  label: string
+  createdAt: string
+  revokedAt?: string | null
+}
+
+export interface RunnerTokenCreateResponse {
+  token: string
+  tokenPrefix: string
+  label: string
+  serverUrl?: string
+  command: string
+}
+
+export interface RunnerSummary {
+  runnerId: string
+  memberId: string
+  memberName?: string
+  hostname: string
+  os?: string
+  arch?: string
+  providers: string[] | null
+  repos: Record<string, string> | null
+  shareNoCode: boolean
+  online: boolean
+  lastSeen: string
+  activeCalls: number
 }
 
 export interface AliasOption {
@@ -615,6 +648,8 @@ export interface Run {
   id: string
   taskId: string
   projectId: string
+  runnerId?: string
+  lastEventSeq?: number
   workflowTemplateId: string
   templateSnapshot: WorkflowTemplate
   flowSnapshot?: DeliveryFlow
@@ -1283,6 +1318,8 @@ export interface AnalyticsChatStats {
 }
 
 export interface AnalyticsDeliveryItem {
+  timeToReadyForAcceptMs?: number
+  acceptanceWaitMs?: number
   taskId: string
   title: string
   status: string
@@ -1310,6 +1347,16 @@ export interface AnalyticsDeliveryItem {
 }
 
 export interface AnalyticsDeliveryStats {
+  avgTimeToReadyForAcceptMs?: number
+  p50TimeToReadyForAcceptMs?: number
+  p95TimeToReadyForAcceptMs?: number
+  avgAcceptanceWaitMs?: number
+  p50AcceptanceWaitMs?: number
+  p95AcceptanceWaitMs?: number
+  breakpointBreakdown?: Record<string, number>
+  breakpointCount?: number
+  waiverCount?: number
+  takeoverCount?: number
   totalTasks: number
   tasksWithRuns: number
   tasksWithReceipts: number
@@ -1331,6 +1378,8 @@ export interface AnalyticsDeliveryStats {
   p95ExecutionMs: number
   items: AnalyticsDeliveryItem[]
 }
+
+export type AnalyticsGrain = 'all' | 'day' | 'week' | 'month'
 
 export interface AnalyticsCoverage {
   runsTotal: number

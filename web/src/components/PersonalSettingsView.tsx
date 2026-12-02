@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
-import { ArrowUpRight, KeyRound, LogOut, Monitor, Moon, SlidersHorizontal, Sun, Terminal, UserRound } from 'lucide-react'
+import { ArrowUpRight, KeyRound, Laptop, LogOut, Monitor, Moon, SlidersHorizontal, Sun, Terminal, UserRound } from 'lucide-react'
 import { api, ApiError } from '../api'
-import type { RuntimeProvidersResponse, ThemeMode, User } from '../types'
+import type { RunnerTokenCreateResponse, RuntimeProvidersResponse, ThemeMode, User } from '../types'
 import { buildModelOptions, buildThinkingOptions, getThinkingCatalog } from '../utils'
 import { MemberAvatar } from './MemberSelect'
+import { MyRunnersPanel } from './MyRunnersPanel'
 import { PopoverSelect, type PopoverOption } from './PopoverSelect'
 
-export type PersonalTab = 'preferences' | 'account'
+export type PersonalTab = 'preferences' | 'account' | 'runners'
 
 type LocalOpenTool = 'vscode' | 'cursor' | 'finder' | 'terminal'
 
@@ -74,6 +75,13 @@ export function PersonalSettingsView({
   const [confirmPassword, setConfirmPassword] = useState('')
   const [pwError, setPwError] = useState('')
   const [pwBusy, setPwBusy] = useState(false)
+  const [runnerDisclosure, setRunnerDisclosure] = useState<RunnerTokenCreateResponse | null>(null)
+  const [runnerDisclosureAt, setRunnerDisclosureAt] = useState<number | null>(null)
+
+  function handleRunnerDisclosureChange(next: RunnerTokenCreateResponse | null) {
+    setRunnerDisclosure(next)
+    setRunnerDisclosureAt(next ? Date.now() : null)
+  }
 
   useEffect(() => {
     if (initialTab) {
@@ -188,6 +196,16 @@ export function PersonalSettingsView({
           >
             <UserRound size={14} />
             <span>账号与安全</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'runners'}
+            className={`underline-tab ${tab === 'runners' ? 'active' : ''}`}
+            onClick={() => setTab('runners')}
+          >
+            <Laptop size={14} />
+            <span>我的开发机</span>
           </button>
         </div>
       </div>
@@ -421,6 +439,17 @@ export function PersonalSettingsView({
                 </button>
               </section>
             </div>
+          )}
+
+          {tab === 'runners' && (
+            <MyRunnersPanel
+              currentUser={currentUser}
+              disclosure={runnerDisclosure}
+              disclosureCreatedAt={runnerDisclosureAt}
+              onDisclosureChange={handleRunnerDisclosureChange}
+              onOpenPlatformRuntime={onOpenPlatformRuntime}
+              onNotify={onNotify}
+            />
           )}
         </div>
       </div>

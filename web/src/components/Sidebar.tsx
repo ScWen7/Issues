@@ -8,6 +8,7 @@ import {
   FolderCog,
   GitBranch,
   KeyRound,
+  Laptop,
   Layers,
   LogOut,
   MessageSquare,
@@ -569,6 +570,17 @@ export function Sidebar({
             >
               <KeyRound size={14} />
               <span>账号与安全</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAccountOpen(false)
+                onOpenPersonalSettings('runners')
+                onCloseMobile?.()
+              }}
+            >
+              <Laptop size={14} />
+              <span>我的开发机</span>
             </button>
             <hr className="menu-sep" />
             <button

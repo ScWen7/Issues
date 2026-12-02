@@ -40,6 +40,9 @@ import type {
   WorkspaceMode,
   RunDetailResponse,
   RunDiffResponse,
+  RunnerSummary,
+  RunnerTokenCreateResponse,
+  RunnerTokenInfo,
   RuntimeProvidersResponse,
   StageKey,
   StageOwners,
@@ -51,6 +54,7 @@ import type {
   User,
   WorkflowNodeSpec,
   WorkflowTemplate,
+  AnalyticsGrain,
   AnalyticsResponse,
 } from './types'
 
@@ -70,6 +74,9 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: init?.body instanceof FormData ? init.headers : { 'Content-Type': 'application/json', ...init?.headers },
   })
+  if (res.status === 204 && res.ok) {
+    return undefined as T
+  }
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/status') {
@@ -112,6 +119,17 @@ export const api = {
   readNotification: (id: string) =>
     req<{ ok: boolean; unreadCount: number }>(`/api/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }),
   readAllNotifications: () => req<{ ok: boolean; unreadCount: number }>('/api/notifications/read-all', { method: 'POST' }),
+
+  // Personal Runner Tokens & Online Run Machines
+  listRunnerTokens: () => req<{ tokens: RunnerTokenInfo[] }>('/api/me/runner-tokens'),
+  createRunnerToken: (label?: string) =>
+    req<RunnerTokenCreateResponse>('/api/me/runner-tokens', {
+      method: 'POST',
+      body: JSON.stringify(label ? { label } : {}),
+    }),
+  revokeRunnerToken: (tokenPrefix: string) =>
+    req<void>(`/api/me/runner-tokens/${encodeURIComponent(tokenPrefix)}`, { method: 'DELETE' }),
+  listRunners: () => req<{ runners: RunnerSummary[] }>('/api/runners'),
 
   // Projects & Runtime Health
   listProjects: () => req<{ projects: Project[] }>('/api/projects'),
@@ -590,10 +608,11 @@ export const api = {
     }),
 
   // Statistics & Observability
-  getAnalytics: (projectId?: string, grain: 'all' | 'day' | 'week' | 'month' = 'all') => {
+  getAnalytics: (projectId?: string, grain: AnalyticsGrain = 'all', days?: number) => {
     const qs = new URLSearchParams()
     if (projectId) qs.set('projectId', projectId)
     if (grain) qs.set('grain', grain)
+    if (days !== undefined && days > 0) qs.set('days', String(days))
     const q = qs.toString()
     return req<AnalyticsResponse>(q ? `/api/analytics?${q}` : '/api/analytics')
   },
