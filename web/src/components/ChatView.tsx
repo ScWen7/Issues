@@ -183,6 +183,84 @@ function PlatformActionCards({
   )
 }
 
+type SequencedChatEvent = ChatStreamEvent & { seq?: number }
+
+export function isNewChatEvent(event: SequencedChatEvent, snapshotSeq: number) {
+  return event.seq === undefined || event.seq > snapshotSeq
+}
+
+export function applyChatEvent(messages: ChatMessage[], event: ChatStreamEvent, backup?: ChatMessage | null) {
+  const index = messages.findIndex((m) => m.id === event.messageId)
+  const current = messages[index]
+  if (event.version !== undefined && (current?.version ?? 0) > event.version) return messages
+  let reply: ChatMessage = current ? { ...current } : {
+    id: event.messageId, sessionId: event.sessionId, role: 'assistant',
+    content: '', status: 'running', createdAt: '',
+  }
+  if (event.type === 'delta') {
+    reply.content += event.content ?? ''
+    reply.status = 'running'
+  } else if (event.type === 'step' && event.step) {
+    const step = event.step
+    const steps = [...(reply.steps ?? [])]
+    const stepIndex = steps.findIndex((s) => s.id === step.id || (step.callId && s.callId === step.callId))
+    if (stepIndex < 0) steps.push(step)
+    else steps[stepIndex] = step
+    reply.steps = steps
+    reply.status = 'running'
+  } else if (event.type === 'done') {
+    reply.content = event.content ?? reply.content
+    reply.status = 'completed'
+  } else if (event.type === 'error') {
+    // The server preserves a nonempty original answer on regeneration failure.
+    reply = backup?.id === event.messageId && backup.content
+      ? { ...backup }
+      : { ...reply, status: 'failed', errorMessage: event.error }
+  }
+  reply.version = event.version ?? reply.version
+  const next = [...messages]
+  next[index < 0 ? next.length : index] = reply
+  return next
+}
+
+// The async POST returns the initial assistant row, even if SSE has already completed it.
+export function mergeChatStart(messages: ChatMessage[], assistant: ChatMessage, user?: ChatMessage) {
+  const next = messages.filter((m) => m.id !== user?.id)
+  const index = next.findIndex((m) => m.id === assistant.id)
+  const current = next[index]
+  const reply = current && (current.version === undefined || current.version >= (assistant.version ?? 0))
+    ? { ...assistant, ...current, createdAt: assistant.createdAt }
+    : assistant
+  const turn = user ? [user, reply] : [reply]
+  if (index < 0) next.push(...turn)
+  else next.splice(index, 1, ...turn)
+  return next
+}
+
+export async function recoverFailedChatSend(
+  sessionId: string, selectedSession: { current: string }, error: unknown,
+  setRunning: (running: boolean) => void, notify: Props['onNotify'], refresh: Props['onSessionMutated'],
+) {
+  if (selectedSession.current !== sessionId) return
+  setRunning(false)
+  notify(String(error), true)
+  try {
+    await refresh()
+  } catch (refreshError) {
+    if (selectedSession.current === sessionId) notify(String(refreshError), true)
+  }
+}
+
+export async function waitForChatStop(sessionId: string, isSelected: () => boolean) {
+  const { stopped } = await api.stopChatSession(sessionId)
+  // A successful cancellation signals the turn. Its lock is released after final persistence.
+  while (stopped && isSelected()) {
+    const detail = await api.getChatSession(sessionId)
+    if (!detail.running) return detail
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
+  }
+}
+
 export function ChatView({
   project,
   knowledgeItems = [],
@@ -202,7 +280,12 @@ export function ChatView({
 }: Props) {
   const [session, setSession] = useState<ChatSession | null>(null)
   const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [running, setRunning] = useState(false)
+  const [sessionRunning, setRunning] = useState(false)
+  const [stoppingSession, setStoppingSession] = useState<string | null>(null)
+  const running = sessionRunning || stoppingSession === selectedSessionId
+  const selectedSessionRef = useRef(selectedSessionId)
+  const snapshotSession = useRef('')
+  const regenerateBackup = useRef<ChatMessage | null>(null)
   const [input, setInput] = useState('')
   const [selectedProvider, setSelectedProvider] = useState<string>(defaultProvider)
   const [selectedModel, setSelectedModel] = useState<string>(defaultModel)
@@ -267,6 +350,8 @@ export function ChatView({
 
   // Load session detail or reset cleanly when switching to New Chat
   useEffect(() => {
+    selectedSessionRef.current = selectedSessionId
+    regenerateBackup.current = null
     if (!selectedSessionId) {
       setSession(null)
       setMessages([])
@@ -300,8 +385,10 @@ export function ChatView({
       .then((detail) => {
         if (!alive) return
         setSession(detail.session)
-        setMessages(detail.messages ?? [])
-        setRunning(detail.running)
+        if (snapshotSession.current !== selectedSessionId) {
+          setMessages(detail.messages ?? [])
+          setRunning(detail.running)
+        }
         // Restore last used local CLI/model on this session if available
         const list = providersListRef.current
         const lastAssistant = [...(detail.messages ?? [])].reverse().find((m) => m.role === 'assistant' && m.provider)
@@ -322,16 +409,20 @@ export function ChatView({
       })
     return () => {
       alive = false
+      selectedSessionRef.current = ''
     }
   }, [selectedSessionId])
 
   // Subscribe to session SSE stream
   useEffect(() => {
     if (!selectedSessionId) return
+    let snapshotSeq = 0
     const es = new EventSource(`/api/chat/sessions/${encodeURIComponent(selectedSessionId)}/events`)
     es.addEventListener('chat_snapshot', (ev) => {
       try {
         const snap = JSON.parse((ev as MessageEvent).data)
+        snapshotSeq = snap.snapshotSeq ?? 0
+        snapshotSession.current = selectedSessionId
         if (snap.session) setSession(snap.session)
         if (Array.isArray(snap.messages)) setMessages(snap.messages)
         setRunning(Boolean(snap.running))
@@ -341,40 +432,36 @@ export function ChatView({
     })
     es.addEventListener('chat_event', (ev) => {
       try {
-        const data = JSON.parse((ev as MessageEvent).data) as ChatStreamEvent
-        setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === data.messageId)
-          if (idx < 0) return prev
-          const cur = { ...prev[idx] }
-          if (data.type === 'delta' && data.content) {
-            cur.content = (cur.content || '') + data.content
-            cur.status = 'running'
-          } else if (data.type === 'step' && data.step) {
-            const steps = [...(cur.steps ?? [])]
-            const sIdx = steps.findIndex((s) => s.id === data.step!.id || (data.step!.callId && s.callId === data.step!.callId))
-            if (sIdx >= 0) steps[sIdx] = data.step!
-            else steps.push(data.step!)
-            cur.steps = steps
-            cur.status = 'running'
-          } else if (data.type === 'done') {
-            cur.content = data.content ?? cur.content
-            cur.status = 'completed'
-            setRunning(false)
-            void onSessionMutated()
-          } else if (data.type === 'error') {
-            cur.status = 'failed'
-            cur.errorMessage = data.error
-            setRunning(false)
-          }
-          const next = [...prev]
-          next[idx] = cur
-          return next
-        })
+        const data = JSON.parse((ev as MessageEvent).data) as SequencedChatEvent
+        if (!isNewChatEvent(data, snapshotSeq)) return
+        const backup = regenerateBackup.current
+        setMessages((prev) => applyChatEvent(prev, data, backup))
+        const terminal = data.type === 'done' || data.type === 'error'
+        setRunning(!terminal)
+        if (terminal && backup?.id === data.messageId) regenerateBackup.current = null
+        if (data.type === 'done') void onSessionMutated()
+        if (data.type === 'error' && backup?.id === data.messageId && backup.content && data.error) {
+          onNotify(data.error, true)
+        }
+        if (data.type === 'error' && backup?.id !== data.messageId) {
+          // A session opened mid-regeneration has no local copy of the previous answer.
+          void api.getChatSession(selectedSessionId).then((detail) => {
+            if (selectedSessionRef.current !== selectedSessionId) return
+            const stored = detail.messages.find((m) => m.id === data.messageId)
+            if (!stored) return
+            setMessages((prev) => prev.map((m) =>
+              m.id === stored.id && m.status === 'failed' && (m.version ?? 0) <= (stored.version ?? 0) ? stored : m,
+            ))
+          }).catch((err) => onNotify(String(err), true))
+        }
       } catch {
         // ignore
       }
     })
-    return () => es.close()
+    return () => {
+      es.close()
+      snapshotSession.current = ''
+    }
   }, [selectedSessionId])
 
   // Smart auto-scroll
@@ -393,7 +480,7 @@ export function ChatView({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [running, selectedSessionId])
+  }, [running, selectedSessionId, stoppingSession])
 
   // Query project files for @file autocomplete
   useEffect(() => {
@@ -565,20 +652,24 @@ export function ChatView({
     setPlusMenuOpen(false)
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
 
+    let sid = selectedSessionId
     try {
-      let sid = selectedSessionId
       if (!sid) {
         const created = await api.createChatSession({
           projectId: project.id,
           modelAlias: prov ? `${prov}:${mod}` : 'fast',
         })
+        if (selectedSessionRef.current !== sid) return
         sid = created.id
+        selectedSessionRef.current = sid
         setSession(created)
         onSelectSession(created.id)
         await onSessionMutated()
       }
-      stickToBottomRef.current = true
-      setRunning(true)
+      if (selectedSessionRef.current === sid) {
+        stickToBottomRef.current = true
+        setRunning(true)
+      }
       const res = await api.sendChatMessage(sid, {
         content: text,
         provider: prov,
@@ -588,22 +679,23 @@ export function ChatView({
         allowPlatformTools: true,
         async: true,
       })
+      if (selectedSessionRef.current !== sid) return
       setSession(res.session)
-      setMessages((prev) => {
-        const filtered = prev.filter((m) => m.id !== res.userMessage.id && m.id !== res.assistantMessage.id)
-        return [...filtered, res.userMessage, res.assistantMessage]
-      })
+      setMessages((prev) => mergeChatStart(prev, res.assistantMessage, res.userMessage))
       await onSessionMutated()
     } catch (err) {
-      setRunning(false)
-      onNotify(String(err), true)
+      await recoverFailedChatSend(sid, selectedSessionRef, err, setRunning, onNotify, onSessionMutated)
     }
   }
 
   async function handleStop() {
-    if (!selectedSessionId) return
+    if (!selectedSessionId || stoppingSession === selectedSessionId) return
+    setStoppingSession(selectedSessionId)
+    const isSelected = () => selectedSessionRef.current === selectedSessionId
     try {
-      await api.stopChatSession(selectedSessionId)
+      const detail = await waitForChatStop(selectedSessionId, isSelected)
+      if (!isSelected()) return
+      if (detail) setMessages(detail.messages)
       setRunning(false)
     } catch (err) {
       onNotify(String(err), true)
@@ -612,7 +704,15 @@ export function ChatView({
 
   async function handleRegenerate(msgId: string) {
     if (!selectedSessionId || running) return
+    const original = messages.find((m) => m.id === msgId)
+    if (!original) return
     const prov = currentProviderObj?.provider || selectedProvider
+    regenerateBackup.current = original
+    // The next turn reuses this ID. Start its content and steps before the first SSE event.
+    setMessages((prev) => prev.map((m) => m.id === msgId ? {
+      id: msgId, sessionId: selectedSessionId, role: 'assistant', createdAt: original.createdAt,
+      content: '', status: 'running', version: (original.version ?? 0) + 1,
+    } : m))
     try {
       setRunning(true)
       const updated = await api.regenerateChatMessage(selectedSessionId, {
@@ -623,10 +723,18 @@ export function ChatView({
         allowPlatformTools: true,
         async: true,
       })
-      setMessages((prev) => prev.map((m) => (m.id === updated.id ? updated : m)))
+      if (selectedSessionRef.current !== selectedSessionId) return
+      setMessages((prev) => mergeChatStart(prev, updated))
     } catch (err) {
+      if (selectedSessionRef.current !== selectedSessionId) return
+      if (regenerateBackup.current === original) {
+        regenerateBackup.current = null
+        setMessages((prev) => prev.map((m) => m.id === msgId ? original : m))
+      }
       setRunning(false)
       onNotify(String(err), true)
+    } finally {
+      setStoppingSession((id) => id === selectedSessionId ? null : id)
     }
   }
 

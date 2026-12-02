@@ -285,7 +285,7 @@ export function CheckerReportPanel({
                 <code>{formatSnapshotShort(report.headCommit)}</code>
               </span>
             )}
-            <span>增量红线扫描：{report.diffScanned ? '已完成' : '未完成'}</span>
+            <span>增量变更快照：{report.diffScanned ? '已完成' : '未完成'}</span>
           </div>
         </div>
       )}
