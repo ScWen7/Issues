@@ -24,6 +24,9 @@ const MaxHarnessPinnedSkillBudgetBytes = 24 * 1024
 // HarnessDeliveryChannel returns the transport channel used to deliver Harness instructions to provider.
 func HarnessDeliveryChannel(provider string) string {
 	p := strings.TrimSpace(strings.ToLower(provider))
+	if p == httpLLMProvider {
+		return "http_llm_messages"
+	}
 	if p == "" || p == "mock" {
 		return "prompt_stdin"
 	}

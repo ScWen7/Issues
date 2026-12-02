@@ -14,19 +14,21 @@ import (
 const maxObservedPromptBytes = 128 * 1024
 
 var sensitiveArgFlags = map[string]bool{
-	"--token":         true,
-	"--api-key":       true,
-	"--apikey":        true,
-	"--secret":        true,
-	"--password":      true,
-	"--auth":          true,
-	"--authorization": true,
-	"--bearer":        true,
+	"--token":          true,
+	"--callback-token": true,
+	"--api-key":        true,
+	"--api_key":        true,
+	"--apikey":         true,
+	"--secret":         true,
+	"--password":       true,
+	"--auth":           true,
+	"--authorization":  true,
+	"--bearer":         true,
 }
 
 func isSensitiveKey(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, kw := range []string{"token", "secret", "password", "api_key", "apikey", "authorization"} {
+	for _, kw := range []string{"token", "secret", "password", "api_key", "api-key", "apikey", "authorization", "bearer", "cookie"} {
 		if strings.Contains(lower, kw) {
 			return true
 		}
@@ -41,28 +43,42 @@ func redactSensitiveArgs(args []string) []string {
 	out := make([]string, len(args))
 	redactNext := false
 	for i, arg := range args {
+		out[i] = arg
+		arg = strings.TrimSpace(arg)
 		if redactNext {
 			out[i] = "***"
-			redactNext = false
-			continue
-		}
-		if eq := strings.IndexByte(arg, '='); eq > 0 {
-			flagOrKey := arg[:eq]
-			if sensitiveArgFlags[strings.ToLower(flagOrKey)] || isSensitiveKey(flagOrKey) {
-				out[i] = flagOrKey + "=***"
-				continue
-			}
-		}
-		if sensitiveArgFlags[strings.ToLower(arg)] {
-			out[i] = arg
-			redactNext = true
+			redactNext = strings.EqualFold(arg, "Bearer")
 			continue
 		}
 		if strings.HasPrefix(arg, "http://") || strings.HasPrefix(arg, "https://") {
 			out[i] = redactURLQuerySecrets(arg)
 			continue
 		}
-		out[i] = arg
+		prefix := ""
+		if key, value, ok := strings.Cut(arg, "="); ok {
+			if key == "--header" || key == "-H" {
+				prefix, arg = key+"=", strings.TrimSpace(value)
+			} else if !sensitiveArgFlags[strings.ToLower(key)] && !isSensitiveKey(key) &&
+				(strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")) {
+				out[i] = key + "=" + redactURLQuerySecrets(value)
+				continue
+			}
+		}
+		key := arg
+		sep := strings.IndexAny(arg, "=: \t")
+		if sep > 0 {
+			key = arg[:sep]
+		}
+		if !sensitiveArgFlags[strings.ToLower(key)] && !isSensitiveKey(key) {
+			continue
+		}
+		if sep > 0 {
+			out[i] = prefix + arg[:sep+1] + "***"
+			value := strings.TrimSpace(arg[sep+1:])
+			redactNext = (value == "" && arg[sep] != '=') || strings.EqualFold(value, "Bearer")
+		} else {
+			redactNext = true
+		}
 	}
 	return out
 }
@@ -70,14 +86,18 @@ func redactSensitiveArgs(args []string) []string {
 func redactURLQuerySecrets(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return rawURL
+		return "***"
 	}
 	if u.User != nil {
 		if _, hasPass := u.User.Password(); hasPass {
 			u.User = url.UserPassword(u.User.Username(), "***")
 		}
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		u.RawQuery = "***"
+		return u.String()
+	}
 	changed := false
 	for k := range q {
 		if isSensitiveKey(k) {

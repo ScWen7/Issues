@@ -148,7 +148,9 @@ type ExecuteRequest struct {
 	SandboxKey        string // stable per-activation key so multi-turn NoCodeAccess resumes in the same empty sandbox dir
 	ResumeSession     string
 	MaxGateRetries    int
-	OnEvent           StreamSink
+	OnEvent           StreamSink `json:"-"`
+	RunnerID          string     `json:"runnerId,omitempty"`
+	PreferredMemberID string     `json:"preferredMemberId,omitempty"`
 }
 
 // ExecuteResult captures the CLI session, structured gate output, duration, usage, and status.

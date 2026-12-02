@@ -482,7 +482,7 @@ type rpcRequest struct {
 
 type rpcResponse struct {
 	JSONRPC string    `json:"jsonrpc"`
-	ID      any       `json:"id,omitempty"`
+	ID      any       `json:"id"`
 	Result  any       `json:"result,omitempty"`
 	Error   *rpcError `json:"error,omitempty"`
 }
@@ -517,9 +517,9 @@ func (s *GateMCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.Wri
 			continue
 		}
 
-		resp := s.handleRequest(req)
 		// JSON-RPC notifications (no ID) receive no response.
-		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		resp := s.handleRequest(req)
+		if req.ID == nil {
 			continue
 		}
 		if err := enc.Encode(resp); err != nil {
@@ -1235,10 +1235,17 @@ func validateRequiredFields(def GateToolDefinition, args map[string]any) error {
 	if !ok {
 		return nil
 	}
+	props, _ := def.InputSchema["properties"].(map[string]any)
 	for _, field := range reqList {
 		v, exists := args[field]
 		if !exists || v == nil {
 			return fmt.Errorf("missing required field %q", field)
+		}
+		property, _ := props[field].(map[string]any)
+		if property["type"] == "array" {
+			if _, ok := v.([]any); !ok {
+				return fmt.Errorf("required field %q must be an array", field)
+			}
 		}
 		if str, isStr := v.(string); isStr && strings.TrimSpace(str) == "" {
 			return fmt.Errorf("required field %q must be non-empty", field)

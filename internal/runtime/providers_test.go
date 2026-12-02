@@ -1,13 +1,44 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
+
+func TestProbeHTTPLLMProvider(t *testing.T) {
+	original := cliRegistry
+	cliRegistry = nil // The HTTP provider has no binary to probe.
+	t.Cleanup(func() { cliRegistry = original })
+	t.Setenv("AGENTPLATFORM_LLM_API_KEY", "fixture-secret")
+	for _, base := range []string{"  ", "http://example.invalid/v1/"} {
+		t.Setenv("AGENTPLATFORM_LLM_BASE_URL", base)
+		want := strings.TrimSpace(base) != ""
+		result := ProbeLocalProvidersWithOptions(t.Context(), AliasConfig{}, map[string]domain.ModelSpec{
+			"review": {Provider: "http-llm", Model: "offline-model"},
+		}, false)
+		if len(result.Providers) != 1 || len(result.Aliases) != 1 || result.Aliases[0].Available != want {
+			t.Fatal("HTTP provider or alias availability is incorrect")
+		}
+		p := result.Providers[0]
+		if p.Provider != "http-llm" || p.Label != "HTTP LLM API" || !p.ReadOnlySupported || !p.Executable || p.Available != want ||
+			(!want && !strings.Contains(p.Hint, "AGENTPLATFORM_LLM_BASE_URL")) {
+			t.Fatal("HTTP provider is missing its configuration state")
+		}
+		raw, err := json.Marshal(result)
+		if err != nil || strings.Contains(string(raw), "fixture-secret") || strings.Contains(string(raw), "example.invalid") {
+			t.Fatal("provider probe exposed endpoint configuration")
+		}
+	}
+}
 
 func TestResolveLocalBinaryFindsNVMFallback(t *testing.T) {
 	t.Setenv("PATH", "")
@@ -211,5 +242,65 @@ func TestPrependDirToPATH(t *testing.T) {
 	want3 := []string{"FOO=bar", "PATH=" + nvmBin}
 	if !reflect.DeepEqual(got3, want3) {
 		t.Fatalf("append absent PATH: got %v, want %v", got3, want3)
+	}
+}
+
+func TestProbeCoalescesRefreshAndFiltersHostEnv(t *testing.T) {
+	dir := t.TempDir()
+	orig := cliRegistry
+	cliRegistry = []cliProviderSpec{{id: "fake", binary: "probe-fixture", family: cliFamilyProbeOnly}}
+	t.Cleanup(func() { cliRegistry = orig; resetProviderProbeCache() })
+	resetProviderProbeCache()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CLAUDECODE", "test")
+	t.Setenv("MULTICA_TEST_SENTINEL", "test")
+	count := filepath.Join(dir, "count")
+	t.Setenv("PROBE_COUNT", count)
+	script := `#!/bin/sh
+test -z "$CLAUDECODE$MULTICA_TEST_SENTINEL" || exit 1
+echo scan >> "$PROBE_COUNT"
+sleep 0.25
+echo 1.2.3
+`
+	if err := os.WriteFile(filepath.Join(dir, "probe-fixture"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Go(func() {
+			providers := getCachedOrScanProviders(t.Context(), true)
+			if len(providers) != 1 || providers[0].Version != "1.2.3" || providers[0].Executable || !providers[0].Available {
+				t.Errorf("unexpected health: %+v", providers)
+			}
+		})
+	}
+	wg.Wait()
+	raw, err := os.ReadFile(count)
+	if err != nil || string(raw) != "scan\n" {
+		t.Fatalf("probe count: %q %v", raw, err)
+	}
+}
+
+func TestProviderDiscoveryUsesACPStaticEnvAndTopLevelModel(t *testing.T) {
+	bin := fakeDriver(t, rpcPrelude+`
+assert os.environ.get("SERVER__PORT")=="0"
+result(read(),{})
+result(read(),{"sessionId":"test","models":{"currentModelId":"m","availableModels":[{"modelId":"m"}]}})
+time.sleep(30)
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if m, _, _, fallback := discoverProviderModels(ctx, "codebuddy", bin, ""); m != "m" || fallback {
+		t.Fatalf("static env probe: model=%q fallback=%v", m, fallback)
+	}
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, ".codex"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte("model = 'top'\n[profiles.work]\nmodel = 'nested'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, _, _ := discoverProviderModels(ctx, "codex", "/usr/bin/false", home); m != "top" {
+		t.Fatalf("default model %q", m)
 	}
 }

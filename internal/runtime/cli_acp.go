@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -126,6 +127,12 @@ func selectACPPermissionOption(paramsRaw json.RawMessage, readOnly, noCodeAccess
 func permittedACPTool(call map[string]any, noCodeAccess bool) bool {
 	input, _ := call["rawInput"].(map[string]any)
 	name := strings.ToLower(strings.TrimSpace(resolveACPToolName(call, input)))
+	kind := strings.ToLower(extractStringField(call, "kind"))
+	switch kind {
+	case "", "read", "search", "think", "fetch", "other":
+	default:
+		return false
+	}
 	server := extractStringField(call, "serverName", "server")
 	if server == "agentplatform-gate" || server == "agentplatform-copilot" || strings.HasPrefix(name, "mcp__agentplatform-gate__") || strings.HasPrefix(name, "mcp__agentplatform-copilot__") {
 		return true
@@ -135,31 +142,24 @@ func permittedACPTool(call map[string]any, noCodeAccess bool) bool {
 		"list_skills", "read_skill", "read_rule", "read_task_context", "search_knowledge", "read_knowledge", "flag_knowledge":
 		return true
 	}
+	opts := BackendExecOptions{ReadOnly: true, NoCodeAccess: noCodeAccess}
+	if opts.allowsTool(name) {
+		return true
+	}
 	if noCodeAccess {
 		return false
 	}
-	kind := strings.ToLower(extractStringField(call, "kind"))
-	switch kind {
-	case "edit", "delete", "move", "execute":
-		return false
-	}
 	switch name {
-	case "write", "write_file", "writefile", "edit", "edit_file", "multiedit", "notebookedit", "apply_patch", "delete", "delete_file", "move", "move_file", "bash", "shell", "execute", "execute_command", "run_command", "terminal":
-		return false
-	}
-	switch kind {
-	case "read", "search", "think", "fetch":
-		return true
-	}
-	switch name {
-	case "read", "glob", "grep", "ls", "search", "think", "fetch", "webfetch", "websearch", "read_file", "list_directory":
+	case "":
+		return kind == "read" || kind == "search" || kind == "think" || kind == "fetch"
+	case "search", "think", "fetch", "webfetch", "websearch":
 		return true
 	}
 	return false
 }
 
 func acpBypassMode(mode string) bool {
-	return mode == "bypassPermissions" || mode == "yolo" || mode == "bypass"
+	return selectACPAutoApproveMode([]string{mode}) != ""
 }
 
 func acpSessionMode(available []string, restricted bool) string {
@@ -176,29 +176,15 @@ func acpSessionMode(available []string, restricted bool) string {
 
 func acpLaunchArgs(spec cliProviderSpec, opts BackendExecOptions) []string {
 	args := append(append([]string(nil), spec.acpArgs...), filterACPExtraArgs(opts.ExtraArgs, spec.acpArgs)...)
-	if !opts.ReadOnly && !opts.NoCodeAccess {
-		return args
-	}
-	filtered := args[:0]
-	for i := 0; i < len(args); i++ {
-		flag, value, inline := strings.Cut(args[i], "=")
-		switch flag {
-		case "--yolo", "--always-approve", "--dangerously-skip-permissions", "--allow-all-tools", "--allow-all":
-			continue
-		case "--permission-mode", "--approval-mode":
-			if !inline && i+1 < len(args) {
-				value = args[i+1]
-			}
-			if acpBypassMode(value) {
-				if !inline {
-					i++
-				}
-				continue
-			}
+	if opts.restricted() {
+		args = restrictedCLIArgs(args)
+		switch spec.id {
+		case "codebuddy", "qoder", "qoderclicn":
+			// Native read tools can run without requesting ACP permission.
+			args = append(args, "--tools", opts.readOnlyTools(), "--permission-mode", "default")
 		}
-		filtered = append(filtered, args[i])
 	}
-	return filtered
+	return args
 }
 
 // selectACPAutoApproveMode picks a non-interactive auto-approve mode when advertised.
@@ -206,8 +192,8 @@ func acpLaunchArgs(spec cliProviderSpec, opts BackendExecOptions) []string {
 func selectACPAutoApproveMode(available []string) string {
 	for _, want := range []string{"bypassPermissions", "yolo", "bypass"} {
 		for _, candidate := range available {
-			if strings.TrimSpace(candidate) == want {
-				return want
+			if strings.EqualFold(strings.ReplaceAll(strings.TrimSpace(candidate), "_", ""), want) {
+				return candidate
 			}
 		}
 	}
@@ -330,6 +316,7 @@ func executeACP(
 		return nil, fmt.Errorf("start %s acp: %w", spec.id, err)
 	}
 
+	stopWriteDeadline := context.AfterFunc(runCtx, func() { _ = stdin.(*os.File).SetWriteDeadline(time.Now().Add(150 * time.Millisecond)) })
 	msgCh := make(chan BackendMessage, 256)
 	resCh := make(chan BackendResult, 1)
 
@@ -497,6 +484,7 @@ func executeACP(
 				if lastUsageCached == 0 && cached > 0 {
 					cur := usageMap[modelKey]
 					cur.CacheReadTokens += cached
+					cur.InputTokens -= min(in, cached)
 					usageMap[modelKey] = cur
 					lastUsageCached = cached
 				}
@@ -507,7 +495,7 @@ func executeACP(
 			lastUsageOut = out
 			lastUsageCached = cached
 			cur := usageMap[modelKey]
-			cur.InputTokens += in
+			cur.InputTokens += max(int64(0), in-cached)
 			cur.OutputTokens += out
 			cur.CacheReadTokens += cached
 			usageMap[modelKey] = cur
@@ -528,35 +516,16 @@ func executeACP(
 	conn.Start()
 
 	go func() {
+		defer stopWriteDeadline()
 		defer cancel()
 		defer close(resCh)
 
 		startTime := time.Now()
 		var sessionID string
 
-		cleanupProcess := func(grace time.Duration) {
-			conn.Close()
-			killTimer := killProcessGroup(cmd, grace)
-			waitTimeout := grace + 3*time.Second
-			if grace <= 0 {
-				waitTimeout = 2 * time.Second
-			}
-			select {
-			case <-conn.Done():
-			case <-time.After(waitTimeout):
-				_ = killProcessGroup(cmd, 0)
-				_ = stdout.Close()
-				select {
-				case <-conn.Done():
-				case <-time.After(1 * time.Second):
-				}
-			}
-			_ = cmd.Wait()
-			finishProcessGroupKill(cmd, killTimer)
-		}
-
 		failResult := func(status, errMsg string) {
-			cleanupProcess(0)
+			cancel()
+			finishRPCProcess(cmd, conn, stdout, 0)
 			close(msgCh)
 			if tail := strings.TrimSpace(stderrCap.String()); errMsg != "" && tail != "" {
 				errMsg = errMsg + "\n" + tail
@@ -709,8 +678,8 @@ func executeACP(
 				})
 			}
 			cfgCancel()
-			if restricted && acpBypassMode(curMode) && err != nil {
-				failResult("failed", fmt.Sprintf("leave ACP bypass mode: %v", err))
+			if opts.restricted() && err != nil {
+				failResult("failed", fmt.Sprintf("reset %s permission mode: %v", spec.id, err))
 				return
 			}
 		}
@@ -719,18 +688,22 @@ func executeACP(
 			if model != curModel {
 				cfgCtx, cfgCancel := context.WithTimeout(runCtx, 15*time.Second)
 				if modelConfigID != "" {
-					_, _ = conn.Request(cfgCtx, "session/set_config_option", map[string]any{
+					_, err = conn.Request(cfgCtx, "session/set_config_option", map[string]any{
 						"sessionId": sessionID,
 						"configId":  modelConfigID,
 						"value":     model,
 					})
 				} else {
-					_, _ = conn.Request(cfgCtx, "session/set_model", map[string]any{
+					_, err = conn.Request(cfgCtx, "session/set_model", map[string]any{
 						"sessionId": sessionID,
 						"modelId":   model,
 					})
 				}
 				cfgCancel()
+				if err != nil {
+					failResult(statusFromRunCtx(runCtx, "failed"), fmt.Sprintf("select %s model %q: %v", spec.id, model, err))
+					return
+				}
 			}
 		}
 
@@ -750,12 +723,15 @@ func executeACP(
 			"prompt":    []map[string]any{{"type": "text", "text": prompt}},
 		})
 
-		if runCtx.Err() != nil {
-			cleanupProcess(1 * time.Second)
-		} else {
-			cleanupProcess(time.Second)
+		runErr := runCtx.Err()
+		grace := time.Second
+		if runErr != nil {
+			_ = stdin.(*os.File).SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+			_ = conn.Notify("session/cancel", map[string]any{"sessionId": sessionID})
+			grace = 200 * time.Millisecond
 		}
-
+		cancel()
+		finishRPCProcess(cmd, conn, stdout, grace)
 		close(msgCh)
 
 		textMu.Lock()
@@ -765,10 +741,10 @@ func executeACP(
 		status := "completed"
 		errMsg := ""
 		switch {
-		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		case errors.Is(runErr, context.DeadlineExceeded):
 			status = "timeout"
 			errMsg = formatCLITimeoutMessage(spec.id, opts.Timeout)
-		case errors.Is(runCtx.Err(), context.Canceled):
+		case errors.Is(runErr, context.Canceled):
 			status = "aborted"
 			errMsg = "execution cancelled"
 		case promptErr != nil:
@@ -854,7 +830,7 @@ func extractACPToolUpdateOutput(upd map[string]any) string {
 	return extractACPContentText(upd["content"])
 }
 
-func discoverACPModelsLive(ctx context.Context, binPath string, acpArgs []string) (string, []ProviderModelOption, []ThinkingLevelOption, error) {
+func discoverACPModelsLive(ctx context.Context, binPath string, acpArgs []string, staticEnv ...string) (string, []ProviderModelOption, []ThinkingLevelOption, error) {
 	if len(acpArgs) == 0 {
 		acpArgs = []string{"--acp"}
 	}
@@ -862,7 +838,7 @@ func discoverACPModelsLive(ctx context.Context, binPath string, acpArgs []string
 	cmd := exec.Command(binPath, acpArgs...)
 	configureManagedCmd(cmd)
 	cmd.Dir = workDir
-	cmd.Env = buildSanitizedCLIEnv(nil, filepath.Dir(binPath))
+	cmd.Env = buildSanitizedCLIEnv(nil, filepath.Dir(binPath), staticEnv...)
 	cmd.Stderr = nil
 
 	stdin, err := cmd.StdinPipe()
@@ -879,17 +855,11 @@ func discoverACPModelsLive(ctx context.Context, binPath string, acpArgs []string
 		return "", nil, nil, fmt.Errorf("start acp probe: %w", err)
 	}
 
+	stopWriteDeadline := context.AfterFunc(ctx, func() { _ = stdin.(*os.File).SetWriteDeadline(time.Now()) })
+	defer stopWriteDeadline()
 	conn := newJSONRPCConn(stdin, stdout, nil, nil)
 	conn.Start()
-	defer func() {
-		conn.Close()
-		killTimer := killProcessGroup(cmd, 0)
-		<-conn.Done()
-		_ = cmd.Wait()
-		if killTimer != nil {
-			killTimer.Stop()
-		}
-	}()
+	defer finishRPCProcess(cmd, conn, stdout, 0)
 
 	// Wait for initialize before session/new (required by Devin ACP).
 	if _, err := conn.Request(ctx, "initialize", map[string]any{

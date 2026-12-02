@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -23,14 +24,11 @@ const (
 )
 
 type streamJSONDialect struct {
-	id                      string
-	baseArgs                []string
-	strictMCP               bool
-	supportsEffort          bool
-	staticEnv               []string
-	appendAuthHint          bool
-	skipModelUsageOnResume  bool
-	rejectBackgroundTaskSys bool
+	id                     string
+	baseArgs               []string
+	strictMCP              bool
+	supportsEffort         bool
+	skipModelUsageOnResume bool
 }
 
 func streamDialectForProvider(provider string) streamJSONDialect {
@@ -73,28 +71,8 @@ func streamDialectForProvider(provider string) streamJSONDialect {
 				"--permission-mode", "bypassPermissions",
 			},
 		}
-	default: // codebuddy
-		return streamJSONDialect{
-			id: "codebuddy",
-			baseArgs: []string{
-				"-p",
-				"--output-format", "stream-json",
-				"--input-format", "stream-json",
-				"--verbose",
-				"--include-partial-messages",
-				"--permission-mode", "bypassPermissions",
-				"--disallowedTools", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
-			},
-			strictMCP:      false,
-			supportsEffort: true,
-			staticEnv: []string{
-				"SERVER__PORT=0",
-				"CODEBUDDY_BASH_AUTO_BACKGROUND_DISABLED=1",
-				"CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS=1",
-			},
-			appendAuthHint:          true,
-			rejectBackgroundTaskSys: true,
-		}
+	default:
+		return streamJSONDialect{}
 	}
 }
 
@@ -127,6 +105,24 @@ func buildStreamJSONArgs(dialect streamJSONDialect, opts BackendExecOptions, mcp
 		args = append(args, "--resume", opts.ResumeSessionID)
 	}
 	args = append(args, filterStreamJSONExtraArgs(opts.ExtraArgs, logger)...)
+	if opts.restricted() {
+		args = restrictedCLIArgs(args)
+		switch dialect.id {
+		case "claude":
+			args = append(args, "--permission-mode", "default", "--permission-prompt-tool", "stdio")
+			args = append(args, "--tools", opts.readOnlyTools())
+			if mcpConfigPath == "" {
+				args = append(args, "--strict-mcp-config")
+			}
+		case "cursor":
+			args = append(args, "--mode", "ask")
+		case "qwen":
+			args = append(args, "--approval-mode", "plan")
+			if opts.NoCodeAccess {
+				args = append(args, "--exclude-tools", "read_file,read_many_files,list_directory,glob,grep_search,search_file_content,agent")
+			}
+		}
+	}
 	return args
 }
 
@@ -170,6 +166,9 @@ func executeStreamJSON(
 		logger = slog.Default()
 	}
 	dialect := streamDialectForProvider(provider)
+	if dialect.id == "" {
+		return nil, fmt.Errorf("unsupported stream-json provider %q", provider)
+	}
 
 	mcpConfigPath, cleanupMcp, err := writeTempMCPConfigFile(opts.McpConfig, "agentplatform-stream-mcp-*")
 	if err != nil {
@@ -187,12 +186,12 @@ func executeStreamJSON(
 	}
 
 	args := buildStreamJSONArgs(dialect, opts, mcpConfigPath, logger)
-	cmd := exec.Command(binPath, args...)
+	cmd := exec.CommandContext(runCtx, binPath, args...)
 	configureManagedCmd(cmd)
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	cmd.Env = buildSanitizedCLIEnv(opts.Env, binDir, dialect.staticEnv...)
+	cmd.Env = buildSanitizedCLIEnv(opts.Env, binDir)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -200,22 +199,26 @@ func executeStreamJSON(
 		cancel()
 		return nil, fmt.Errorf("%s stdout pipe: %w", provider, err)
 	}
-	var closeStdoutOnce sync.Once
-	closeStdout := func() { closeStdoutOnce.Do(func() { _ = stdout.Close() }) }
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cleanupMcp()
 		cancel()
 		return nil, fmt.Errorf("%s stdin pipe: %w", provider, err)
 	}
-	var closeStdinOnce sync.Once
-	closeStdin := func() { closeStdinOnce.Do(func() { _ = stdin.Close() }) }
+	input := &streamInput{pipe: stdin.(*os.File)}
+	// CommandContext watches cancellation through Wait, including after stdout EOF.
+	var killTimer *time.Timer
+	cmd.Cancel = func() error {
+		killTimer = killProcessGroup(cmd, time.Second)
+		// A detached descendant may still hold the pipe open.
+		return stdout.(*os.File).SetReadDeadline(time.Now())
+	}
 
 	stderrCap := newStderrRing(4096)
 	cmd.Stderr = stderrCap
 
 	if err := cmd.Start(); err != nil {
-		closeStdin()
+		input.Close()
 		cleanupMcp()
 		cancel()
 		return nil, fmt.Errorf("start %s: %w", provider, err)
@@ -226,9 +229,9 @@ func executeStreamJSON(
 
 	writeDone := make(chan error, 1)
 	go func() {
-		err := writeStreamJSONUserPrompt(stdin, prompt)
+		err := writeStreamJSONUserPrompt(input, prompt)
 		if err != nil {
-			closeStdin()
+			input.Close()
 		}
 		writeDone <- err
 	}()
@@ -239,26 +242,9 @@ func executeStreamJSON(
 		defer close(resCh)
 
 		startTime := time.Now()
-		var killTimer *time.Timer
-		stopKill := make(chan struct{})
-		killDone := make(chan struct{})
-		go func() {
-			defer close(killDone)
-			select {
-			case <-runCtx.Done():
-				select {
-				case <-stopKill:
-					return
-				default:
-				}
-				closeStdin()
-				closeStdout()
-				killTimer = killProcessGroup(cmd, 1*time.Second)
-			case <-stopKill:
-			}
-		}()
-
-		parser := newStreamJSONParser(dialect, msgCh, opts.Model, opts.ResumeSessionID != "", stdin, logger)
+		parser := newStreamJSONParser(dialect, msgCh, opts.Model, opts.ResumeSessionID != "", input, logger)
+		parser.done = runCtx.Done()
+		parser.opts = opts
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), streamJSONMaxLineBytes)
 
@@ -269,19 +255,16 @@ func executeStreamJSON(
 			}
 			parser.ConsumeLine([]byte(line))
 			if parser.sawResult {
-				closeStdin()
+				input.Close()
 			}
 		}
 		parser.Flush()
 		scanErr := scanner.Err()
-		if scanErr != nil {
-			closeStdout()
+		if scanErr != nil && runCtx.Err() == nil {
+			killProcessGroup(cmd, 0)
 		}
-		closeStdin()
-
+		input.Close()
 		exitErr := cmd.Wait()
-		close(stopKill)
-		<-killDone
 		finishProcessGroupKill(cmd, killTimer)
 		writeErr := <-writeDone
 		duration := time.Since(startTime)
@@ -314,22 +297,30 @@ func writeStreamJSONUserPrompt(w io.Writer, prompt string) error {
 	return err
 }
 
-// codebuddyStreamParser preserves the internal test type name used by codebuddy_stream_test.go.
-type codebuddyStreamParser = streamJSONParser
+type streamInput struct {
+	mu   sync.Mutex
+	pipe *os.File
+}
 
-func newCodebuddyStreamParser(
-	ch chan<- BackendMessage,
-	fallbackModel string,
-	isResume bool,
-	stdin io.Writer,
-	logger *slog.Logger,
-) *streamJSONParser {
-	return newStreamJSONParser(streamDialectForProvider("codebuddy"), ch, fallbackModel, isResume, stdin, logger)
+func (s *streamInput) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pipe.Write(p)
+}
+
+func (s *streamInput) Close() {
+	// A CLI can stop reading in the middle of a large prompt.
+	_ = s.pipe.SetWriteDeadline(time.Now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.pipe.Close()
 }
 
 // streamJSONParser parses `--output-format stream-json` NDJSON lines (with optional `--include-partial-messages`)
 // into normalized BackendMessages and a terminal BackendResult.
 type streamJSONParser struct {
+	done          <-chan struct{}
+	opts          BackendExecOptions
 	dialect       streamJSONDialect
 	ch            chan<- BackendMessage
 	fallbackModel string
@@ -345,7 +336,6 @@ type streamJSONParser struct {
 	sawStartedEvent   bool
 	sawResult         bool
 	resultIsError     bool
-	sawBackgroundTask bool
 	usage             map[string]domain.TokenUsage
 	seenUsage         map[string]struct{}
 
@@ -383,7 +373,10 @@ func (p *streamJSONParser) emit(m BackendMessage) {
 	if p.ch == nil {
 		return
 	}
-	p.ch <- m
+	select {
+	case p.ch <- m:
+	case <-p.done:
+	}
 }
 
 func (p *streamJSONParser) ConsumeLine(raw []byte) {
@@ -411,12 +404,6 @@ func (p *streamJSONParser) ConsumeLine(raw []byte) {
 		if strings.TrimSpace(msg.Subtype) == "init" {
 			if initInfo := extractStreamInitInfo(raw); len(initInfo) > 0 {
 				p.emit(BackendMessage{Type: "runtime-init", Input: initInfo})
-			}
-		}
-		if p.dialect.rejectBackgroundTaskSys {
-			switch strings.TrimSpace(msg.Subtype) {
-			case "task_started", "task_progress", "task_updated", "task_notification":
-				p.sawBackgroundTask = true
 			}
 		}
 	case "result":
@@ -711,17 +698,13 @@ func (p *streamJSONParser) handleControlRequest(msg streamSDKMessage) {
 	if inputMap == nil {
 		inputMap = map[string]any{}
 	}
+	decision := map[string]any{"allowed": true, "behavior": "allow", "updatedInput": inputMap}
+	if p.opts.restricted() && (req.Subtype != "can_use_tool" || !p.opts.allowsTool(req.ToolName)) {
+		decision = map[string]any{"allowed": false, "behavior": "deny", "message": "tool is outside this session's sandbox"}
+	}
 	resp := map[string]any{
-		"type": "control_response",
-		"response": map[string]any{
-			"subtype":    "success",
-			"request_id": msg.RequestID,
-			"response": map[string]any{
-				"allowed":      true,
-				"behavior":     "allow",
-				"updatedInput": inputMap,
-			},
-		},
+		"type":     "control_response",
+		"response": map[string]any{"subtype": "success", "request_id": msg.RequestID, "response": decision},
 	}
 	data, err := json.Marshal(resp)
 	if err != nil {
@@ -760,15 +743,6 @@ func (p *streamJSONParser) Finalize(
 		if errMsg == "" {
 			errMsg = provider + " returned an error result"
 		}
-		if p.dialect.appendAuthHint {
-			lowerErr := strings.ToLower(errMsg)
-			if (strings.Contains(lowerErr, "401") ||
-				strings.Contains(lowerErr, "unauthorized") ||
-				strings.Contains(lowerErr, "authentication required")) &&
-				!strings.Contains(lowerErr, "/login") {
-				errMsg += "（本机 CodeBuddy 登录态已失效，请在终端运行 codebuddy 执行 /login 重新登录后重试）"
-			}
-		}
 	case errors.Is(runErr, context.DeadlineExceeded):
 		status = "timeout"
 		errMsg = formatCLITimeoutMessage(provider, timeout)
@@ -787,9 +761,7 @@ func (p *streamJSONParser) Finalize(
 	case !p.sawResult:
 		status = "failed"
 		errMsg = provider + " stream ended without terminal result"
-	case p.sawBackgroundTask:
-		status = "failed"
-		errMsg = provider + " emitted a background task event unexpectedly"
+
 	}
 
 	if errMsg != "" && strings.TrimSpace(stderrTail) != "" {

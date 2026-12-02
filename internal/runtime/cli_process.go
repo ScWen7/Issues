@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +74,83 @@ func finishProcessGroupKill(cmd *exec.Cmd, killTimer *time.Timer) {
 	}
 }
 
+// The driver cancels its message sends before joining the reader. Give the CLI a
+// short window to flush session state on EOF, then release even inherited pipes.
+func finishRPCProcess(cmd *exec.Cmd, conn *jsonRPCConn, stdout io.Closer, grace time.Duration) {
+	conn.Close()
+	force := func() {
+		killProcessGroup(cmd, 0)
+		_ = stdout.Close()
+	}
+	if grace > 0 {
+		timer := time.AfterFunc(grace, force)
+		defer timer.Stop()
+	} else {
+		force()
+	}
+	<-conn.Done()
+	_ = cmd.Wait()
+}
+
+func (opts BackendExecOptions) restricted() bool { return opts.ReadOnly || opts.NoCodeAccess }
+
+func (opts BackendExecOptions) readOnlyTools() string {
+	if opts.NoCodeAccess {
+		return "ToolSearch"
+	}
+	return "Read,Glob,Grep,ToolSearch"
+}
+
+var builtInMCPNames = sync.OnceValue(func() map[string]bool {
+	names := make(map[string]bool)
+	for _, group := range [][]GateToolDefinition{BuiltInGateTools(), knowledgeMCPTools(), harnessSkillMCPTools()} {
+		for _, def := range group {
+			names["mcp__agentplatform-gate__"+def.Name] = true
+		}
+	}
+	for _, tool := range copilotToolDefinitions() {
+		name, _ := tool["name"].(string)
+		names["mcp__agentplatform-copilot__"+name] = true
+	}
+	names["mcp__agentplatform-gate__read_task_context"] = true
+	names["mcp__agentplatform-gate__read_rule"] = true
+	return names
+})
+
+func (opts BackendExecOptions) allowsTool(name string) bool {
+	if !opts.restricted() {
+		return true
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if builtInMCPNames()[name] || name == "toolsearch" {
+		return true
+	}
+	switch name {
+	case "read", "read_file", "read_text_file", "glob", "grep", "ls", "list_directory", "search_file_content":
+		return !opts.NoCodeAccess
+	}
+	return false
+}
+
+// Remove automatic approval switches from both registry defaults and alias args.
+func restrictedCLIArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		key, _, inline := strings.Cut(args[i], "=")
+		switch key {
+		case "--allow-all-tools", "--allow-all", "--yolo", "-y", "--always-approve", "--auto-approve", "--full-auto", "--trust-all-tools", "--force", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox":
+			continue
+		case "--permission-mode", "--approval-mode", "--mode", "--allowedTools", "--allowed-tools":
+			if !inline && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
+}
+
 func isBlockedInheritedEnvKey(k string) bool {
 	if k == "CLAUDECODE" || strings.HasPrefix(k, "CLAUDECODE_") ||
 		k == "CLAUDE_CODE_ENTRYPOINT" || k == "CLAUDE_CODE_EXECPATH" ||
@@ -80,6 +158,22 @@ func isBlockedInheritedEnvKey(k string) bool {
 		return true
 	}
 	return strings.HasPrefix(strings.ToUpper(k), "MULTICA_")
+}
+
+// FilterPlatformSecretEnv strips control-plane credentials before starting user commands.
+func FilterPlatformSecretEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, pair := range env {
+		key, _, _ := strings.Cut(pair, "=")
+		switch strings.ToUpper(key) {
+		case "AGENTPLATFORM_RUNNER_TOKEN", "AGENTPLATFORM_DATABASE_URL", "AGENTPLATFORM_TEST_DATABASE_URL",
+			"AGENTPLATFORM_LLM_API_KEY", "AGENTPLATFORM_COPILOT_TOKEN", "AGENTPLATFORM_CONTEXT_TOKEN",
+			"MULTICA_INSTALL_TOKEN", "MULTICA_SIGNING_SECRET":
+			continue
+		}
+		out = append(out, pair)
+	}
+	return out
 }
 
 func buildSanitizedCLIEnv(extra map[string]string, binDir string, staticPairs ...string) []string {
@@ -116,7 +210,7 @@ func buildSanitizedCLIEnv(extra map[string]string, binDir string, staticPairs ..
 		ensureNoProxyLoopback(env, indexByKey, &env)
 	}
 
-	return prependDirToPATH(env, binDir)
+	return FilterPlatformSecretEnv(prependDirToPATH(env, binDir))
 }
 
 func hasProxyEnv(env []string) bool {

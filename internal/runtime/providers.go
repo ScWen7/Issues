@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +53,8 @@ type ProviderHealth struct {
 	DefaultModel      string                `json:"defaultModel,omitempty"`
 	Models            []ProviderModelOption `json:"models,omitempty"`
 	ThinkingLevels    []ThinkingLevelOption `json:"thinkingLevels,omitempty"`
+	Executable        bool                  `json:"executable"`
+	Hint              string                `json:"hint,omitempty"`
 }
 
 // AliasOption describes one selectable model alias merged from global + project configs.
@@ -77,6 +80,7 @@ type cachedProviderEntry struct {
 
 var (
 	probeCacheMu      sync.RWMutex
+	probeFlight       *providerScan
 	probeCacheEntries = make(map[string]cachedProviderEntry)
 	semverExtractRe   = regexp.MustCompile(`v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)
 )
@@ -291,6 +295,7 @@ func LocalCLIAvailability() []ProviderHealth {
 		path, available := resolveLocalBinaryWithHome(desc.binary, home)
 		providers[i] = ProviderHealth{
 			ReadOnlySupported: desc.ReadOnlySupported, Provider: desc.id, Label: desc.label, Binary: desc.binary, BinaryPath: path, Available: available,
+			Executable: desc.family != cliFamilyProbeOnly,
 		}
 	}
 	return providers
@@ -309,9 +314,14 @@ func ProbeLocalProvidersWithOptions(
 	forceRefresh bool,
 ) RuntimeProvidersResponse {
 	providers := getCachedOrScanProviders(ctx, forceRefresh)
+	httpProvider := ProviderHealth{Provider: httpLLMProvider, Label: "HTTP LLM API", ReadOnlySupported: true, Executable: true, Available: llmBaseURL() != ""}
+	if !httpProvider.Available {
+		httpProvider.Hint = "设置 AGENTPLATFORM_LLM_BASE_URL 后可用"
+	}
+	providers = append(slices.Clip(providers), httpProvider)
 	availMap := make(map[string]bool, len(providers)+1)
 	for _, p := range providers {
-		availMap[p.Provider] = p.Available
+		availMap[p.Provider] = p.Available && p.Executable
 	}
 	availMap["mock"] = true
 
@@ -337,7 +347,11 @@ func ProbeLocalProvidersWithOptions(
 		if spec.Model != "" {
 			label = spec.Provider + " · " + spec.Model
 		}
-		avail, known := availMap[spec.Provider]
+		provider := spec.Provider
+		if isHTTPLLM(provider) {
+			provider = httpLLMProvider
+		}
+		avail, known := availMap[provider]
 		if !known {
 			_, avail = resolveLocalBinary(spec.Provider)
 		}
@@ -355,7 +369,40 @@ func ProbeLocalProvidersWithOptions(
 	}
 }
 
+type providerScan struct {
+	force  bool
+	done   chan struct{}
+	result []ProviderHealth
+}
+
 func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []ProviderHealth {
+	probeCacheMu.Lock()
+	if scan := probeFlight; scan != nil {
+		probeCacheMu.Unlock()
+		select {
+		case <-scan.done:
+			// A forced caller that joined a cached scan still needs a fresh probe.
+			if forceRefresh && !scan.force {
+				return getCachedOrScanProviders(ctx, true)
+			}
+			return scan.result
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	scan := &providerScan{done: make(chan struct{}), force: forceRefresh}
+	probeFlight = scan
+	probeCacheMu.Unlock()
+
+	scan.result = scanProviders(ctx, forceRefresh)
+	probeCacheMu.Lock()
+	probeFlight = nil
+	close(scan.done)
+	probeCacheMu.Unlock()
+	return scan.result
+}
+
+func scanProviders(ctx context.Context, forceRefresh bool) []ProviderHealth {
 	home, _ := os.UserHomeDir()
 	now := time.Now()
 
@@ -383,6 +430,7 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 			reused[i] = true
 		}
 	}
+
 	probeCacheMu.RUnlock()
 
 	var wg sync.WaitGroup
@@ -418,6 +466,7 @@ func getCachedOrScanProviders(ctx context.Context, forceRefresh bool) []Provider
 					DefaultModel:      defModel,
 					Models:            models,
 					ThinkingLevels:    cliLevels,
+					Executable:        d.family != cliFamilyProbeOnly,
 				},
 				fingerprint: fprint,
 				scannedAt:   time.Now(),
@@ -461,7 +510,7 @@ func detectProviderVersion(ctx context.Context, binPath string) string {
 		return nil
 	}
 	cmd.Dir = safeTempDir()
-	cmd.Env = prependDirToPATH(os.Environ(), filepath.Dir(binPath))
+	cmd.Env = buildSanitizedCLIEnv(nil, filepath.Dir(binPath))
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return ""
@@ -555,7 +604,7 @@ func discoverProviderModels(ctx context.Context, provider, binPath, home string)
 	spec, hasSpec := lookupProviderSpec(provider)
 	switch {
 	case hasSpec && spec.family == cliFamilyACP:
-		if acpDef, acpModels, acpLevels, err := discoverACPModelsLive(discCtx, binPath, spec.acpArgs); err == nil && len(acpModels) > 0 {
+		if acpDef, acpModels, acpLevels, err := discoverACPModelsLive(discCtx, binPath, spec.acpArgs, spec.staticEnv...); err == nil && len(acpModels) > 0 {
 			if acpDef != "" {
 				defaultModel = acpDef
 			}
@@ -604,6 +653,9 @@ func discoverProviderModels(ctx context.Context, provider, binPath, home string)
 			if raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml")); err == nil {
 				for _, line := range strings.Split(string(raw), "\n") {
 					t := strings.TrimSpace(line)
+					if codexAnyTableHeaderRe.MatchString(t) {
+						break
+					}
 					if strings.HasPrefix(t, "model") {
 						if parts := strings.SplitN(t, "=", 2); len(parts) == 2 && strings.TrimSpace(parts[0]) == "model" {
 							val := strings.Trim(strings.TrimSpace(parts[1]), `"'`)

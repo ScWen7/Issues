@@ -23,7 +23,7 @@ func TestCodexReviewHistorySurvivesIsolatedHomes(t *testing.T) {
 	}
 	prepare := func(req ExecuteRequest, gate string) (string, string) {
 		t.Helper()
-		home, err := prepareIsolatedCodexHome(t.TempDir())
+		home, err := prepareIsolatedCodexHome(t.TempDir(), "")
 		if err != nil {
 			t.Fatal(err)
 		}

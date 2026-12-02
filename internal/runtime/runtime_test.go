@@ -303,6 +303,7 @@ func (f *fakeMissingSessionBackend) Execute(_ context.Context, _ string, prompt 
 }
 
 func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
+	isolateRuntimeHome(t)
 	for _, tc := range []struct {
 		name              string
 		syncFail, toolUse bool
@@ -372,7 +373,7 @@ func TestGateEnforcingExecutorResumeFallbackOnMissingSession(t *testing.T) {
 			if fake.seenResumeIDs[0] != "01a211d7-075c-7219-8eac-83ac554bebc0" || fake.seenResumeIDs[1] != "" {
 				t.Fatalf("unexpected resume IDs sequence: %+v", fake.seenResumeIDs)
 			}
-			if fake.seenCwds[0] != fake.seenCwds[1] || !strings.Contains(fake.seenCwds[0], "act-stable-key") {
+			if fake.seenCwds[0] != fake.seenCwds[1] || filepath.Base(fake.seenCwds[0]) != "product-sandbox" {
 				t.Fatalf("expected stable empty sandbox dir per activation, got %+v", fake.seenCwds)
 			}
 			if res.SessionID != "sess-fresh-new" || res.GateSubmission == nil {
@@ -436,6 +437,7 @@ func TestGateEnforcingExecutorNoCodeAccessDisallowsHostTools(t *testing.T) {
 }
 
 func TestGateEnforcingExecutorForwardsThinkingLevel(t *testing.T) {
+	isolateRuntimeHome(t)
 	fake := &fakeThinkingCaptureBackend{}
 	exec := runtime.NewGateEnforcingExecutor(fake, "/usr/local/bin/agentplatform")
 
@@ -524,6 +526,7 @@ func (f *fakePlainTextClarifyBackend) Execute(_ context.Context, _ string, _ str
 }
 
 func TestGateEnforcingExecutorClarifyPlainTextFallback(t *testing.T) {
+	isolateRuntimeHome(t)
 	md := "# 订单列表空态优化\n\n当上游返回空数组时展示友好空态。\n\n## 验收场景\n- [ ] 当列表为空时展示「暂无数据」空态\n- [ ] 当上游异常时展示错误提示并允许重试\n"
 	exec := runtime.NewGateEnforcingExecutor(&fakePlainTextClarifyBackend{output: md}, "/usr/local/bin/agentplatform")
 
@@ -555,6 +558,7 @@ func TestGateEnforcingExecutorClarifyPlainTextFallback(t *testing.T) {
 }
 
 func TestPlanGateMCPMarkdownAndFallback(t *testing.T) {
+	isolateRuntimeHome(t)
 	tmp := t.TempDir()
 	outPath := filepath.Join(tmp, "plan-gate.json")
 	srv := runtime.NewGateMCPServer("submit_plan_result", outPath)
@@ -631,6 +635,7 @@ func TestIsPlatformRuntimeArtifact(t *testing.T) {
 }
 
 func TestGateEnforcingExecutorCodexMCPAutoApprove(t *testing.T) {
+	isolateRuntimeHome(t)
 	assertServerApproval := func(t *testing.T, raw json.RawMessage, serverName string, wantMode string) {
 		t.Helper()
 		var cfg struct {
@@ -720,6 +725,7 @@ func (f *fakeScriptedBackend) Execute(_ context.Context, _ string, _ string, _ r
 }
 
 func TestGateEnforcingExecutorFailsFastOnBlockedGateTool(t *testing.T) {
+	isolateRuntimeHome(t)
 	apology := "已再次调用 `submit_clarify_result`，但工具要求审批且当前会话禁止发起审批，结果未写入 Gate。"
 	backend := &fakeScriptedBackend{
 		fn: func(_ int) fakeScriptedTurn {
@@ -769,6 +775,7 @@ func TestGateEnforcingExecutorFailsFastOnBlockedGateTool(t *testing.T) {
 }
 
 func TestGateEnforcingExecutorPreservesInitialFallbackMarkdown(t *testing.T) {
+	isolateRuntimeHome(t)
 	fullPRD := "# 订单分页空态需求\n\n当上游返回空数组时页面应展示友好空态而非异常报错。\n\n## 验收场景\n- [ ] 当当前页无数据时展示「暂无数据」\n- [ ] 当查询报错时保留原有错误提示\n"
 	shortApology := "抱歉，当前无法调用工具。"
 	backend := &fakeScriptedBackend{
@@ -821,6 +828,7 @@ func TestGateEnforcingExecutorPreservesInitialFallbackMarkdown(t *testing.T) {
 }
 
 func TestGateEnforcingExecutorEmitsExecutionContextAndRedactsSecrets(t *testing.T) {
+	isolateRuntimeHome(t)
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("# Repo rules\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1604,6 +1612,7 @@ func TestExecutionStatusNoteDetection(t *testing.T) {
 }
 
 func TestGateExecutorRejectsExecutionNoteAsDraft(t *testing.T) {
+	isolateRuntimeHome(t)
 	note := "已再次调用 submit_clarify_result，工具要求审批，但当前会话禁止发起审批，结果未写入 Gate。"
 	exec := runtime.NewGateEnforcingExecutor(&fakePlainTextClarifyBackend{output: note}, "/usr/local/bin/agentplatform")
 	_, err := exec.Execute(context.Background(), runtime.ExecuteRequest{
@@ -1643,4 +1652,12 @@ func TestDistillGateRejectsInvalidCandidates(t *testing.T) {
 			t.Fatalf("accepted %s: %s (%v)", arguments, out.String(), err)
 		}
 	}
+}
+
+func isolateRuntimeHome(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", home)
 }

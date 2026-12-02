@@ -58,7 +58,7 @@ func (s *CopilotMCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.
 			continue
 		}
 		resp := s.handleRequest(ctx, req)
-		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		if req.ID == nil {
 			continue
 		}
 		if err := enc.Encode(resp); err != nil {
@@ -70,6 +70,8 @@ func (s *CopilotMCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.
 
 func (s *CopilotMCPServer) handleRequest(ctx context.Context, req rpcRequest) rpcResponse {
 	switch req.Method {
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "initialize":
 		return rpcResponse{
 			JSONRPC: "2.0",

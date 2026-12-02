@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
 // ContextMCPServer implements L4 Contract 2: a strictly read-only stdio JSON-RPC 2.0
@@ -54,7 +56,7 @@ func (s *ContextMCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.
 			continue
 		}
 		resp := s.handleRequest(ctx, req)
-		if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		if req.ID == nil {
 			continue
 		}
 		if err := enc.Encode(resp); err != nil {
@@ -66,6 +68,8 @@ func (s *ContextMCPServer) ServeStdio(ctx context.Context, in io.Reader, out io.
 
 func (s *ContextMCPServer) handleRequest(ctx context.Context, req rpcRequest) rpcResponse {
 	switch req.Method {
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "initialize":
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -188,7 +192,7 @@ func contextMCPToolDefinitions() []map[string]any {
 				"type": "object",
 				"properties": map[string]any{
 					"query": map[string]any{"type": "string", "description": "搜索关键词或问题短语"},
-					"kind":  map[string]any{"type": "string", "description": "可选分类过滤：pitfall | architecture | business | runbook"},
+					"kind":  map[string]any{"type": "string", "description": "按知识分类过滤", "enum": domain.KnowledgeKinds()},
 					"limit": map[string]any{"type": "integer", "description": "返回条数上限（默认 8，最大 20）"},
 				},
 			},

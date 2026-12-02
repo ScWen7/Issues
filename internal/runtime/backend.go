@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,7 @@ type BackendExecOptions struct {
 	ThinkingLevel   string
 	ResumeSessionID string
 	McpConfig       json.RawMessage
+	InProcessTools  *GateMCPServer `json:"-"`
 	ExtraArgs       []string
 	Env             map[string]string
 	Timeout         time.Duration
@@ -176,6 +178,8 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 
 	gateConfig := gateMCPConfigOptions{Tool: req.GateTool, ProjectID: req.ProjectID}
 	var mcpConfig json.RawMessage
+	var inProcessTools *GateMCPServer
+	httpLLM := isHTTPLLM(req.Model.Provider)
 	selfBin := e.SelfBinaryPath
 	if selfBin == "" {
 		if exe, exeErr := os.Executable(); exeErr == nil {
@@ -184,7 +188,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			selfBin = "agentplatform"
 		}
 	}
-	if req.TaskContext != nil {
+	if req.TaskContext != nil && !httpLLM {
 		gateConfig.TaskContextPath = filepath.Join(tmpDir, "task-context.json")
 		raw, err := json.Marshal(req.TaskContext)
 		if err != nil {
@@ -195,36 +199,42 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 	}
 	if req.Harness != nil && len(req.Harness.Rules) > 0 {
-		gateConfig.RulesCatalogPath = filepath.Join(tmpDir, "harness-rules.json")
 		gateConfig.RulesReceiptPath = filepath.Join(tmpDir, "harness-rules-receipt.jsonl")
-		raw, err := json.Marshal(HarnessRuleCatalogFile{Rules: req.Harness.Rules})
-		if err != nil {
-			return ExecuteResult{}, fmt.Errorf("marshal harness rules catalog: %w", err)
-		}
-		if err := os.WriteFile(gateConfig.RulesCatalogPath, raw, 0o600); err != nil {
-			return ExecuteResult{}, fmt.Errorf("write harness rules catalog: %w", err)
+		if !httpLLM {
+			gateConfig.RulesCatalogPath = filepath.Join(tmpDir, "harness-rules.json")
+			raw, err := json.Marshal(HarnessRuleCatalogFile{Rules: req.Harness.Rules})
+			if err != nil {
+				return ExecuteResult{}, fmt.Errorf("marshal harness rules catalog: %w", err)
+			}
+			if err := os.WriteFile(gateConfig.RulesCatalogPath, raw, 0o600); err != nil {
+				return ExecuteResult{}, fmt.Errorf("write harness rules catalog: %w", err)
+			}
 		}
 	}
 	if req.Harness != nil && len(req.Harness.Skills) > 0 {
-		gateConfig.SkillsCatalogPath = filepath.Join(tmpDir, "harness-skills.json")
 		gateConfig.SkillsReceiptPath = filepath.Join(tmpDir, "harness-skills-receipt.jsonl")
-		catBytes, mErr := json.Marshal(HarnessSkillCatalogFile{Skills: req.Harness.Skills})
-		if mErr != nil {
-			return ExecuteResult{}, fmt.Errorf("marshal harness skills catalog: %w", mErr)
-		}
-		if wErr := os.WriteFile(gateConfig.SkillsCatalogPath, catBytes, 0o600); wErr != nil {
-			return ExecuteResult{}, fmt.Errorf("write harness skills catalog: %w", wErr)
+		if !httpLLM {
+			gateConfig.SkillsCatalogPath = filepath.Join(tmpDir, "harness-skills.json")
+			catBytes, mErr := json.Marshal(HarnessSkillCatalogFile{Skills: req.Harness.Skills})
+			if mErr != nil {
+				return ExecuteResult{}, fmt.Errorf("marshal harness skills catalog: %w", mErr)
+			}
+			if wErr := os.WriteFile(gateConfig.SkillsCatalogPath, catBytes, 0o600); wErr != nil {
+				return ExecuteResult{}, fmt.Errorf("write harness skills catalog: %w", wErr)
+			}
 		}
 	}
 	if req.Knowledge != nil {
-		gateConfig.KnowledgeCatalogPath = filepath.Join(tmpDir, "knowledge-catalog.json")
 		gateConfig.KnowledgeReceiptPath = filepath.Join(tmpDir, "knowledge-receipt.jsonl")
-		raw, err := json.Marshal(req.Knowledge)
-		if err != nil {
-			return ExecuteResult{}, err
-		}
-		if err := os.WriteFile(gateConfig.KnowledgeCatalogPath, raw, 0600); err != nil {
-			return ExecuteResult{}, err
+		if !httpLLM {
+			gateConfig.KnowledgeCatalogPath = filepath.Join(tmpDir, "knowledge-catalog.json")
+			raw, err := json.Marshal(req.Knowledge)
+			if err != nil {
+				return ExecuteResult{}, err
+			}
+			if err := os.WriteFile(gateConfig.KnowledgeCatalogPath, raw, 0600); err != nil {
+				return ExecuteResult{}, err
+			}
 		}
 		defer func() {
 			events, err := ReadKnowledgeReceiptsFile(gateConfig.KnowledgeReceiptPath)
@@ -236,28 +246,38 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}
 	if req.GateTool != "" {
 		gateConfig.OutputPath = filepath.Join(tmpDir, "gate-submission.json")
-		if req.GateTool == "submit_plan_result" && len(req.PlanCatalogJSON) > 0 {
+		if !httpLLM && req.GateTool == "submit_plan_result" && len(req.PlanCatalogJSON) > 0 {
 			gateConfig.PlanCatalogPath = filepath.Join(tmpDir, "plan-catalog.json")
 			if writeErr := os.WriteFile(gateConfig.PlanCatalogPath, req.PlanCatalogJSON, 0o600); writeErr != nil {
 				return ExecuteResult{}, fmt.Errorf("write plan catalog: %w", writeErr)
 			}
 		}
-		if req.GateTool == "submit_review_result" && len(req.ReviewContextJSON) > 0 {
+		if !httpLLM && req.GateTool == "submit_review_result" && len(req.ReviewContextJSON) > 0 {
 			gateConfig.ReviewContextPath = filepath.Join(tmpDir, "review-context.json")
 			if writeErr := os.WriteFile(gateConfig.ReviewContextPath, req.ReviewContextJSON, 0o600); writeErr != nil {
 				return ExecuteResult{}, fmt.Errorf("write review context: %w", writeErr)
 			}
 		}
+	}
+	switch {
+	case httpLLM:
+		if req.GateTool != "" || req.TaskContext != nil || gateConfig.RulesReceiptPath != "" || gateConfig.SkillsReceiptPath != "" || req.Knowledge != nil {
+			inProcessTools, err = attemptGateServer(req, gateConfig)
+			if err != nil {
+				return ExecuteResult{}, err
+			}
+		}
+	case req.GateTool != "":
 		mcpConfig, err = buildGateMCPConfig(req.Model.Provider, selfBin, gateConfig)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build gate mcp config: %w", err)
 		}
-	} else if req.CopilotMCP != nil && req.CopilotMCP.APIBaseURL != "" && req.CopilotMCP.Token != "" {
+	case req.CopilotMCP != nil && req.CopilotMCP.APIBaseURL != "" && req.CopilotMCP.Token != "":
 		mcpConfig, err = buildCopilotMCPConfig(selfBin, req.CopilotMCP)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("build copilot mcp config: %w", err)
 		}
-	} else if gateConfig.RulesCatalogPath != "" || gateConfig.SkillsCatalogPath != "" || gateConfig.KnowledgeCatalogPath != "" || gateConfig.TaskContextPath != "" {
+	case gateConfig.RulesCatalogPath != "" || gateConfig.SkillsCatalogPath != "" || gateConfig.KnowledgeCatalogPath != "" || gateConfig.TaskContextPath != "":
 		gateConfig.SkillsOnly = true
 		mcpConfig, err = buildGateMCPConfig(req.Model.Provider, selfBin, gateConfig)
 		if err != nil {
@@ -265,13 +285,28 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 	}
 
+	req.ReadOnly = req.ReadOnly || strings.EqualFold(strings.TrimSpace(req.Model.SandboxMode), "read-only")
 	env := make(map[string]string)
-	if req.Model.Provider == "codex" && len(mcpConfig) > 0 {
-		mcpConfig, err = withCodexMCPAutoApprove(mcpConfig)
+	var stateDir string
+	reviewHistory := usesCodexReviewSessions(req)
+	if (req.Model.Provider == "codex" && !reviewHistory) || (!httpLLM && req.NoCodeAccess && req.SandboxKey != "") {
+		stateDir, err = runtimeStateDir(req)
 		if err != nil {
-			return ExecuteResult{}, fmt.Errorf("configure codex mcp auto-approve: %w", err)
+			return ExecuteResult{}, fmt.Errorf("prepare runtime state: %w", err)
 		}
-		codexHome, err := prepareIsolatedCodexHome(tmpDir)
+	}
+	if req.Model.Provider == "codex" {
+		if len(mcpConfig) > 0 {
+			mcpConfig, err = withCodexMCPAutoApprove(mcpConfig)
+			if err != nil {
+				return ExecuteResult{}, fmt.Errorf("configure codex mcp auto-approve: %w", err)
+			}
+		}
+		sessionState := stateDir
+		if reviewHistory {
+			sessionState = ""
+		}
+		codexHome, err := prepareIsolatedCodexHome(tmpDir, sessionState)
 		if err != nil {
 			return ExecuteResult{}, fmt.Errorf("prepare isolated codex home: %w", err)
 		}
@@ -287,23 +322,23 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}
 
 	cwd := req.WorkspacePath
-	if req.NoCodeAccess {
-		// Product-layer clarify runs in an isolated empty directory with zero repository access.
-		// Using a stable per-activation sandbox dir lets CLI native --resume find the prior session cleanly.
-		var emptyDir string
-		if req.SandboxKey != "" {
-			emptyDir = filepath.Join(tmpBase, "agentplatform-product-sandboxes", req.SandboxKey)
-		} else {
-			emptyDir = filepath.Join(tmpDir, "product-sandbox")
+	if httpLLM {
+		cwd = ""
+	} else if req.NoCodeAccess {
+		base := tmpDir
+		if stateDir != "" {
+			base = stateDir
 		}
-		if mkErr := os.MkdirAll(emptyDir, 0o700); mkErr != nil {
-			return ExecuteResult{}, fmt.Errorf("create product sandbox dir: %w", mkErr)
+		cwd = filepath.Join(base, "product-sandbox")
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			return ExecuteResult{}, fmt.Errorf("create product sandbox dir: %w", err)
 		}
-		cwd = emptyDir
 	}
 
 	extraArgs := append([]string(nil), req.Model.ExtraArgs...)
-	if req.ReadOnly || req.NoCodeAccess {
+	if httpLLM {
+		extraArgs = nil
+	} else if req.ReadOnly || req.NoCodeAccess {
 		switch req.Model.Provider {
 		case "claude":
 			extraArgs = append(extraArgs, "--disallowedTools", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
@@ -341,7 +376,7 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	)
 
 	modelDisplay := req.Model.Model
-	if modelDisplay == "" {
+	if modelDisplay == "" && !httpLLM {
 		modelDisplay = "(CLI 默认)"
 	}
 	if req.OnEvent != nil {
@@ -349,10 +384,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		if tl := strings.TrimSpace(req.Model.ThinkingLevel); tl != "" {
 			thinkPart = fmt.Sprintf("，思考等级：%s", tl)
 		}
+		startMessage := fmt.Sprintf("正在启动本机 %s（模型：%s%s，只读=%v）", req.Model.Provider, modelDisplay, thinkPart, req.ReadOnly)
+		if httpLLM {
+			startMessage = fmt.Sprintf("正在调用 HTTP LLM API（模型：%s）", modelDisplay)
+		}
 		req.OnEvent(StreamEvent{
 			Type: domain.EventTypeSystem,
 			Payload: map[string]any{
-				"message":       fmt.Sprintf("正在启动本机 %s（模型：%s%s，只读=%v）", req.Model.Provider, modelDisplay, thinkPart, req.ReadOnly),
+				"message":       startMessage,
 				"provider":      req.Model.Provider,
 				"model":         modelDisplay,
 				"thinkingLevel": strings.TrimSpace(req.Model.ThinkingLevel),
@@ -368,10 +407,19 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		}
 		var wsSkills []map[string]any
 		var wsInstructions []string
-		if !req.NoCodeAccess {
+		if !httpLLM && !req.NoCodeAccess {
 			wsSkills, wsInstructions = discoverWorkspaceInjections(cwd)
 		}
 		promptText, promptChars, promptTruncated := truncatePromptUTF8(observedPrompt, maxObservedPromptBytes)
+		mcpServers := summarizeInjectedMCPServers(mcpConfig, req.GateTool, gateConfig.PlanCatalogPath)
+		if inProcessTools != nil {
+			var names []string
+			for _, def := range inProcessToolDefinitions(inProcessTools) {
+				names = append(names, def.Name)
+			}
+			mcpServers = []map[string]any{{"name": "agentplatform-gate", "source": "platform_builtin", "transport": "in_process", "tools": names}}
+		}
+		observedArgs := redactExtraArgs(extraArgs)
 		execCtxPayload := map[string]any{
 			"event":            "execution_context",
 			"provider":         req.Model.Provider,
@@ -381,9 +429,9 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			"readOnly":         req.ReadOnly,
 			"noCodeAccess":     req.NoCodeAccess,
 			"resumeSession":    resumeSess,
-			"disallowedTools":  extractDisallowedTools(extraArgs, req.Model.Provider),
-			"extraArgs":        redactExtraArgs(extraArgs),
-			"mcpServers":       summarizeInjectedMCPServers(mcpConfig, req.GateTool, gateConfig.PlanCatalogPath),
+			"disallowedTools":  extractDisallowedTools(observedArgs, req.Model.Provider),
+			"extraArgs":        observedArgs,
+			"mcpServers":       mcpServers,
 			"skills":           wsSkills,
 			"instructionFiles": wsInstructions,
 			"prompt":           promptText,
@@ -484,8 +532,12 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 		emitExecutionContext(req.Prompt, "")
 		retriedFreshSession = true
 		if req.OnEvent != nil {
+			message := "原 CLI 会话不可用，已自动开启全新会话并携带完整方案与返工上下文继续执行…"
+			if httpLLM {
+				message = "正在开启新的 HTTP LLM 会话并重新发送完整上下文"
+			}
 			req.OnEvent(StreamEvent{Type: domain.EventTypeSystem, Payload: map[string]any{
-				"message": "原 CLI 会话不可用，已自动开启全新会话并携带完整方案与返工上下文继续执行…",
+				"message": message,
 			}})
 		}
 	}
@@ -541,13 +593,14 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 			ThinkingLevel:   strings.TrimSpace(req.Model.ThinkingLevel),
 			ResumeSessionID: sessionID,
 			McpConfig:       mcpConfig,
+			InProcessTools:  inProcessTools,
 			ExtraArgs:       extraArgs,
 			Env:             env,
 		})
 		if err != nil {
 			failure := classifyAttemptError(ctx, attemptCtx, turnCtx, fmt.Errorf("backend execute (turn %d): %w", turn+1, err))
 			cancelTurn(nil)
-			if usedResume && !retriedFreshSession && attemptCtx.Err() == nil {
+			if usedResume && !retriedFreshSession && attemptCtx.Err() == nil && !errors.Is(err, errLLMSessionBusy) {
 				retryFresh()
 				turn--
 				continue
@@ -926,6 +979,36 @@ func (e *GateEnforcingExecutor) Execute(ctx context.Context, req ExecuteRequest)
 	}, fmt.Errorf("required gate tool %q was not called after %d same-session retries", req.GateTool, maxRetries)
 }
 
+func attemptGateServer(req ExecuteRequest, cfg gateMCPConfigOptions) (*GateMCPServer, error) {
+	s := NewGateMCPServer(req.GateTool, cfg.OutputPath)
+	s.DisableGateTools = req.GateTool == ""
+	s.TaskContext = req.TaskContext
+	s.RulesReceiptPath = cfg.RulesReceiptPath
+	s.SkillsReceiptPath = cfg.SkillsReceiptPath
+	if req.Harness != nil {
+		s.Rules = req.Harness.Rules
+		s.Skills = req.Harness.Skills
+	}
+	s.Knowledge, s.KnowledgeReceiptPath = req.Knowledge, cfg.KnowledgeReceiptPath
+	if s.Knowledge != nil && req.ProjectID != "" && s.Knowledge.ProjectID != "" && s.Knowledge.ProjectID != req.ProjectID {
+		return nil, fmt.Errorf("knowledge catalog project %q differs from attempt project %q", s.Knowledge.ProjectID, req.ProjectID)
+	}
+	if req.GateTool == "submit_plan_result" && len(req.PlanCatalogJSON) > 0 {
+		if err := json.Unmarshal(req.PlanCatalogJSON, &s.PlanCatalog); err != nil || s.PlanCatalog == nil {
+			return nil, fmt.Errorf("invalid plan catalog: expected a plan catalog object")
+		}
+		if req.ProjectID != "" && s.PlanCatalog.ProjectID != "" && s.PlanCatalog.ProjectID != req.ProjectID {
+			return nil, fmt.Errorf("plan catalog project %q differs from attempt project %q", s.PlanCatalog.ProjectID, req.ProjectID)
+		}
+	}
+	if req.GateTool == "submit_review_result" && len(req.ReviewContextJSON) > 0 {
+		if err := json.Unmarshal(req.ReviewContextJSON, &s.ReviewContext); err != nil || s.ReviewContext == nil {
+			return nil, fmt.Errorf("invalid review context: expected a review context object")
+		}
+	}
+	return s, nil
+}
+
 func withCodexMCPAutoApprove(raw json.RawMessage) (json.RawMessage, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
@@ -1119,25 +1202,70 @@ func buildCopilotMCPConfig(selfBin string, c *CopilotMCPConfig) (json.RawMessage
 	return json.RawMessage(raw), nil
 }
 
-// prepareIsolatedCodexHome creates a per-attempt CODEX_HOME directory that copies
-// host config.toml (never symlinked so host ~/.codex/config.toml stays untouched)
-// and symlinks auth/catalog files read-only.
-func prepareIsolatedCodexHome(tmpDir string) (string, error) {
-	codexHome := filepath.Join(tmpDir, "codex-home")
-	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+// Keep native session history in a private, reusable cache, separate from per-turn
+// MCP config and credentials. Hashing the scope also keeps user-provided keys out of paths.
+func runtimeStateDir(req ExecuteRequest) (string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
 		return "", err
 	}
-	hostHome, err := os.UserHomeDir()
-	if err == nil && hostHome != "" {
-		hostCodex := filepath.Join(hostHome, ".codex")
-		if rawCfg, readErr := os.ReadFile(filepath.Join(hostCodex, "config.toml")); readErr == nil {
-			_ = os.WriteFile(filepath.Join(codexHome, "config.toml"), rawCfg, 0o600)
+	root := filepath.Join(cache, "agentplatform", "runtime-sessions")
+	scope := fmt.Sprintf("%s\x00%s\x00%s\x00%t", req.ProjectID, req.WorkspacePath, req.SandboxKey, req.NoCodeAccess)
+	dir := filepath.Join(root, fmt.Sprintf("%x", sha256.Sum256([]byte(scope))))
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	now := time.Now()
+	if err := os.Chtimes(dir, now, now); err != nil {
+		return "", err
+	}
+	entries, _ := os.ReadDir(root)
+	for _, entry := range entries {
+		if !entry.IsDir() || len(entry.Name()) != sha256.Size*2 {
+			continue
 		}
-		for _, authFile := range []string{"auth.json", "credentials.json", "models_cache.json"} {
-			src := filepath.Join(hostCodex, authFile)
-			if _, statErr := os.Stat(src); statErr == nil {
-				_ = os.Symlink(src, filepath.Join(codexHome, authFile))
-			}
+		if _, err := hex.DecodeString(entry.Name()); err != nil {
+			continue
+		}
+		if info, err := entry.Info(); err == nil && now.Sub(info.ModTime()) > 30*24*time.Hour {
+			_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+		}
+	}
+	return dir, nil
+}
+
+func prepareIsolatedCodexHome(tmpDir, stateDir string) (string, error) {
+	codexHome := filepath.Join(tmpDir, "codex-home")
+	if err := os.Mkdir(codexHome, 0700); err != nil {
+		return "", err
+	}
+	if stateDir != "" {
+		sessions := filepath.Join(stateDir, "sessions")
+		if err := os.MkdirAll(sessions, 0700); err != nil {
+			return "", err
+		}
+		if err := os.Symlink(sessions, filepath.Join(codexHome, "sessions")); err != nil {
+			return "", err
+		}
+	}
+	source := os.Getenv("CODEX_HOME")
+	if info, err := os.Stat(source); os.IsNotExist(err) || err == nil && !info.IsDir() {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		source = filepath.Join(home, ".codex")
+	}
+	for _, name := range []string{"auth.json", "credentials.json", "models_cache.json"} {
+		data, err := os.ReadFile(filepath.Join(source, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(codexHome, name), data, 0600); err != nil {
+			return "", err
 		}
 	}
 	return codexHome, nil
@@ -1145,8 +1273,12 @@ func prepareIsolatedCodexHome(tmpDir string) (string, error) {
 
 // Keep only rollout history across review attempts. Config, MCP paths, and runtime
 // databases stay in the per-attempt home so the next process loads its own tools.
+func usesCodexReviewSessions(req ExecuteRequest) bool {
+	return req.Model.Provider == "codex" && req.GateTool == "submit_review_result" && req.SandboxKey != "" && req.InjectionMeta != nil && req.InjectionMeta.StageKey == "implement"
+}
+
 func attachCodexReviewSessions(codexHome string, req ExecuteRequest) error {
-	if req.Model.Provider != "codex" || req.GateTool != "submit_review_result" || req.SandboxKey == "" || req.InjectionMeta == nil || req.InjectionMeta.StageKey != "implement" {
+	if !usesCodexReviewSessions(req) {
 		return nil
 	}
 	cacheDir, err := os.UserCacheDir()

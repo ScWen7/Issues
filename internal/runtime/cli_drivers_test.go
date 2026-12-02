@@ -702,7 +702,7 @@ for raw in sys.stdin:
 		t.Fatalf("expected 1 unwrapped tool-result with nested content, got %+v", toolResults)
 	}
 	u := res.Usage["hy4flash-free"]
-	if u.InputTokens != 1000 || u.OutputTokens != 50 || u.CacheReadTokens != 200 {
+	if u.InputTokens != 800 || u.OutputTokens != 50 || u.CacheReadTokens != 200 {
 		t.Fatalf("unexpected deduplicated ACP usage: %+v", u)
 	}
 }

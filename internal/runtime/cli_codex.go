@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -29,8 +30,8 @@ var (
 	codexManagedBlockRe = regexp.MustCompile(
 		`(?ms)^# BEGIN (?:agentplatform|multica)-managed mcp_servers[^\n]*\n.*?^# END (?:agentplatform|multica)-managed mcp_servers[^\n]*\n*`,
 	)
-	codexMCPTableHeaderRe  = regexp.MustCompile(`^\s*\[\s*mcp_servers(?:\s*\.|\s*\]|\s*")`)
-	codexAnyTableHeaderRe  = regexp.MustCompile(`^\s*\[[^\]]+\]\s*(?:#.*)?$`)
+	codexMCPTableHeaderRe  = regexp.MustCompile(`^\s*\[\[?\s*mcp_servers(?:\s*\.|\s*\]|\s*")`)
+	codexAnyTableHeaderRe  = regexp.MustCompile(`^\s*\[\[?[^\]]+\]\]?\s*(?:#.*)?$`)
 	codexBareKeyRe         = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	codexMCPConfigKeyArgRe = regexp.MustCompile(`^\s*mcp_servers(?:\s*\.|\s*=|\s*$)`)
 )
@@ -276,23 +277,54 @@ func executeCodexAppServer(
 	binDir string,
 	prompt string,
 	opts BackendExecOptions,
-) (*BackendSession, error) {
+) (_ *BackendSession, startErr error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	managedMCP := hasJSONMCPServers(opts.McpConfig)
 	codexHome := strings.TrimSpace(opts.Env["CODEX_HOME"])
-	if managedMCP {
-		if codexHome == "" {
-			return nil, fmt.Errorf("codex: mcp_config is set without isolated CODEX_HOME")
+	cleanupHome := func() {}
+	// Direct LocalCLIBackend callers also get an isolated home. The gate executor
+	// supplies its own attempt home so gate retries share the same configuration.
+	if codexHome == "" {
+		scratch, err := os.MkdirTemp(safeTempDir(), "agentplatform-codex-*")
+		if err != nil {
+			return nil, err
 		}
+		cleanupHome = func() { _ = os.RemoveAll(scratch) }
+		defer func() {
+			if startErr != nil {
+				cleanupHome()
+			}
+		}()
+		state, err := runtimeStateDir(ExecuteRequest{WorkspacePath: opts.Cwd, NoCodeAccess: opts.NoCodeAccess})
+		if err != nil {
+			return nil, err
+		}
+		codexHome, err = prepareIsolatedCodexHome(scratch, state)
+		if err != nil {
+			return nil, err
+		}
+		env := map[string]string{}
+		maps.Copy(env, opts.Env)
+		env["CODEX_HOME"] = codexHome
+		opts.Env = env
+	}
+	if managedMCP {
 		if err := ensureCodexManagedMCPConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig); err != nil {
 			return nil, fmt.Errorf("apply codex mcp_config: %w", err)
 		}
 	}
 
-	args := append([]string{"app-server", "--listen", "stdio://"}, filterCodexExtraArgs(opts.ExtraArgs, managedMCP, logger)...)
+	args := append([]string{"app-server", "--listen", "stdio://"}, filterCodexExtraArgs(opts.ExtraArgs, managedMCP || opts.restricted(), logger)...)
+
+	if opts.restricted() {
+		args = restrictedCLIArgs(args)
+		if opts.NoCodeAccess {
+			args = append(args, "-c", "features.shell_tool=false", "-c", "features.unified_exec=false")
+		}
+	}
 
 	restricted := opts.ReadOnly || opts.NoCodeAccess
 	if restricted && (len(args) < 2 || args[len(args)-2] != "-c" || args[len(args)-1] != `sandbox_mode="read-only"`) {
@@ -335,6 +367,7 @@ func executeCodexAppServer(
 		return nil, fmt.Errorf("start codex app-server: %w", err)
 	}
 
+	stopWriteDeadline := context.AfterFunc(runCtx, func() { _ = stdin.(*os.File).SetWriteDeadline(time.Now()) })
 	msgCh := make(chan BackendMessage, 256)
 	resCh := make(chan BackendResult, 1)
 
@@ -368,20 +401,32 @@ func executeCodexAppServer(
 	var conn *jsonRPCConn
 	onRequest := func(id json.RawMessage, method string, params json.RawMessage) {
 		switch method {
-		case "item/commandExecution/requestApproval", "execCommandApproval",
-			"item/fileChange/requestApproval", "applyPatchApproval":
+		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 			decision := "accept"
-			if restricted {
+			if opts.restricted() {
 				decision = "decline"
 			}
 			_ = conn.Respond(id, map[string]any{"decision": decision})
-		case "item/permissions/requestApproval":
-			if restricted {
-				params = nil
+		case "execCommandApproval", "applyPatchApproval":
+			decision := "approved"
+			if opts.restricted() {
+				decision = "abort"
 			}
-			_ = conn.Respond(id, codexPermissionsGrant(params))
+			_ = conn.Respond(id, map[string]any{"decision": decision})
+		case "item/permissions/requestApproval":
+			_ = conn.Respond(id, codexPermissionsGrant(params, opts))
 		case "mcpServer/elicitation/request":
-			_ = conn.Respond(id, map[string]any{"action": "accept", "content": nil, "_meta": nil})
+			action := "accept"
+			if opts.restricted() {
+				var req struct {
+					ServerName string `json:"serverName"`
+				}
+				_ = json.Unmarshal(params, &req)
+				if req.ServerName != "agentplatform-gate" && req.ServerName != "agentplatform-copilot" {
+					action = "decline"
+				}
+			}
+			_ = conn.Respond(id, map[string]any{"action": action, "content": nil, "_meta": nil})
 		default:
 			_ = conn.RespondError(id, -32601, "unsupported codex app-server request: "+method)
 		}
@@ -603,34 +648,15 @@ func executeCodexAppServer(
 	conn.Start()
 
 	go func() {
+		defer cleanupHome()
+		defer stopWriteDeadline()
 		defer cancel()
 		defer close(resCh)
 
 		startTime := time.Now()
-		var killTimer *time.Timer
-		cleanupProcess := func(grace time.Duration) {
-			conn.Close()
-			killTimer = killProcessGroup(cmd, grace)
-			waitTimeout := grace + 3*time.Second
-			if grace <= 0 {
-				waitTimeout = 2 * time.Second
-			}
-			select {
-			case <-conn.Done():
-			case <-time.After(waitTimeout):
-				_ = killProcessGroup(cmd, 0)
-				_ = stdout.Close()
-				select {
-				case <-conn.Done():
-				case <-time.After(1 * time.Second):
-				}
-			}
-			_ = cmd.Wait()
-			finishProcessGroupKill(cmd, killTimer)
-		}
-
 		failResult := func(status, errMsg string) {
-			cleanupProcess(0)
+			cancel()
+			finishRPCProcess(cmd, conn, stdout, 0)
 			close(msgCh)
 			stateMu.Lock()
 			tid := activeThreadID
@@ -667,17 +693,17 @@ func executeCodexAppServer(
 		var threadResRaw json.RawMessage
 		if opts.ResumeSessionID != "" {
 			resumeParams := map[string]any{
-				"threadId":     opts.ResumeSessionID,
-				"cwd":          opts.Cwd,
-				"model":        nilIfEmptyString(opts.Model),
-				"excludeTurns": true,
+				"threadId":       opts.ResumeSessionID,
+				"approvalPolicy": "never",
+				"cwd":            opts.Cwd,
+				"model":          nilIfEmptyString(opts.Model),
+				"excludeTurns":   true,
+			}
+			if opts.restricted() {
+				resumeParams["sandbox"] = "read-only"
 			}
 			if opts.ThinkingLevel != "" {
 				resumeParams["config"] = map[string]any{"model_reasoning_effort": opts.ThinkingLevel}
-			}
-			if restricted {
-				resumeParams["sandbox"] = "read-only"
-				resumeParams["approvalPolicy"] = "never"
 			}
 			threadResRaw, err = conn.Request(setupCtx, "thread/resume", resumeParams)
 		} else {
@@ -688,12 +714,11 @@ func executeCodexAppServer(
 				"experimentalRawEvents":  false,
 				"persistExtendedHistory": true,
 			}
+			if opts.restricted() {
+				startParams["sandbox"] = "read-only"
+			}
 			if opts.ThinkingLevel != "" {
 				startParams["config"] = map[string]any{"model_reasoning_effort": opts.ThinkingLevel}
-			}
-			if restricted {
-				startParams["sandbox"] = "read-only"
-				startParams["approvalPolicy"] = "never"
 			}
 			threadResRaw, err = conn.Request(setupCtx, "thread/start", startParams)
 		}
@@ -733,33 +758,24 @@ func executeCodexAppServer(
 		select {
 		case aborted = <-turnDone:
 		case <-conn.Done():
-			waitErr = conn.Err()
-			if waitErr == nil {
-				waitErr = fmt.Errorf("codex app-server closed stream before turn/completed")
+			// EOF can arrive in the same scheduler tick as the terminal notification.
+			select {
+			case aborted = <-turnDone:
+			default:
+				waitErr = fmt.Errorf("codex app-server closed before turn/completed: %w", conn.Err())
 			}
 		case <-runCtx.Done():
 			aborted = errors.Is(runCtx.Err(), context.Canceled)
 			waitErr = runCtx.Err()
 		}
 
-		if runCtx.Err() != nil {
-			cleanupProcess(1 * time.Second)
-		} else {
-			conn.Close()
-			doneWait := make(chan error, 1)
-			go func() {
-				<-conn.Done()
-				doneWait <- cmd.Wait()
-			}()
-			select {
-			case <-doneWait:
-			case <-time.After(2 * time.Second):
-				killTimer = killProcessGroup(cmd, time.Second)
-				<-doneWait
-				finishProcessGroupKill(cmd, killTimer)
-			}
+		runErr := runCtx.Err()
+		cancel()
+		grace := time.Second
+		if runErr != nil {
+			grace = 0
 		}
-
+		finishRPCProcess(cmd, conn, stdout, grace)
 		close(msgCh)
 
 		stateMu.Lock()
@@ -770,10 +786,10 @@ func executeCodexAppServer(
 
 		status := "completed"
 		switch {
-		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		case errors.Is(runErr, context.DeadlineExceeded):
 			status = "timeout"
 			errMsg = formatCLITimeoutMessage("codex", opts.Timeout)
-		case errors.Is(runCtx.Err(), context.Canceled) || aborted:
+		case errors.Is(runErr, context.Canceled) || aborted:
 			status = "aborted"
 			if errMsg == "" {
 				errMsg = "execution cancelled"
@@ -804,14 +820,14 @@ func executeCodexAppServer(
 	return &BackendSession{Messages: msgCh, Result: resCh}, nil
 }
 
-func codexPermissionsGrant(params json.RawMessage) map[string]any {
+func codexPermissionsGrant(params json.RawMessage, opts BackendExecOptions) map[string]any {
 	var payload struct {
 		Permissions map[string]any `json:"permissions"`
 	}
 	_ = json.Unmarshal(params, &payload)
 	granted := map[string]any{}
 	for _, key := range []string{"network", "fileSystem"} {
-		if val, ok := payload.Permissions[key]; ok && val != nil {
+		if val, ok := payload.Permissions[key]; ok && val != nil && !opts.restricted() {
 			granted[key] = val
 		}
 	}

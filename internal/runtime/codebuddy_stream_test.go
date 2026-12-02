@@ -11,7 +11,7 @@ import (
 func TestCodebuddyStreamParserThinkingAndReconcile(t *testing.T) {
 	ch := make(chan BackendMessage, 32)
 	var stdinBuf bytes.Buffer
-	p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, &stdinBuf, nil)
+	p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, &stdinBuf, nil)
 
 	lines := []string{
 		`{"type":"system","subtype":"init","session_id":"cb-sess-1"}`,
@@ -79,7 +79,7 @@ func TestCodebuddyStreamParserThinkingAndReconcile(t *testing.T) {
 func TestCodebuddyStreamParserControlRequestAndError(t *testing.T) {
 	ch := make(chan BackendMessage, 8)
 	var stdinBuf bytes.Buffer
-	p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, &stdinBuf, nil)
+	p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, &stdinBuf, nil)
 
 	p.ConsumeLine([]byte(`{"type":"control_request","request_id":"req-99","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"a.go"}}}`))
 	close(ch)
@@ -95,9 +95,9 @@ func TestCodebuddyStreamParserControlRequestAndError(t *testing.T) {
 }
 
 func TestCodebuddyStreamParserErrorDetailsAndAuthHint(t *testing.T) {
-	t.Run("assistant 401 fallback with empty result text adds login hint", func(t *testing.T) {
+	t.Run("assistant 401 fallback with empty result text preserves the provider error", func(t *testing.T) {
 		ch := make(chan BackendMessage, 8)
-		p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, nil, nil)
+		p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, nil, nil)
 		p.ConsumeLine([]byte(`{"type":"system","subtype":"init","session_id":"cb-401"}`))
 		p.ConsumeLine([]byte(`{"type":"assistant","message":{"id":"m1","model":"glm-5.3-flash","content":[{"type":"text","text":"401 Unauthorized"}]}}`))
 		p.ConsumeLine([]byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"cb-401"}`))
@@ -111,14 +111,14 @@ func TestCodebuddyStreamParserErrorDetailsAndAuthHint(t *testing.T) {
 		if !strings.Contains(res.Error, "401 Unauthorized") {
 			t.Fatalf("expected error to include 401 Unauthorized, got %q", res.Error)
 		}
-		if !strings.Contains(res.Error, "codebuddy") || !strings.Contains(res.Error, "/login") {
-			t.Fatalf("expected error to include /login guidance, got %q", res.Error)
+		if strings.Contains(strings.ToLower(res.Error), "codebuddy") {
+			t.Fatalf("unexpected CodeBuddy hint, got %q", res.Error)
 		}
 	})
 
 	t.Run("errors and errors_info extracted when result text is empty", func(t *testing.T) {
 		ch := make(chan BackendMessage, 8)
-		p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, nil, nil)
+		p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, nil, nil)
 		p.ConsumeLine([]byte(`{"type":"system","subtype":"init","session_id":"cb-429"}`))
 		p.ConsumeLine([]byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","errors":["rate limit exceeded"],"errors_info":[{"status":429,"details":"too many requests"}],"session_id":"cb-429"}`))
 		p.Flush()
@@ -137,7 +137,7 @@ func TestCodebuddyStreamParserErrorDetailsAndAuthHint(t *testing.T) {
 
 	t.Run("user tool_result with is_error emits failed status", func(t *testing.T) {
 		ch := make(chan BackendMessage, 8)
-		p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, nil, nil)
+		p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, nil, nil)
 		p.ConsumeLine([]byte(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-err","is_error":true,"content":[{"type":"text","text":"permission denied"}]}]}}`))
 		p.Flush()
 		close(ch)
@@ -161,7 +161,7 @@ func TestCodebuddyStreamParserErrorDetailsAndAuthHint(t *testing.T) {
 func TestCodebuddyStreamParserEmitsRuntimeInit(t *testing.T) {
 	t.Run("bare init emits no runtime-init", func(t *testing.T) {
 		ch := make(chan BackendMessage, 8)
-		p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, nil, nil)
+		p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, nil, nil)
 		p.ConsumeLine([]byte(`{"type":"system","subtype":"init","session_id":"cb-bare"}`))
 		close(ch)
 		for m := range ch {
@@ -173,7 +173,7 @@ func TestCodebuddyStreamParserEmitsRuntimeInit(t *testing.T) {
 
 	t.Run("enriched init extracts mcp skills tools and slash commands", func(t *testing.T) {
 		ch := make(chan BackendMessage, 8)
-		p := newCodebuddyStreamParser(ch, "glm-5.3-flash", false, nil, nil)
+		p := newStreamJSONParser(streamDialectForProvider("claude"), ch, "glm-5.3-flash", false, nil, nil)
 		p.ConsumeLine([]byte(`{"type":"system","subtype":"init","session_id":"cb-rich","model":"glm-5.3","permissionMode":"bypassPermissions","tools":["Read","Edit"],"mcp_servers":[{"name":"agentplatform-gate","status":"connected"}],"skills":[{"name":"custom-skill","description":"helper"}],"slash_commands":["/compact"],"plugins":["p1"]}`))
 		close(ch)
 

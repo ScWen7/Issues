@@ -3,13 +3,16 @@ package runtime
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
@@ -214,7 +217,6 @@ func DiffTrees(ctx context.Context, dir, baseTree, curTree string) (diffText str
 		return diffOut, nil, fmt.Errorf("git diff --name-only %s %s: %w", baseTree, curTree, err)
 	}
 	for _, entry := range strings.Split(namesOut, "\x00") {
-		entry = strings.TrimSpace(entry)
 		if entry != "" {
 			changedFiles = append(changedFiles, entry)
 		}
@@ -374,16 +376,24 @@ func formatFoldedLockfileSection(sec []string) []string {
 // (or HEAD if empty) so retries never drift to a moving branch tip.
 func EnsureWorktree(ctx context.Context, repoPath, runID, worktreeRoot, baseRef string) (worktreePath string, branch string, err error) {
 	shortID := shortRunWorktreeID(runID)
-	return ensureWorktreeAt(ctx, repoPath, worktreeRoot, shortID, "ap/"+shortID, baseRef)
+	return ensureWorktreeAt(ctx, repoPath, worktreeRoot, shortID, baseRef, false)
+}
+
+// EnsureFreshWorktree discards the matching Run checkout and restarts its branch at baseRef.
+func EnsureFreshWorktree(ctx context.Context, repoPath, runID, worktreeRoot, baseRef string) (string, string, error) {
+	return ensureWorktreeAt(ctx, repoPath, worktreeRoot, shortRunWorktreeID(runID), baseRef, true)
 }
 
 // EnsureRunRepoWorktree creates (or reuses) an isolated sibling git worktree for a secondary
 // project repository at <worktreeRoot>/<shortID>-<sanitizedRepoKey> on branch ap/<shortID>-<sanitizedRepoKey>.
 func EnsureRunRepoWorktree(ctx context.Context, repoPath, runID, repoKey, worktreeRoot, baseRef string) (worktreePath string, branch string, err error) {
 	shortID := shortRunWorktreeID(runID)
+	if shortID == "" {
+		return "", "", fmt.Errorf("empty run ID")
+	}
 	seg := sanitizeWorktreeSegment(repoKey)
 	name := shortID + "-" + seg
-	return ensureWorktreeAt(ctx, repoPath, worktreeRoot, name, "ap/"+name, baseRef)
+	return ensureWorktreeAt(ctx, repoPath, worktreeRoot, name, baseRef, false)
 }
 
 func shortRunWorktreeID(runID string) string {
@@ -417,10 +427,20 @@ func sanitizeWorktreeSegment(repoKey string) string {
 	return out
 }
 
-func ensureWorktreeAt(ctx context.Context, repoPath, worktreeRoot, dirName, branch, baseRef string) (worktreePath string, outBranch string, err error) {
-	if _, gitErr := gitRun(ctx, repoPath, nil, "rev-parse", "--git-dir"); gitErr != nil {
-		return "", "", fmt.Errorf("workspace %q is not a git repository: %w", repoPath, gitErr)
+func ensureWorktreeAt(ctx context.Context, repoPath, worktreeRoot, dirName, baseRef string, fresh bool) (worktreePath string, outBranch string, err error) {
+	if dirName == "" || filepath.Base(dirName) != dirName || dirName == "." || dirName == ".." || repoPath == "" {
+		return "", "", fmt.Errorf("invalid run worktree name or repository")
 	}
+	branch := "ap/" + dirName
+	startPoint, _ := ParseSnapshotToken(baseRef)
+	if startPoint == "" {
+		startPoint = "HEAD"
+	}
+	out, err := gitRun(ctx, repoPath, nil, "rev-parse", "--verify", "--end-of-options", startPoint+"^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve worktree base: %w", err)
+	}
+	commit := strings.TrimSpace(out)
 	if worktreeRoot == "" {
 		home, homeErr := os.UserHomeDir()
 		if homeErr != nil || home == "" {
@@ -429,35 +449,182 @@ func ensureWorktreeAt(ctx context.Context, repoPath, worktreeRoot, dirName, bran
 			worktreeRoot = filepath.Join(home, ".agentplatform", "worktrees")
 		}
 	}
+	worktreeRoot, err = filepath.Abs(worktreeRoot)
+	if err != nil {
+		return "", "", err
+	}
 	if err := os.MkdirAll(worktreeRoot, 0o755); err != nil {
 		return "", "", fmt.Errorf("create worktree root: %w", err)
 	}
 
 	worktreePath = filepath.Join(worktreeRoot, dirName)
 
-	// Reuse existing valid worktree if already created for this run/repo.
-	if st, statErr := os.Stat(worktreePath); statErr == nil && st.IsDir() {
-		if _, checkErr := gitRun(ctx, worktreePath, nil, "rev-parse", "--git-dir"); checkErr == nil {
+	if info, statErr := os.Lstat(worktreePath); statErr == nil {
+		if err := verifyLinkedCheckout(ctx, repoPath, worktreePath, branch); err != nil {
+			return "", "", err
+		}
+		if !fresh {
+			if err := verifyWorktreeBase(ctx, repoPath, branch, baseRef, commit); err != nil {
+				return "", "", err
+			}
 			return worktreePath, branch, nil
 		}
+		if top, err := gitRun(ctx, repoPath, nil, "rev-parse", "--show-toplevel"); err == nil {
+			if source, err := os.Stat(strings.TrimSpace(top)); err == nil && os.SameFile(info, source) {
+				return "", "", fmt.Errorf("cannot rebuild source checkout %q", worktreePath)
+			}
+		}
+		if _, err := gitRun(ctx, repoPath, nil, "worktree", "remove", "--force", "--", worktreePath); err != nil {
+			return "", "", err
+		}
+	} else if !os.IsNotExist(statErr) {
+		return "", "", statErr
+	} else if err := removeMissingRegistration(ctx, repoPath, worktreePath, branch); err != nil {
+		return "", "", err
 	}
 
-	startPoint, _ := ParseSnapshotToken(baseRef)
-	if startPoint == "" {
-		startPoint = "HEAD"
+	args := []string{"worktree", "add", "-b", branch, worktreePath, commit}
+	if fresh {
+		args[2] = "-B"
+	} else if _, err := gitRun(ctx, repoPath, nil, "show-ref", "--verify", "refs/heads/"+branch); err == nil {
+		if err := verifyWorktreeBase(ctx, repoPath, branch, baseRef, commit); err != nil {
+			return "", "", err
+		}
+		args = []string{"worktree", "add", worktreePath, branch}
 	}
-
-	// Create branch if not existing, otherwise attach existing branch.
-	if _, refErr := gitRun(ctx, repoPath, nil, "show-ref", "--verify", "refs/heads/"+branch); refErr == nil {
-		if _, wtErr := gitRun(ctx, repoPath, nil, "worktree", "add", worktreePath, branch); wtErr != nil {
-			return "", "", fmt.Errorf("git worktree add existing branch %s: %w", branch, wtErr)
-		}
-	} else {
-		if _, wtErr := gitRun(ctx, repoPath, nil, "worktree", "add", "-b", branch, worktreePath, startPoint); wtErr != nil {
-			return "", "", fmt.Errorf("git worktree add -b %s from %s: %w", branch, startPoint, wtErr)
-		}
+	if _, err := gitRun(ctx, repoPath, nil, args...); err != nil {
+		return "", "", err
 	}
 	return worktreePath, branch, nil
+}
+
+func verifyWorktreeBase(ctx context.Context, repoPath, branch, baseRef, commit string) error {
+	if baseRef != "" {
+		if _, err := gitRun(ctx, repoPath, nil, "merge-base", "--is-ancestor", commit, "refs/heads/"+branch); err != nil {
+			return fmt.Errorf("branch %q does not descend from requested base %q: %w", branch, baseRef, err)
+		}
+	}
+	return nil
+}
+
+// Require both a live linked checkout and its matching registration in the source repository.
+func verifyLinkedCheckout(ctx context.Context, repoPath, target, branch string) error {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	gitfile, err := os.Lstat(filepath.Join(target, ".git"))
+	if err != nil || !info.IsDir() || !gitfile.Mode().IsRegular() {
+		return fmt.Errorf("expected a linked worktree at %q", target)
+	}
+	actual, err := GitCommonDir(ctx, target)
+	if err != nil {
+		return err
+	}
+	source, err := GitCommonDir(ctx, repoPath)
+	if err != nil || source != actual {
+		return fmt.Errorf("worktree %q does not belong to repository %q", target, repoPath)
+	}
+	target, err = filepath.EvalSymlinks(target)
+	if err != nil {
+		return err
+	}
+	trees, err := ListGitWorktrees(ctx, repoPath)
+	if err != nil {
+		return err
+	}
+	for _, tree := range trees {
+		if tree.Path == target && !tree.IsMain && !tree.Prunable && tree.Branch == branch {
+			return nil
+		}
+	}
+	return fmt.Errorf("no linked worktree registered at %q on branch %q", target, branch)
+}
+
+// RemoveWorktree removes a clean linked worktree, preserving its branch.
+func RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
+	_, err := gitRun(ctx, repoPath, nil, "worktree", "remove", "--", worktreePath)
+	return err
+}
+
+// CleanupRunWorktrees removes the Run's generated checkouts, retaining branch history.
+func CleanupRunWorktrees(ctx context.Context, run domain.Run) error {
+	if run.WorkspaceMode != "" && run.WorkspaceMode != domain.WorkspaceModeNewWorktree {
+		return nil
+	}
+	id := shortRunWorktreeID(run.ID)
+	if id == "" {
+		return nil
+	}
+	var errs []error
+	for key, ws := range run.RepoWorkspaces {
+		name := id + "-" + sanitizeWorktreeSegment(key)
+		if ws.Branch == "ap/"+name && ws.RepoPath != "" {
+			errs = append(errs, cleanupRunCheckout(ctx, ws.RepoPath, ws.WorkspacePath, name))
+		}
+	}
+	if run.WorktreeBranch == "ap/"+id {
+		// The primary workspace can also be recorded in RepoWorkspaces, with its source repo.
+		repoPath := ""
+		for _, ws := range run.RepoWorkspaces {
+			if ws.WorkspacePath == run.WorkspacePath && ws.RepoPath != "" {
+				repoPath = ws.RepoPath
+				break
+			}
+		}
+		errs = append(errs, cleanupRunCheckout(ctx, repoPath, run.WorkspacePath, id))
+	}
+	return errors.Join(errs...)
+}
+
+func cleanupRunCheckout(ctx context.Context, repoPath, target, name string) error {
+	if !filepath.IsAbs(target) || filepath.Base(target) != name {
+		return nil
+	}
+	info, err := os.Lstat(target)
+	if os.IsNotExist(err) {
+		if repoPath != "" {
+			return removeMissingRegistration(ctx, repoPath, target, "ap/"+name)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if repoPath == "" {
+		repoPath = target
+	} else if source, err := os.Stat(repoPath); err == nil && os.SameFile(info, source) {
+		return nil
+	}
+	if err := verifyLinkedCheckout(ctx, repoPath, target, "ap/"+name); err != nil {
+		return err
+	}
+	_, err = gitRun(ctx, repoPath, nil, "worktree", "remove", "--force", "--", target)
+	return err
+}
+
+// Only remove a missing checkout's own registration. Other worktrees may be offline.
+func removeMissingRegistration(ctx context.Context, repoPath, target, branch string) error {
+	trees, err := ListGitWorktrees(ctx, repoPath)
+	if err != nil {
+		return err
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(target))
+	if err == nil {
+		target = filepath.Join(parent, filepath.Base(target))
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	for _, tree := range trees {
+		if tree.Path != target {
+			continue
+		}
+		if tree.IsMain || tree.Locked || !tree.Prunable || tree.Branch != branch {
+			return fmt.Errorf("cannot remove worktree registration for %q on %q", target, tree.Branch)
+		}
+		return RemoveWorktree(ctx, repoPath, target)
+	}
+	return nil
 }
 
 // GitWorktreeInfo describes one entry from `git worktree list --porcelain`.
@@ -568,9 +735,10 @@ func gitRunWithInput(ctx context.Context, dir string, env []string, stdin io.Rea
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Stdin = stdin
-	if env != nil {
-		cmd.Env = env
+	if env == nil {
+		env = os.Environ()
 	}
+	cmd.Env = FilterPlatformSecretEnv(env)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
@@ -660,67 +828,70 @@ func ComputeRunDiff(ctx context.Context, workspacePath, baseRef string) RunDiffR
 		return res
 	}
 
-	statusMap := make(map[string]string)
-	if nsOut, err := gitRun(ctx, workspacePath, nil, "diff", "--name-status", baseTree, snap.TreeOID); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(nsOut), "\n") {
-			if line == "" {
-				continue
-			}
-			parts := strings.Split(line, "\t")
-			if len(parts) < 2 {
-				continue
-			}
-			code := parts[0]
-			path := parts[len(parts)-1]
-			switch {
-			case strings.HasPrefix(code, "A"):
-				statusMap[path] = "added"
-			case strings.HasPrefix(code, "D"):
-				statusMap[path] = "deleted"
-			case strings.HasPrefix(code, "R"):
-				statusMap[path] = "renamed"
-			default:
-				statusMap[path] = "modified"
-			}
-		}
+	diff := func(flags ...string) (string, error) {
+		args := append([]string{"--literal-pathspecs", "-c", "core.quotepath=false", "diff", "-M"}, flags...)
+		return gitRun(ctx, workspacePath, nil, args...)
 	}
-
-	numOut, err := gitRun(ctx, workspacePath, nil, "diff", "--numstat", baseTree, snap.TreeOID)
+	statusRaw, err := diff("--name-status", "-z", baseTree, snap.TreeOID)
+	if err != nil {
+		res.Reason = fmt.Sprintf("读取变更文件失败：%v", err)
+		return res
+	}
+	statusMap := make(map[string]string)
+	for statusRaw != "" {
+		code, rest, _ := strings.Cut(statusRaw, "\x00")
+		path, rest, _ := strings.Cut(rest, "\x00")
+		status := "modified"
+		switch {
+		case code == "A":
+			status = "added"
+		case code == "D":
+			status = "deleted"
+		case strings.HasPrefix(code, "R"):
+			status = "renamed"
+			path, rest, _ = strings.Cut(rest, "\x00")
+		}
+		statusMap[path] = status
+		statusRaw = rest
+	}
+	numRaw, err := diff("--numstat", "-z", baseTree, snap.TreeOID)
 	if err != nil {
 		res.Reason = fmt.Sprintf("计算文件统计失败：%v", err)
 		return res
 	}
-
-	for _, line := range strings.Split(strings.TrimSpace(numOut), "\n") {
-		if line == "" || len(res.Files) >= maxDiffFiles {
-			break
-		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 3 {
+	for numRaw != "" && len(res.Files) < maxDiffFiles {
+		record, rest, _ := strings.Cut(numRaw, "\x00")
+		numRaw = rest
+		parts := strings.SplitN(record, "\t", 3)
+		if len(parts) != 3 {
 			continue
 		}
-		adds := 0
-		dels := 0
-		if parts[0] != "-" {
-			_, _ = fmt.Sscanf(parts[0], "%d", &adds)
-		}
-		if parts[1] != "-" {
-			_, _ = fmt.Sscanf(parts[1], "%d", &dels)
-		}
+		adds, _ := strconv.Atoi(parts[0])
+		dels, _ := strconv.Atoi(parts[1])
 		path := parts[2]
+		args := []string{"-U3", baseTree, snap.TreeOID, "--"}
+		if path == "" { // -z numstat encodes a rename as stats NUL old NUL new NUL.
+			var old string
+			old, numRaw, _ = strings.Cut(numRaw, "\x00")
+			path, numRaw, _ = strings.Cut(numRaw, "\x00")
+			args = append(args, old)
+		}
 		if IsPlatformRuntimeArtifact(path) {
 			continue
 		}
 		st := statusMap[path]
-		if st == "" {
-			st = "modified"
+		patch, err := diff(append(args, path)...)
+		if err != nil {
+			res.Reason = fmt.Sprintf("读取文件 diff 失败：%v", err)
+			return res
 		}
-
-		patch, _ := gitRun(ctx, workspacePath, nil, "diff", "-U3", baseTree, snap.TreeOID, "--", path)
-		truncated := false
-		if len(patch) > maxDiffPatchBytes {
-			patch = patch[:maxDiffPatchBytes] + "\n... [单文件 Diff 超过预览上限已截断] ..."
-			truncated = true
+		truncated := len(patch) > maxDiffPatchBytes
+		if truncated {
+			end := maxDiffPatchBytes
+			for end > 0 && !utf8.RuneStart(patch[end]) {
+				end--
+			}
+			patch = patch[:end] + "\n... [单文件 Diff 超过预览上限已截断] ..."
 		}
 		res.Files = append(res.Files, DiffFileDetail{
 			Path:      path,
