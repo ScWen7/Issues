@@ -1,24 +1,32 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/puddle/v2"
 
 	"github.com/ScWen7/AgentPlatform/internal/chat"
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/harness"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
@@ -28,6 +36,9 @@ const SettingKeyGlobalAliases = "global_aliases"
 
 // Server exposes the AgentPlatform REST API, SSE stream, and embedded React SPA.
 type Server struct {
+	runnerHub     *runner.Hub
+	runnerHandler http.Handler
+	publicBaseURL *url.URL
 	store         repo.Store
 	engine        *workflow.Engine
 	knowledge     *knowledge.Service
@@ -73,10 +84,48 @@ func (s *Server) SetChatService(chatSvc *chat.Service) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	runnerRequest := strings.HasPrefix(r.URL.Path, "/api/runner/")
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if !runnerRequest && !s.allowOrigin(r) {
+				writeErr(w, http.StatusForbidden, errors.New("拒绝跨源写请求"))
+				return
+			}
+			limit := int64(2 << 20)
+			if strings.HasPrefix(r.URL.Path, "/api/harness/import/") || isRunnerCallback(r.URL.Path) {
+				limit = 20 << 20
+			}
+			if r.ContentLength > limit {
+				writeErr(w, http.StatusRequestEntityTooLarge, &http.MaxBytesError{Limit: limit})
+				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+				if r.ContentLength < 0 && !runnerRequest {
+					b, err := io.ReadAll(r.Body)
+					if err != nil {
+						writeErr(w, http.StatusBadRequest, err)
+						return
+					}
+					r.Body = io.NopCloser(bytes.NewReader(b))
+				}
+			}
+		}
+	}
+	if runnerRequest {
+		s.mux.ServeHTTP(w, r)
+		return
+	}
 	s.serveAuthenticated(w, r)
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/api/runner/", s.handleRunner)
+	s.mux.HandleFunc("GET /api/runners", s.handleListRunners)
+	s.mux.HandleFunc("GET /api/me/runner-tokens", s.handleListRunnerTokens)
+	s.mux.HandleFunc("POST /api/me/runner-tokens", s.handleCreateRunnerToken)
+	s.mux.HandleFunc("DELETE /api/me/runner-tokens/{id}", s.handleRevokeRunnerToken)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/events", s.handleAppEventsSSE)
 	s.mux.HandleFunc("POST /api/copilot/tool", s.handleCopilotTool)
@@ -244,6 +293,16 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("流程 %q 已停用，项目默认流程需使用四阶段研发流程", in.DefaultWorkflowID))
 		return
 	}
+	if in.DefaultWorkflowID != domain.TemplateIDStandardDelivery {
+		if _, err := s.store.GetWorkflowTemplate(r.Context(), in.DefaultWorkflowID); err != nil {
+			if errors.Is(err, repo.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("流程 %q 不存在", in.DefaultWorkflowID))
+			} else {
+				writeStoreErr(w, err)
+			}
+			return
+		}
+	}
 	if in.DefaultModelAlias == "" {
 		in.DefaultModelAlias = "implementer"
 	}
@@ -253,6 +312,7 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.emitEntityChanged("project", in.ID, in.ID, "created")
 	writeJSON(w, http.StatusCreated, in)
 }
 
@@ -486,14 +546,17 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	existing, _ := s.store.GetWorkflowTemplate(r.Context(), id)
-	err := s.store.DeleteWorkflowTemplate(r.Context(), id)
-	if errors.Is(err, repo.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err)
+	existing, err := s.store.GetWorkflowTemplate(r.Context(), id)
+	if err != nil {
+		writeStoreErr(w, err)
 		return
 	}
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+	if existing.BuiltIn {
+		writeErr(w, http.StatusBadRequest, errors.New("内置流程不可删除"))
+		return
+	}
+	if err := s.store.DeleteWorkflowTemplate(r.Context(), id); err != nil {
+		writeStoreErr(w, err)
 		return
 	}
 	s.emitEntityChanged("workflow", id, existing.ProjectID, "deleted")
@@ -591,15 +654,27 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	latestRuns, _ := s.store.ListLatestRunsByProject(ctx, projectID)
+	latestRuns, err := s.store.ListLatestRunsByProject(ctx, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 
 	runIDs := make([]string, 0, len(latestRuns))
 	for _, run := range latestRuns {
 		runIDs = append(runIDs, run.ID)
 	}
-	batchInputs, _ := s.store.ListRunProgressInputs(ctx, runIDs)
+	batchInputs, err := s.store.ListRunProgressInputs(ctx, runIDs)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 
-	allSOPs, _ := s.store.ListStageSOPs(ctx, projectID)
+	allSOPs, err := s.store.ListStageSOPs(ctx, projectID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	defaultSOPs := make(map[domain.StageKey]domain.StageSOP)
 	overrideSOPs := make(map[string]domain.StageSOP)
 	for _, sop := range allSOPs {
@@ -712,11 +787,16 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.engine.CreateTaskAndRun(r.Context(), in)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, repo.ErrNotFound) {
-			status = http.StatusNotFound
+		switch {
+		case errors.Is(err, repo.ErrNotFound):
+			writeErr(w, http.StatusNotFound, err)
+		case errors.Is(err, workflow.ErrInvalidAdvance):
+			writeErr(w, http.StatusBadRequest, err)
+		case errors.Unwrap(err) != nil:
+			writeErr(w, http.StatusInternalServerError, err)
+		default:
+			writeMutationErr(w, err)
 		}
-		writeErr(w, status, err)
 		return
 	}
 	seededClarify := in.SeedAsDraft && len(res.Run.TemplateSnapshot.Nodes) > 0 && res.Run.TemplateSnapshot.Nodes[0].Kind == "clarify"
@@ -730,10 +810,11 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 			})
 		} else {
 			_ = s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
-				RunID:       res.Run.ID,
-				NodeKey:     entryKey,
-				TriggeredBy: "initial",
-				ModelAlias:  in.ClarifyModelAlias,
+				PreferredMemberID: currentUserID(r.Context()),
+				RunID:             res.Run.ID,
+				NodeKey:           entryKey,
+				TriggeredBy:       "initial",
+				ModelAlias:        in.ClarifyModelAlias,
 			})
 		}
 	}
@@ -751,10 +832,26 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	runs, _ := s.store.ListRunsByTask(r.Context(), id)
-	receipts, _ := s.store.ListDeliveryReceiptsByTask(r.Context(), id)
-	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), id)
-	breakpoints, _ := s.store.ListBreakpointEvents(r.Context(), id)
+	runs, err := s.store.ListRunsByTask(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	receipts, err := s.store.ListDeliveryReceiptsByTask(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	decisions, err := s.store.ListAcceptanceDecisionsByTask(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	breakpoints, err := s.store.ListBreakpointEvents(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	events, err := s.store.ListTaskAssignmentEvents(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -777,13 +874,12 @@ func (s *Server) handleUpdateAgreement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.TaskID = r.PathValue("id")
-	task, err := s.engine.UpdateAgreement(r.Context(), in)
-	if errors.Is(err, repo.ErrNotFound) {
-		writeErr(w, http.StatusNotFound, err)
-		return
+	for i := range in.AddDecisions {
+		in.AddDecisions[i].DecidedBy = auditActorLabel(r, in.AddDecisions[i].DecidedBy)
 	}
+	task, err := s.engine.UpdateAgreement(r.Context(), in)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeStoreErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, task)
@@ -798,8 +894,8 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 	in.TaskID = r.PathValue("id")
 	if u := currentUserFromContext(r.Context()); u != nil {
 		in.ActorUserID = u.ID
-		in.DecidedBy = u.Label()
 	}
+	in.DecidedBy = auditActorLabel(r, in.DecidedBy)
 	decision, err := s.engine.DecideAcceptance(r.Context(), in)
 	if errors.Is(err, workflow.ErrStaleReceipt) || errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
@@ -810,7 +906,7 @@ func (s *Server) handleDecideAcceptance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeMutationErr(w, err)
 		return
 	}
 	if decision.Outcome == domain.AcceptanceOutcomeAccepted {
@@ -852,14 +948,46 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	task, _ := s.store.GetTask(r.Context(), run.TaskID)
-	activations, _ := s.store.ListNodeActivations(r.Context(), runID)
-	attempts, _ := s.store.ListNodeAttempts(r.Context(), runID)
-	gates, _ := s.store.ListHumanGatesByRun(r.Context(), runID)
-	receipts, _ := s.store.ListDeliveryReceiptsByTask(r.Context(), run.TaskID)
-	decisions, _ := s.store.ListAcceptanceDecisionsByTask(r.Context(), run.TaskID)
-	ctxReceipts, _ := s.store.ListContextReceiptsByRun(r.Context(), runID)
-	planNodes, _ := s.store.ListStagePlanNodesByRun(r.Context(), runID)
+	task, err := s.store.GetTask(r.Context(), run.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	activations, err := s.store.ListNodeActivations(r.Context(), runID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	attempts, err := s.store.ListNodeAttempts(r.Context(), runID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	gates, err := s.store.ListHumanGatesByRun(r.Context(), runID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	receipts, err := s.store.ListDeliveryReceiptsByTask(r.Context(), run.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	decisions, err := s.store.ListAcceptanceDecisionsByTask(r.Context(), run.TaskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	ctxReceipts, err := s.store.ListContextReceiptsByRun(r.Context(), runID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	planNodes, err := s.store.ListStagePlanNodesByRun(r.Context(), runID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
 	progress := s.engine.BuildRunProgress(r.Context(), task, run, activations, attempts, gates, receipts)
 
 	response := map[string]any{
@@ -915,8 +1043,8 @@ func (s *Server) handleRunWorkspaceState(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleAdvanceRun(w http.ResponseWriter, r *http.Request) {
 	var in workflow.AdvanceRunInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	if in.Async {
@@ -1016,8 +1144,8 @@ func (s *Server) handleSwitchRunWorkflow(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleReturnCheckToImplement(w http.ResponseWriter, r *http.Request) {
 	var in workflow.ReturnToImplementInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.CheckNodeKey = r.PathValue("nodeKey")
@@ -1105,11 +1233,8 @@ func (s *Server) handleReplyStage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfirmStage(w http.ResponseWriter, r *http.Request) {
 	var in workflow.ConfirmStageInput
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.NodeKey = r.PathValue("nodeKey")
@@ -1136,8 +1261,8 @@ func (s *Server) handleConfirmStage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {
 	var in workflow.RetryNodeInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.NodeKey = r.PathValue("nodeKey")
@@ -1150,6 +1275,7 @@ func (s *Server) handleRetryNode(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
+		in.PreferredMemberID = currentUserID(r.Context())
 		if err := s.engine.StartRetryAsync(in); err != nil {
 			if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) {
 				writeErr(w, http.StatusConflict, err)
@@ -1333,16 +1459,23 @@ func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	if projects, pErr := s.store.ListProjects(r.Context()); pErr == nil {
-		for _, p := range projects {
-			if p.DefaultWorkflowID == id {
-				writeErr(w, http.StatusConflict, fmt.Errorf("该流程正被项目「%s」设为默认流程，请先更改项目默认流程后再删除", p.Name))
-				return
-			}
+	projects, err := s.store.ListProjects(r.Context())
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	for _, p := range projects {
+		if p.DefaultWorkflowID == id {
+			writeErr(w, http.StatusConflict, fmt.Errorf("该流程正被项目「%s」设为默认流程，请先更改项目默认流程后再删除", p.Name))
+			return
 		}
 	}
+	if existing.BuiltIn {
+		writeErr(w, http.StatusBadRequest, errors.New("内置流程不可删除"))
+		return
+	}
 	if err := s.store.DeleteWorkflowTemplate(r.Context(), id); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeStoreErr(w, err)
 		return
 	}
 	s.emitEntityChanged("flow", id, existing.ProjectID, "deleted")
@@ -1605,8 +1738,8 @@ func (s *Server) handleDeleteProjectStageSOPInternal(w http.ResponseWriter, r *h
 
 func (s *Server) handleSignalPlanNode(w http.ResponseWriter, r *http.Request) {
 	var in workflow.SignalPlanNodeInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.NodeKey = r.PathValue("nodeKey")
@@ -1632,8 +1765,8 @@ func (s *Server) handleSignalPlanNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRetryPlanNode(w http.ResponseWriter, r *http.Request) {
 	var in workflow.RetryPlanNodeInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
@@ -1698,8 +1831,8 @@ func (s *Server) handleUpdatePlatformStageSOP(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleRetryStageStep(w http.ResponseWriter, r *http.Request) {
 	var in workflow.RetryStageStepInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	if strings.HasSuffix(r.Pattern, "/retry-latest-check") && len(in.LatestCheckCommands) == 0 {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("请选择要执行的最新构建命令"))
@@ -1737,9 +1870,7 @@ func (s *Server) handleWaiveStageStep(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if u := currentUserFromContext(r.Context()); u != nil {
-		in.WaivedBy = u.Label()
-	}
+	in.WaivedBy = auditActorLabel(r, in.WaivedBy)
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
 	in.StepKey = r.PathValue("stepKey")
@@ -1770,8 +1901,8 @@ func (s *Server) handleWaiveStageStep(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReworkStage(w http.ResponseWriter, r *http.Request) {
 	var in workflow.ReworkStageInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
@@ -1797,8 +1928,8 @@ func (s *Server) handleReworkStage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSkipStage(w http.ResponseWriter, r *http.Request) {
 	var in workflow.SkipStageInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
 	in.StageKey = domain.StageKey(r.PathValue("stageKey"))
@@ -1812,7 +1943,10 @@ func (s *Server) handleTriggerDistill(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Async *bool `json:"async,omitempty"`
 		}
-		if json.NewDecoder(r.Body).Decode(&body) == nil && body.Async != nil {
+		if !readOptionalJSON(w, r, &body) {
+			return
+		}
+		if body.Async != nil {
 			async = *body.Async
 		}
 	}
@@ -1841,7 +1975,7 @@ func writeStageMutationErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
-	writeErr(w, http.StatusBadRequest, err)
+	writeMutationErr(w, err)
 }
 
 func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
@@ -1851,18 +1985,32 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runID := r.PathValue("id")
-	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("afterSeq"), 10, 64)
+	if _, err := s.store.GetRun(r.Context(), runID); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	afterID := r.URL.Query().Get("afterEventId")
 	uuidCursor := r.URL.Query().Has("afterEventId")
 	if lastID := r.Header.Get("Last-Event-ID"); uuidCursor && uuid.Validate(lastID) == nil {
 		afterID = lastID
 	}
+	var afterSeq int64
+	if !uuidCursor {
+		cursor := r.Header.Get("Last-Event-ID")
+		if q := r.URL.Query(); q.Has("afterSeq") {
+			cursor = q.Get("afterSeq")
+		}
+		if cursor != "" {
+			n, err := strconv.ParseInt(cursor, 10, 64)
+			if err != nil || n < 0 {
+				writeErr(w, http.StatusBadRequest, errors.New("事件序号须为非负整数"))
+				return
+			}
+			afterSeq = n
+		}
+	}
 	ch, unsub := s.engine.Hub().Subscribe(runID)
 	defer unsub()
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
 
 	// Subscribe before reading history so events committed during replay are buffered.
 	var history []domain.AttemptEvent
@@ -1876,6 +2024,10 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 	send := func(ev domain.AttemptEvent) {
 		if uuidCursor {
 			writeSSEWithID(w, ev, ev.ID)
@@ -1883,8 +2035,10 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 			writeSSE(w, ev)
 		}
 	}
+	lastSentSeq := afterSeq
 	for _, ev := range history {
 		send(ev)
+		lastSentSeq = ev.Seq
 	}
 	flusher.Flush()
 
@@ -1900,9 +2054,15 @@ func (s *Server) handleRunEventsSSE(w http.ResponseWriter, r *http.Request) {
 				// The subscriber fell behind. EventSource reconnects and replays from its cursor.
 				return
 			}
-			// Replay may overlap buffered events. Clients deduplicate by UUID, since
-			// concurrent workers may commit events in a different creation-time order.
+			if !uuidCursor && ev.Seq <= lastSentSeq {
+				continue
+			}
+			// Replay may overlap buffered events in UUID mode. Clients deduplicate by UUID,
+			// since concurrent workers may commit events in a different creation-time order.
 			send(ev)
+			if !uuidCursor {
+				lastSentSeq = ev.Seq
+			}
 			flusher.Flush()
 		case <-ticker.C:
 			_, _ = fmt.Fprint(w, ": keepalive\n\n")
@@ -1957,11 +2117,61 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func readOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	d := json.NewDecoder(r.Body)
+	err := d.Decode(dst)
+	if errors.Is(err, io.EOF) {
+		return true
+	}
+	if err == nil {
+		if _, err = d.Token(); errors.Is(err, io.EOF) {
+			return true
+		}
+		if err == nil {
+			err = errors.New("请求体只接受一个 JSON 值")
+		}
+	}
+	writeErr(w, http.StatusBadRequest, err)
+	return false
+}
+
+func writeMutationErr(w http.ResponseWriter, err error) {
+	var dbErr interface{ SQLState() string }
+	var netErr net.Error
+	var scanErr pgx.ScanArgError
+	if errors.As(err, &dbErr) || errors.As(err, &scanErr) || pgconn.SafeToRetry(err) || errors.As(err, &netErr) || errors.Is(err, puddle.ErrClosedPool) || errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeErr(w, http.StatusBadRequest, err)
+}
+
+func writeStoreErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, repo.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, err)
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, err)
+}
+
 func writeErr(w http.ResponseWriter, status int, err error) {
 	if errors.Is(err, workflow.ErrEngineShuttingDown) {
 		status = http.StatusServiceUnavailable
 	}
-	writeJSON(w, status, map[string]any{"error": err.Error()})
+	var sizeErr *http.MaxBytesError
+	if errors.As(err, &sizeErr) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	message := http.StatusText(status)
+	if status >= 500 {
+		slog.Error("API request failed", "status", status, "error", err)
+	} else if err != nil {
+		message = err.Error()
+	}
+	writeJSON(w, status, map[string]any{"error": message})
 }
 
 func nonNil[T any](in []T) []T {

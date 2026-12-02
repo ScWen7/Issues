@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,11 +12,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/harness"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 )
+
+func recordKnowledgeAccess(ctx context.Context, store repo.Store, log domain.KnowledgeAccessLog) error {
+	log.ID = uuid.NewString()
+	log.CreatedAt = time.Now().UTC()
+	return store.CreateKnowledgeAccessLogs(ctx, []domain.KnowledgeAccessLog{log})
+}
+
+var errKnowledgeUnavailable = errors.New("知识服务未初始化")
+
+func (s *Server) requireKnowledge(w http.ResponseWriter) bool {
+	if s.knowledge == nil {
+		writeErr(w, http.StatusServiceUnavailable, errKnowledgeUnavailable)
+		return false
+	}
+	return true
+}
 
 func knowledgeResponse(w http.ResponseWriter, status int, value any, err error) {
 	if err == nil {
@@ -89,16 +108,32 @@ func (s *Server) handleListKnowledge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.knowledge != nil {
+		projectID := f.ProjectID
+		if f.Scope == "" || f.Scope == "all" {
+			projectID = ""
+		}
+		if err := s.knowledge.ExpireStaleItems(r.Context(), projectID); err != nil {
+			knowledgeResponse(w, 500, nil, err)
+			return
+		}
+	}
 	items, err := s.store.ListKnowledgeItems(r.Context(), f)
 	knowledgeResponse(w, 200, map[string]any{"items": nonNil(items)}, err)
 }
 
 func (s *Server) handleGetKnowledge(w http.ResponseWriter, r *http.Request) {
 	item, err := s.store.GetKnowledgeItem(r.Context(), r.PathValue("id"))
+	if err == nil && s.knowledge != nil {
+		item, err = s.knowledge.RefreshItemExpiry(r.Context(), item)
+	}
 	knowledgeResponse(w, 200, item, err)
 }
 
 func (s *Server) handleTrialSearch(w http.ResponseWriter, r *http.Request) {
+	if !s.requireKnowledge(w) {
+		return
+	}
 	q := r.URL.Query()
 	limit, err := knowledgeNumber(r, "limit", 10)
 	if err != nil {
@@ -110,6 +145,9 @@ func (s *Server) handleTrialSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKnowledgeHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.requireKnowledge(w) {
+		return
+	}
 	days, err := knowledgeNumber(r, "days", 30)
 	if err != nil {
 		writeErr(w, 400, err)
@@ -133,6 +171,9 @@ func (s *Server) handleKnowledgeLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateKnowledge(w http.ResponseWriter, r *http.Request) {
+	if !s.requireKnowledge(w) {
+		return
+	}
 	var in domain.KnowledgeItem
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, 400, err)
@@ -150,6 +191,9 @@ func (s *Server) handleCreateKnowledge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateKnowledge(w http.ResponseWriter, r *http.Request) {
+	if !s.requireKnowledge(w) {
+		return
+	}
 	var patch knowledge.Patch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 		writeErr(w, 400, err)
@@ -163,6 +207,9 @@ func (s *Server) handleUpdateKnowledge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKnowledgeAction(w http.ResponseWriter, r *http.Request) {
+	if !s.requireKnowledge(w) {
+		return
+	}
 	var body struct {
 		knowledge.Patch
 		Reason string
@@ -187,7 +234,16 @@ func (s *Server) handleKnowledgeAction(w http.ResponseWriter, r *http.Request) {
 	case "reactivate":
 		item, err = s.knowledge.ReactivateItem(ctx, id)
 	case "feedback":
-		item, err = s.knowledge.ApplyFeedback(ctx, domain.KnowledgeFeedback{KnowledgeItemID: id, Reason: body.Reason, Detail: body.Detail})
+		err = s.store.WithTransaction(ctx, func(tx repo.Store) error {
+			var err error
+			item, err = knowledge.NewService(tx).ApplyFeedback(ctx, domain.KnowledgeFeedback{KnowledgeItemID: id, Reason: body.Reason, Detail: body.Detail})
+			if err != nil {
+				return err
+			}
+			return recordKnowledgeAccess(ctx, tx, domain.KnowledgeAccessLog{
+				Actor: auditActorLabel(r, "human"), Action: "flag", ProjectID: item.ProjectID, KnowledgeItemID: id, KnowledgeVersion: item.Version, Reason: body.Reason,
+			})
+		})
 	case "dismiss":
 		item, err = s.knowledge.DismissCandidate(ctx, id)
 	}

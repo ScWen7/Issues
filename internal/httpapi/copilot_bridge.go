@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,8 +27,12 @@ type copilotTokenScope struct {
 	CreatedAt time.Time
 }
 
+const copilotTokenTTL = 30 * time.Minute
+
+var errCopilotScope = errors.New("工具调用超出当前项目范围")
+
 type copilotTokenStore struct {
-	mu     sync.RWMutex
+	mu     sync.Mutex
 	tokens map[string]copilotTokenScope
 }
 
@@ -38,13 +44,22 @@ func newCopilotTokenStore() *copilotTokenStore {
 // and returns a revoke function invoked immediately when the chat turn exits.
 func (s *Server) MintCopilotToken(sessionID, projectID string) (string, func()) {
 	var raw [32]byte
-	_, _ = rand.Read(raw[:])
+	if _, err := rand.Read(raw[:]); err != nil {
+		slog.Error("mint copilot token", "error", err)
+		return "", func() {}
+	}
 	tok := hex.EncodeToString(raw[:])
+	now := time.Now().UTC()
 	s.copilotTokens.mu.Lock()
+	for token, scope := range s.copilotTokens.tokens {
+		if !now.Before(scope.CreatedAt.Add(copilotTokenTTL)) {
+			delete(s.copilotTokens.tokens, token)
+		}
+	}
 	s.copilotTokens.tokens[tok] = copilotTokenScope{
 		SessionID: sessionID,
 		ProjectID: projectID,
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: now,
 	}
 	s.copilotTokens.mu.Unlock()
 	return tok, func() {
@@ -63,9 +78,13 @@ func (s *Server) validateCopilotToken(r *http.Request) (copilotTokenScope, bool)
 	if tok == "" {
 		return copilotTokenScope{}, false
 	}
-	s.copilotTokens.mu.RLock()
+	s.copilotTokens.mu.Lock()
+	defer s.copilotTokens.mu.Unlock()
 	sc, ok := s.copilotTokens.tokens[tok]
-	s.copilotTokens.mu.RUnlock()
+	if ok && !time.Now().Before(sc.CreatedAt.Add(copilotTokenTTL)) {
+		delete(s.copilotTokens.tokens, tok)
+		return copilotTokenScope{}, false
+	}
 	return sc, ok
 }
 
@@ -76,6 +95,10 @@ type copilotToolResp struct {
 }
 
 func (s *Server) handleCopilotTool(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRequest(r) {
+		writeErr(w, http.StatusForbidden, errors.New("Copilot 工具仅允许本机访问"))
+		return
+	}
 	scope, ok := s.validateCopilotToken(r)
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("invalid or expired copilot turn token"))
@@ -94,6 +117,10 @@ func (s *Server) handleCopilotTool(w http.ResponseWriter, r *http.Request) {
 	if req.Args == nil {
 		req.Args = map[string]any{}
 	}
+	if scope.ProjectID != "" && req.ProjectID != "" && req.ProjectID != scope.ProjectID {
+		writeErr(w, http.StatusForbidden, errCopilotScope)
+		return
+	}
 	defaultProjID := scope.ProjectID
 	if defaultProjID == "" {
 		defaultProjID = req.ProjectID
@@ -101,8 +128,16 @@ func (s *Server) handleCopilotTool(w http.ResponseWriter, r *http.Request) {
 
 	ctx := context.WithValue(r.Context(), copilotScopeContextKey{}, scope)
 	res, err := s.dispatchCopilotTool(ctx, req.Tool, req.Args, defaultProjID)
+	if errors.Is(err, errCopilotScope) {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if errors.Is(err, errKnowledgeUnavailable) {
+		writeErr(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeMutationErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -144,6 +179,15 @@ func strSliceArg(args map[string]any, key string) []string {
 
 func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[string]any, defaultProjID string) (copilotToolResp, error) {
 	projID := strArg(args, "projectId")
+	scope, _ := ctx.Value(copilotScopeContextKey{}).(copilotTokenScope)
+	if scope.ProjectID != "" && projID != "" && projID != scope.ProjectID {
+		// Only these discovery tools explicitly accept a different project.
+		switch tool {
+		case "project_list", "project_git_status", "task_list", "agent_list":
+		default:
+			return copilotToolResp{}, errCopilotScope
+		}
+	}
 	if projID == "" {
 		projID = defaultProjID
 	}
@@ -189,7 +233,7 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 			Description:       strArg(args, "description"),
 			RepoPath:          repoPath,
 			DefaultWorkflowID: wfID,
-			DefaultModelAlias: "fast",
+			DefaultModelAlias: "implementer",
 			CreatedAt:         now,
 			UpdatedAt:         now,
 		}
@@ -351,6 +395,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		if err != nil {
 			return copilotToolResp{}, err
 		}
+		if scope.ProjectID != "" && ag.ProjectID != "" && ag.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
+		}
 		if v := strArg(args, "name"); v != "" {
 			ag.Name = v
 		}
@@ -431,6 +478,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		if err != nil {
 			return copilotToolResp{}, err
 		}
+		if scope.ProjectID != "" && wf.ProjectID != "" && wf.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
+		}
 		raw, _ := json.MarshalIndent(wf, "", "  ")
 		return copilotToolResp{Text: string(raw), Data: wf}, nil
 
@@ -505,6 +555,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		existing, err := s.store.GetWorkflowTemplate(ctx, wfID)
 		if err != nil {
 			return copilotToolResp{}, err
+		}
+		if scope.ProjectID != "" && existing.ProjectID != "" && existing.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
 		}
 		if existing.BuiltIn {
 			return copilotToolResp{}, fmt.Errorf("内置交付流程只读；若需定制阶段或子 SOP 请使用 stage_sop_upsert")
@@ -717,13 +770,16 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		if err != nil {
 			return copilotToolResp{}, err
 		}
-		latestRuns, _ := s.store.ListLatestRunsByProject(ctx, projID)
+		latestRuns, err := s.store.ListLatestRunsByProject(ctx, projID)
+		if err != nil {
+			return copilotToolResp{}, err
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "当前项目共有 %d 条需求任务：\n", len(tasks))
 		for _, t := range tasks {
 			runInfo := ""
 			if r, ok := latestRuns[t.ID]; ok {
-				runInfo = fmt.Sprintf(" | Run `%s` (%s, SOP: %s)", r.ID[:8], r.Status, r.TemplateSnapshot.Name)
+				runInfo = fmt.Sprintf(" | Run `%.8s` (%s, SOP: %s)", r.ID, r.Status, r.TemplateSnapshot.Name)
 			}
 			fmt.Fprintf(&b, "- `%s` **%s** [%s]%s\n", t.ID, t.Title, t.Status, runInfo)
 		}
@@ -752,13 +808,15 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 				_, _ = s.engine.StartAdvanceAsync(ctx, workflow.AdvanceRunInput{RunID: created.Run.ID, Async: true})
 			} else {
 				_ = s.engine.StartNodeAsync(workflow.ExecuteNodeInput{
-					RunID:       created.Run.ID,
-					NodeKey:     entry.Key,
-					TriggeredBy: "initial",
+					PreferredMemberID: workflow.PreferredMemberID(ctx),
+					RunID:             created.Run.ID,
+					NodeKey:           entry.Key,
+					TriggeredBy:       "initial",
 				})
 			}
 			startedMsg = fmt.Sprintf("，已自动启动首节点「%s」", entry.Name)
 		}
+		s.emitEntityChanged("task", created.Task.ID, created.Task.ProjectID, "created")
 		return copilotToolResp{
 			Text: fmt.Sprintf("已创建需求任务「%s」（Task: `%s`，Run: `%s`，SOP: %s）%s。", created.Task.Title, created.Task.ID, created.Run.ID, created.Run.TemplateSnapshot.Name, startedMsg),
 			Action: &domain.PlatformAction{
@@ -779,6 +837,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		run, err := s.store.GetRun(ctx, runID)
 		if err != nil {
 			return copilotToolResp{}, err
+		}
+		if scope.ProjectID != "" && run.ProjectID != "" && run.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
 		}
 		plan, err := s.engine.StartAdvanceAsync(ctx, workflow.AdvanceRunInput{RunID: runID, Async: true})
 		if err != nil {
@@ -805,6 +866,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		run, err := s.store.GetRun(ctx, runID)
 		if err != nil {
 			return copilotToolResp{}, err
+		}
+		if scope.ProjectID != "" && run.ProjectID != "" && run.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
 		}
 		nodeKey := strArg(args, "nodeKey")
 		if nodeKey == "" {
@@ -841,11 +905,17 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		if err != nil {
 			return copilotToolResp{}, err
 		}
-		diff := runtime.ComputeRunDiff(ctx, run.WorkspacePath, run.BaseCommit)
+		if scope.ProjectID != "" && run.ProjectID != "" && run.ProjectID != scope.ProjectID {
+			return copilotToolResp{}, errCopilotScope
+		}
+		diff := s.runDiff(ctx, run)
 		raw, _ := json.MarshalIndent(diff, "", "  ")
 		return copilotToolResp{Text: string(raw), Data: diff}, nil
 
 	case "knowledge_search", "knowledge_list":
+		if s.knowledge == nil {
+			return copilotToolResp{}, errKnowledgeUnavailable
+		}
 		projID = defaultProjID
 		limit := 20
 		if raw := strArg(args, "limit"); raw != "" {
@@ -853,7 +923,7 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 			if err != nil || parsed < 1 {
 				return copilotToolResp{}, fmt.Errorf("limit 必须为正整数")
 			}
-			limit = parsed
+			limit = min(parsed, 20)
 		}
 		query := strArg(args, "query")
 		items, err := s.knowledge.SearchEffective(ctx, projID, query, domain.KnowledgeKind(strArg(args, "kind")), limit)
@@ -871,6 +941,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		return copilotToolResp{Text: string(raw), Data: summaries}, nil
 
 	case "knowledge_read", "knowledge_flag":
+		if s.knowledge == nil {
+			return copilotToolResp{}, errKnowledgeUnavailable
+		}
 		projID = defaultProjID
 		item, err := s.knowledge.ReadEffective(ctx, projID, strArg(args, "id"))
 		if err != nil {
@@ -898,6 +971,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 		return copilotToolResp{Text: string(raw), Data: item}, nil
 
 	case "knowledge_create":
+		if s.knowledge == nil {
+			return copilotToolResp{}, errKnowledgeUnavailable
+		}
 		projID = defaultProjID
 		kind := domain.KnowledgeKind(strArg(args, "kind"))
 		if kind == "" {
@@ -948,11 +1024,9 @@ func (s *Server) dispatchCopilotTool(ctx context.Context, tool string, args map[
 type copilotScopeContextKey struct{}
 
 func (s *Server) logCopilotKnowledgeAccess(ctx context.Context, log domain.KnowledgeAccessLog) error {
-	log.ID = uuid.NewString()
 	log.Actor = "copilot"
-	log.CreatedAt = time.Now().UTC()
 	if scope, ok := ctx.Value(copilotScopeContextKey{}).(copilotTokenScope); ok {
 		log.SessionID = scope.SessionID
 	}
-	return s.store.CreateKnowledgeAccessLogs(ctx, []domain.KnowledgeAccessLog{log})
+	return recordKnowledgeAccess(ctx, s.store, log)
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,6 +26,7 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/multicaplugin"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
 	"github.com/ScWen7/AgentPlatform/internal/repo/postgres"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 	"github.com/ScWen7/AgentPlatform/web"
@@ -44,6 +46,11 @@ func main() {
 		err = runMigrateFromSQLite(os.Args[2:])
 	case "serve":
 		err = runServe(os.Args[2:])
+	case "runner":
+		err = RunRunnerCommand(os.Args[2:])
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
 	case "plugin-serve":
 		err = runPluginServe(os.Args[2:])
 	case "gate-mcp":
@@ -79,9 +86,11 @@ func printUsage() {
 
 Usage:
   agentplatform serve [flags]        Start standalone HTTP API, SSE bus, and embedded Web UI
+  agentplatform runner [flags]       Connect a user execution host to the server
   agentplatform plugin-serve [flags] Start headless Multica Plugin HTTPS Hook server + loopback admin API
-  agentplatform check [flags]        Run deterministic checks & incremental diff redlines, printing receipt
+  agentplatform check [flags]        Run repeatable --cmd checks or collect a change snapshot
   agentplatform gate-mcp [flags]     Run built-in Gate & Knowledge MCP JSON-RPC server over stdio
+  agentplatform copilot-mcp [flags]  Run the platform Copilot MCP bridge over stdio
   agentplatform context-mcp [flags]  Run read-only Context & Knowledge MCP over stdio (for human takeover)
   agentplatform run [flags]          Create and start a Task/Run from CLI
   agentplatform migrate-from-sqlite [flags] Import an existing SQLite database into PostgreSQL
@@ -199,11 +208,21 @@ func runPluginServe(args []string) error {
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "HTTP listen address")
+	publicURL := fs.String("public-url", "", "Public HTTP(S) origin advertised to users")
 	dsn := fs.String("dsn", "", "PostgreSQL connection URL (default: AGENTPLATFORM_DATABASE_URL or local agentplatform database)")
 	dbPath := fs.String("db", "", "Compatibility alias for --dsn")
 	aliasesPath := fs.String("aliases", "aliases.yaml", "Model aliases YAML path")
 	executorMode := fs.String("executor", "local", "Agent executor mode: local (native multi-CLI) | mock")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *publicURL != "" {
+		if _, err := domain.ParsePublicBaseURL(*publicURL); err != nil {
+			return fmt.Errorf("--public-url: %w", err)
+		}
+	}
+	execImpl, err := resolveExecutor(*executorMode)
+	if err != nil {
 		return err
 	}
 	databaseURL, err := resolveDatabaseURL(*dsn, *dbPath)
@@ -219,24 +238,26 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	defer ln.Close()
+
 	store, err := postgres.Open(ctx, databaseURL)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer store.Close()
+	lock, err := store.AcquireServeLock(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire serve lock: %w", err)
+	}
+	defer lock.Close(context.Background())
 
 	aliases, err := loadEffectiveAliases(ctx, store, *aliasesPath)
 	if err != nil {
 		return fmt.Errorf("load aliases: %w", err)
-	}
-
-	var execImpl runtime.AgentExecutor
-	switch *executorMode {
-	case "mock":
-		execImpl = &runtime.MockExecutor{}
-	default:
-		ge := runtime.NewGateEnforcingExecutor(runtime.NewLocalCLIBackend(slog.Default()), "")
-		execImpl = ge
 	}
 
 	knowledgeSvc := knowledge.NewService(store)
@@ -244,11 +265,18 @@ func runServe(args []string) error {
 		return fmt.Errorf("bootstrap defaults: %w", err)
 	}
 	hub := workflow.NewEventHub()
-	engine := workflow.NewEngine(store, execImpl, knowledgeSvc, aliases, hub)
+	runnerHub := runner.NewHub()
+	defer runnerHub.Close()
+	routed := runner.RoutingExecutor{Local: execImpl, Hub: runnerHub, PreferRemoteNoCode: true}
+	engine := workflow.NewEngine(store, routed, knowledgeSvc, aliases, hub)
+	engine.SetRunnerHub(runnerHub)
 	if reconciled := engine.ReconcileOrphanedRuns(ctx); reconciled > 0 {
 		slog.Warn("reconciled orphaned running runs on startup", "count", reconciled)
 	}
 	chatSvc := chat.NewService(store, execImpl, engine, aliases)
+	if reconciledChat := chatSvc.ReconcileOrphanedMessages(ctx); reconciledChat > 0 {
+		slog.Warn("reconciled orphaned running chat messages on startup", "count", reconciledChat)
+	}
 
 	webAssets, err := web.Assets()
 	if err != nil {
@@ -256,16 +284,17 @@ func runServe(args []string) error {
 	}
 
 	apiServer := httpapi.NewServer(store, engine, knowledgeSvc, webAssets)
-	apiServer.SetChatService(chatSvc)
-	loopbackBase := "http://" + *addr
-	if len(*addr) > 0 && (*addr)[0] == ':' {
-		loopbackBase = "http://127.0.0.1" + *addr
+	apiServer.SetRunnerHub(runnerHub)
+	if err := apiServer.SetPublicBaseURL(*publicURL); err != nil {
+		return fmt.Errorf("--public-url: %w", err)
 	}
-	chatSvc.SetCopilotBridge(loopbackBase, apiServer.MintCopilotToken)
+	apiServer.SetChatService(chatSvc)
+	chatSvc.SetCopilotBridge(resolveLoopbackBase(ln.Addr().String()), apiServer.MintCopilotToken)
 
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           apiServer,
+		IdleTimeout:       60 * time.Second,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -279,16 +308,17 @@ func runServe(args []string) error {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		shutdown.Go(func() { engine.StopAllRuns(4 * time.Second) })
+		shutdown.Go(func() { chatSvc.StopAllSessions(4 * time.Second) })
 		_ = srv.Shutdown(shutCtx)
 	})
 
 	slog.Info("agentplatform serving",
-		"url", "http://"+*addr,
+		"url", "http://"+ln.Addr().String(),
 		"database", "postgresql",
 		"executor", *executorMode,
 		"seeded_project", bootstrap.DefaultReportHubProjectID,
 	)
-	err = srv.ListenAndServe()
+	err = srv.Serve(ln)
 	stop()
 	cancelServe()
 	shutdown.Wait()
@@ -298,11 +328,47 @@ func runServe(args []string) error {
 	return nil
 }
 
+func resolveExecutor(mode string) (runtime.AgentExecutor, error) {
+	switch mode {
+	case "mock":
+		return &runtime.MockExecutor{}, nil
+	case "local":
+		return runtime.NewGateEnforcingExecutor(&runtime.RoutingBackend{
+			Local: runtime.NewLocalCLIBackend(slog.Default()),
+			HTTP:  runtime.NewHTTPLLMBackendFromEnv(),
+		}, ""), nil
+	default:
+		return nil, fmt.Errorf("unknown --executor %q (expected local or mock)", mode)
+	}
+}
+
+func resolveLoopbackBase(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil && (host == "" || net.ParseIP(host).IsUnspecified()) {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	return "http://" + addr
+}
+
+func readCatalog(flag, path string, dest any) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read --%s %q: %w", flag, path, err)
+	}
+	if strings.TrimSpace(string(raw)) == "null" {
+		return fmt.Errorf("parse --%s %q: expected a JSON object", flag, path)
+	}
+	if err := json.Unmarshal(raw, dest); err != nil {
+		return fmt.Errorf("parse --%s %q: %w", flag, path, err)
+	}
+	return nil
+}
+
 func runGateMCP(args []string) error {
 	fs := flag.NewFlagSet("gate-mcp", flag.ExitOnError)
 	tool := fs.String("tool", "", "Restrict MCP server to a single gate tool name")
 	output := fs.String("output", "", "File path where validated GateSubmission JSON is persisted")
-	_ = fs.String("project", "", "Project ID")
+	projectID := fs.String("project", "", "Project ID")
 	knowledgeCatalogPath := fs.String("knowledge-catalog", "", "Frozen knowledge catalog JSON")
 	knowledgeReceiptPath := fs.String("knowledge-receipt", "", "Knowledge access receipt JSONL")
 	planCatalogPath := fs.String("plan-catalog", "", "Optional PlanCatalog JSON file for validating submit_plan_result execution_plan")
@@ -329,63 +395,51 @@ func runGateMCP(args []string) error {
 	mcp.DisableGateTools = *skillsOnly
 	mcp.SkillsReceiptPath = *skillsReceiptPath
 	if *taskContextPath != "" {
-		raw, err := os.ReadFile(*taskContextPath)
-		if err != nil {
-			return fmt.Errorf("read --task-context %q: %w", *taskContextPath, err)
-		}
 		var snapshot runtime.TaskContextSnapshot
-		if err := json.Unmarshal(raw, &snapshot); err != nil {
-			return fmt.Errorf("parse --task-context %q: %w", *taskContextPath, err)
+		if err := readCatalog("task-context", *taskContextPath, &snapshot); err != nil {
+			return err
 		}
 		mcp.TaskContext = &snapshot
 	}
 	if *planCatalogPath != "" {
-		if raw, err := os.ReadFile(*planCatalogPath); err == nil {
-			var cat domain.PlanCatalog
-			if jsonErr := json.Unmarshal(raw, &cat); jsonErr == nil {
-				mcp.PlanCatalog = &cat
-			}
+		var cat domain.PlanCatalog
+		if err := readCatalog("plan-catalog", *planCatalogPath, &cat); err != nil {
+			return err
 		}
+		if *projectID != "" && cat.ProjectID != "" && cat.ProjectID != *projectID {
+			return fmt.Errorf("--plan-catalog project %q differs from --project %q", cat.ProjectID, *projectID)
+		}
+		mcp.PlanCatalog = &cat
 	}
 	if *reviewContextPath != "" {
-		raw, err := os.ReadFile(*reviewContextPath)
-		if err != nil {
-			return fmt.Errorf("read --review-context %q: %w", *reviewContextPath, err)
-		}
 		var rctx runtime.ReviewGateContext
-		if jsonErr := json.Unmarshal(raw, &rctx); jsonErr != nil {
-			return fmt.Errorf("parse --review-context %q: %w", *reviewContextPath, jsonErr)
+		if err := readCatalog("review-context", *reviewContextPath, &rctx); err != nil {
+			return err
 		}
 		mcp.ReviewContext = &rctx
 	}
 	mcp.RulesReceiptPath = *rulesReceiptPath
 	if *rulesCatalogPath != "" {
-		raw, err := os.ReadFile(*rulesCatalogPath)
-		if err != nil {
-			return fmt.Errorf("read --rules-catalog %q: %w", *rulesCatalogPath, err)
-		}
 		var cat runtime.HarnessRuleCatalogFile
-		if err := json.Unmarshal(raw, &cat); err != nil {
-			return fmt.Errorf("parse --rules-catalog %q: %w", *rulesCatalogPath, err)
+		if err := readCatalog("rules-catalog", *rulesCatalogPath, &cat); err != nil {
+			return err
 		}
 		mcp.Rules = cat.Rules
 	}
 	if *skillsCatalogPath != "" {
-		if raw, err := os.ReadFile(*skillsCatalogPath); err == nil {
-			var cat runtime.HarnessSkillCatalogFile
-			if jsonErr := json.Unmarshal(raw, &cat); jsonErr == nil {
-				mcp.Skills = cat.Skills
-			}
+		var cat runtime.HarnessSkillCatalogFile
+		if err := readCatalog("skills-catalog", *skillsCatalogPath, &cat); err != nil {
+			return err
 		}
+		mcp.Skills = cat.Skills
 	}
 	if *knowledgeCatalogPath != "" {
-		raw, err := os.ReadFile(*knowledgeCatalogPath)
-		if err != nil {
+		var cat runtime.KnowledgeCatalogFile
+		if err := readCatalog("knowledge-catalog", *knowledgeCatalogPath, &cat); err != nil {
 			return err
 		}
-		var cat runtime.KnowledgeCatalogFile
-		if err := json.Unmarshal(raw, &cat); err != nil {
-			return err
+		if *projectID != "" && cat.ProjectID != "" && cat.ProjectID != *projectID {
+			return fmt.Errorf("--knowledge-catalog project %q differs from --project %q", cat.ProjectID, *projectID)
 		}
 		mcp.Knowledge = &cat
 	}
@@ -396,7 +450,7 @@ func runGateMCP(args []string) error {
 
 func runCopilotMCP(args []string) error {
 	fs := flag.NewFlagSet("copilot-mcp", flag.ExitOnError)
-	apiURL := fs.String("api", "http://127.0.0.1:8090", "Base URL of the running AgentPlatform HTTP API")
+	apiURL := fs.String("api", "http://127.0.0.1:8080", "Base URL of the running AgentPlatform HTTP API")
 	token := fs.String("token", "", "Per-turn bearer token issued by AgentPlatform serve")
 	projectID := fs.String("project", "", "Default Project ID for this Copilot turn")
 	sessionID := fs.String("session", "", "Chat session ID for this Copilot turn")
@@ -412,7 +466,7 @@ func runCopilotMCP(args []string) error {
 
 func runContextMCP(args []string) error {
 	fs := flag.NewFlagSet("context-mcp", flag.ExitOnError)
-	apiURL := fs.String("api", "http://127.0.0.1:8090", "Base URL of the running AgentPlatform HTTP API")
+	apiURL := fs.String("api", "http://127.0.0.1:8080", "Base URL of the running AgentPlatform HTTP API")
 	token := fs.String("token", "", "Run-scoped read-only bearer token minted by POST /api/runs/{id}/context-token")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -428,43 +482,60 @@ func runContextMCP(args []string) error {
 }
 
 func runCheck(args []string) error {
-	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	dir := fs.String("dir", ".", "Target git repository workspace path")
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	dir := fs.String("dir", ".", "Target workspace path")
 	baseRef := fs.String("base", "", "Explicit base git ref/commit (default: auto merge-base or HEAD)")
-	profileArg := fs.String("profile", "reporthub", "Checker profile: reporthub or path to checker YAML file")
 	format := fs.String("format", "markdown", "Output format: markdown | json")
+	spec := checker.Spec{ID: "cli-check", Name: "命令行检查"}
+	fs.Func("cmd", "Shell command to check (repeatable)", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("检查命令为空")
+		}
+		n := len(spec.Commands) + 1
+		spec.Commands = append(spec.Commands, domain.CheckerCommand{
+			ID: fmt.Sprintf("cmd-%d", n), Name: fmt.Sprintf("检查命令 #%d", n), Command: value, Required: true,
+		})
+		return nil
+	})
+	var usage strings.Builder
+	fs.SetOutput(&usage)
 	if err := fs.Parse(args); err != nil {
+		if err.Error() == "flag provided but not defined: -profile" {
+			return errors.New("已移除 --profile / checker.yaml，请使用 --cmd 显式指定检查命令")
+		}
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Print(usage.String())
+			return nil
+		}
 		return err
 	}
-
-	var (
-		profile domain.CheckerProfile
-		err     error
-	)
-	if *profileArg == "" || *profileArg == "reporthub" {
-		profile = checker.ReportHubDefaultProfile("reporthub")
-	} else {
-		profile, err = checker.LoadProfileYAML(*profileArg)
-		if err != nil {
-			return err
-		}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected check argument: %s", fs.Arg(0))
 	}
-	if *baseRef != "" {
-		profile.BaseRef = *baseRef
+	if *format != "json" && *format != "markdown" {
+		return fmt.Errorf("unknown --format %q (expected markdown or json)", *format)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	report, err := checker.RunProfile(ctx, *dir, profile)
+	var report domain.CheckerReport
+	var err error
+	if len(spec.Commands) == 0 {
+		report, _, err = checker.CollectDiff(ctx, *dir, *baseRef)
+		report.SkippedChecks = append(report.SkippedChecks, "未指定检查命令，仅采集变更快照")
+	} else {
+		report, _, err = checker.Run(ctx, *dir, spec, *baseRef, 0)
+	}
 	if err != nil {
 		return err
 	}
-
 	if *format == "json" {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
 	} else {
 		fmt.Print(checker.FormatReceiptMarkdown(report))
 	}
@@ -483,7 +554,13 @@ func runCLI(args []string) error {
 	projectID := fs.String("project", "", "Project ID")
 	title := fs.String("title", "", "Task title")
 	symptom := fs.String("symptom", "", "Business symptom or requirement description")
+	executorMode := fs.String("executor", "local", "Agent executor mode: local | mock")
+	noStart := fs.Bool("no-start", false, "Create the run without starting its first step")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	execImpl, err := resolveExecutor(*executorMode)
+	if err != nil {
 		return err
 	}
 	databaseURL, err := resolveDatabaseURL(*dsn, *dbPath)
@@ -506,7 +583,11 @@ func runCLI(args []string) error {
 		return err
 	}
 
-	engine := workflow.NewEngine(store, &runtime.MockExecutor{}, knowledge.NewService(store), aliases, nil)
+	knowledgeSvc := knowledge.NewService(store)
+	if err := bootstrap.EnsureDefaults(ctx, store, knowledgeSvc); err != nil {
+		return fmt.Errorf("bootstrap defaults: %w", err)
+	}
+	engine := workflow.NewEngine(store, execImpl, knowledgeSvc, aliases, nil)
 	res, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{
 		ProjectID:       *projectID,
 		Title:           *title,
@@ -517,6 +598,14 @@ func runCLI(args []string) error {
 	}
 	fmt.Printf("Created Task %s and Run %s (workflow=%s workspace=%s)\n",
 		res.Task.ID, res.Run.ID, res.Run.WorkflowTemplateID, res.Run.WorkspacePath)
+	if *noStart {
+		return nil
+	}
+	attempt, err := engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: res.Run.ID})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Run %s advanced to %s (attempt=%s status=%s)\n", res.Run.ID, attempt.StepKey, attempt.ID, attempt.Status)
 	return nil
 }
 

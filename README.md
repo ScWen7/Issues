@@ -15,6 +15,13 @@ AgentPlatform 是一个面向研发团队的 **本地优先、可平滑演进为
   - 检查步骤收口为项目 SOP 中的可选配置节点，不强加独立 `checker.yaml` 或内置硬编码规则；
   - 外部工单/文档通过可插拔适配器隔离，核心系统可完全独立运行，长期不依赖外部 CLI 桥接。
 
+## 当前可用能力与试点进度
+
+- 项目在 SOP 的检查步骤里配置命令。手动运行 `agentplatform check --cmd 'go test ./...'` 可检查项目，省略 `--cmd` 时只采集工作区变更快照。旧回执仍可查看。
+- 交付统计分别计算从提出到可验、从可验到验收的平均、P50、P95 耗时，按原因汇总断点，并统计审查放行和人工接手次数。
+- 成员认证（`User` + PBKDF2 密码 + `UserSession`）、`RunnerToken` 签发/撤销、`agentplatform runner` 远端长轮询调度（`runs.runner_id`、`runner.Workspace`、离线拒签、`clarify`/`distill` 无代码执行机复用）与只读 `context-mcp` 均已接通。
+- 本机 CLI 和 `http-llm`（`HTTPLLMBackend`）共用执行接口。GitHub、GitLab、Markdown、Webhook 适配器骨架及工作树、沙箱清理函数已有实现，团队外部系统对接按试点需求接入。
+
 ## 生效设计文档（仅 3 份核心基线）
 
 1. [01 · 北极星：产品目标、双飞轮与工程底线](docs/architecture/01-product-and-invariants.md)

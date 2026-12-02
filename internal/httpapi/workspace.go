@@ -14,6 +14,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
 	"github.com/ScWen7/AgentPlatform/internal/runtime"
 )
 
@@ -40,17 +41,29 @@ func (s *Server) handleGetRunDiff(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	diff := s.runDiff(r.Context(), run)
+	if run.RunnerID != "" {
+		switch diff.Reason {
+		case runner.ErrRunnerOffline.Error(), runner.ErrRunnerLost.Error():
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "执行机离线，暂时无法核验实时 diff"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, diff)
+}
+
+func (s *Server) runDiff(ctx context.Context, run domain.Run) runtime.RunDiffResult {
+	primaryKey := ""
 	if len(run.RepoWorkspaces) > 0 {
-		primaryKey := ""
-		if proj, pErr := s.store.GetProject(r.Context(), run.ProjectID); pErr == nil {
+		if proj, pErr := s.store.GetProject(ctx, run.ProjectID); pErr == nil {
 			primaryKey = proj.PrimaryRepoName()
 		}
-		diff := runtime.ComputeMultiRepoRunDiff(r.Context(), primaryKey, run.WorkspacePath, run.BaseCommit, run.RepoWorkspaces)
-		writeJSON(w, http.StatusOK, diff)
-		return
 	}
-	diff := runtime.ComputeRunDiff(r.Context(), run.WorkspacePath, run.BaseCommit)
-	writeJSON(w, http.StatusOK, diff)
+	if run.RunnerID != "" {
+		workspace := runner.NewRemoteWorkspace(s.runnerHub, run.RunnerID)
+		return workspace.RunDiff(ctx, primaryKey, run.WorkspacePath, run.BaseCommit, run.RepoWorkspaces)
+	}
+	return runtime.ComputeMultiRepoRunDiff(ctx, primaryKey, run.WorkspacePath, run.BaseCommit, run.RepoWorkspaces)
 }
 
 func (s *Server) handleListProjectFiles(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +76,7 @@ func (s *Server) handleListProjectFiles(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	root := strings.TrimSpace(proj.RepoPath)
+	root := strings.TrimSpace(proj.PrimaryGitRepoPath())
 	if root == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"files": []string{}})
 		return

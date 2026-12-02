@@ -67,7 +67,11 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.ProjectID != "" {
 		if _, err := s.store.GetProject(r.Context(), in.ProjectID); err != nil {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("项目 %q 不存在", in.ProjectID))
+			if errors.Is(err, repo.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("项目 %q 不存在", in.ProjectID))
+			} else {
+				writeStoreErr(w, err)
+			}
 			return
 		}
 	}
@@ -79,7 +83,12 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	in.CreatedAt = now
 	in.UpdatedAt = now
 	if err := s.store.CreateAgent(r.Context(), in); err != nil {
-		writeErr(w, http.StatusConflict, err)
+		var dbErr interface{ SQLState() string }
+		if errors.As(err, &dbErr) && dbErr.SQLState() == "23505" {
+			writeErr(w, http.StatusConflict, errors.New("Agent ID 已存在"))
+		} else {
+			writeStoreErr(w, err)
+		}
 		return
 	}
 	s.emitEntityChanged("agent", in.ID, in.ProjectID, "created")
@@ -134,7 +143,11 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.ProjectID != "" {
 		if _, err := s.store.GetProject(r.Context(), in.ProjectID); err != nil {
-			writeErr(w, http.StatusBadRequest, fmt.Errorf("项目 %q 不存在", in.ProjectID))
+			if errors.Is(err, repo.ErrNotFound) {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("项目 %q 不存在", in.ProjectID))
+			} else {
+				writeStoreErr(w, err)
+			}
 			return
 		}
 	}
@@ -157,8 +170,12 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	if existing.BuiltIn {
+		writeErr(w, http.StatusBadRequest, errors.New("内置 Agent 不可删除"))
+		return
+	}
 	if err := s.store.DeleteAgent(r.Context(), id); err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeStoreErr(w, err)
 		return
 	}
 	s.emitEntityChanged("agent", id, existing.ProjectID, "deleted")

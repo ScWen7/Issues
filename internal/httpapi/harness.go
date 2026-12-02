@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
@@ -77,7 +78,9 @@ func (s *Server) handlePublishHarnessAsset(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		ReleaseNote string `json:"releaseNote"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if !readOptionalJSON(w, r, &body) {
+		return
+	}
 	asset, ver, created, err := s.harness.PublishAsset(r.Context(), id, body.ReleaseNote)
 	if err != nil {
 		writeHarnessErr(w, err)
@@ -149,6 +152,11 @@ func (s *Server) handlePreviewHarnessZIPImport(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	projectID := strings.TrimSpace(r.FormValue("projectId"))
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -172,7 +180,26 @@ func (s *Server) handlePreviewHarnessZIPImport(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func sensitiveImportRoot(dir string) bool {
+	if filepath.Dir(dir) == dir {
+		return true
+	}
+	switch strings.ToLower(filepath.ToSlash(dir)) {
+	case "/etc", "/usr", "/bin", "/sbin", "/var", "/system", "/library", "/private", "/private/etc", "/private/var", "/dev", "/proc", "/sys":
+		return true
+	}
+	return false
+}
+
 func (s *Server) handlePreviewHarnessDirImport(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRequest(r) || !s.allowOrigin(r) {
+		writeErr(w, http.StatusForbidden, errors.New("仅允许本机访问目录导入"))
+		return
+	}
+	if count, err := s.store.CountUsers(r.Context()); err == nil && count > 1 {
+		writeErr(w, http.StatusForbidden, errors.New("多用户模式请上传 ZIP 文件导入"))
+		return
+	}
 	var body struct {
 		ProjectID string `json:"projectId"`
 		DirPath   string `json:"dirPath"`
@@ -181,7 +208,16 @@ func (s *Server) handlePreviewHarnessDirImport(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	items, err := s.harness.PreviewLocalDirImport(r.Context(), body.ProjectID, body.DirPath)
+	dir := filepath.Clean(strings.TrimSpace(body.DirPath))
+	if !filepath.IsAbs(dir) || sensitiveImportRoot(dir) {
+		writeErr(w, http.StatusBadRequest, errors.New("请选择具体的资产目录绝对路径"))
+		return
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil && sensitiveImportRoot(resolved) {
+		writeErr(w, http.StatusBadRequest, errors.New("请选择具体的资产目录绝对路径"))
+		return
+	}
+	items, err := s.harness.PreviewLocalDirImport(r.Context(), body.ProjectID, dir)
 	if err != nil {
 		writeHarnessErr(w, err)
 		return

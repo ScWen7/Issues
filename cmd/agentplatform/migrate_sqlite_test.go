@@ -60,8 +60,8 @@ func TestMigrateFromSQLite(t *testing.T) {
 		if candidateSource != "distill" || seedSource != "seed" {
 			t.Fatalf("source types after import: %s, %s", candidateSource, seedSource)
 		}
-		if got := len(strings.Split(strings.TrimSpace(output.String()), "\n")); got != 24 {
-			t.Fatalf("expected header plus 23 tables, got %d", got)
+		if got := len(strings.Split(strings.TrimSpace(output.String()), "\n")); got != len(migrationTables)+1 {
+			t.Fatalf("expected header plus %d tables, got %d", len(migrationTables), got)
 		}
 	}
 	var created time.Time

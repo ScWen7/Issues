@@ -27,7 +27,7 @@ var migrationTables = []string{
 	"node_activations", "node_attempts", "attempt_events", "human_gates",
 	"delivery_receipts", "acceptance_decisions", "knowledge_items", "context_receipts",
 	"chat_sessions", "chat_messages", "agents", "stage_sops", "stage_plan_nodes",
-	"app_settings", "harness_assets", "harness_versions", "harness_bindings", "harness_sync_files",
+	"app_settings", "harness_assets", "harness_versions", "harness_bindings",
 }
 
 func runMigrateFromSQLite(args []string) error {
@@ -90,6 +90,9 @@ func migrateSQLite(ctx context.Context, sourcePath string, pool *pgxpool.Pool, o
 		}
 		counts = append(counts, count)
 	}
+	if err := advanceImportedRunCursors(ctx, readTx, target); err != nil {
+		return fmt.Errorf("advance imported run cursors: %w", err)
+	}
 	if err := target.Commit(ctx); err != nil {
 		return err
 	}
@@ -102,6 +105,29 @@ func migrateSQLite(ctx context.Context, sourcePath string, pool *pgxpool.Pool, o
 		}
 	}
 	return nil
+}
+
+func advanceImportedRunCursors(ctx context.Context, source *sql.Tx, target pgx.Tx) error {
+	rows, err := source.QueryContext(ctx, "SELECT id FROM runs")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = target.Exec(ctx, `UPDATE runs SET last_event_seq = GREATEST(last_event_seq,
+		COALESCE((SELECT MAX(seq) FROM attempt_events WHERE run_id = runs.id), 0))
+		WHERE id = ANY($1::text[])`, ids)
+	return err
 }
 
 func migrateSQLiteTable(ctx context.Context, source *sql.Tx, target pgx.Tx, table string) (migrationCount, error) {
@@ -136,10 +162,17 @@ func migrateSQLiteTable(ctx context.Context, source *sql.Tx, target pgx.Tx, tabl
 	}
 	sourceNames := names
 	names = make([]string, 0, len(sourceNames))
-	for _, name := range sourceNames {
+	sourceIndexes := make([]int, 0, len(sourceNames))
+	legacyRepoIndex := -1
+	for i, name := range sourceNames {
 		if table == "knowledge_items" && name == "repo" {
+			legacyRepoIndex = i
 			continue
 		}
+		if table == "projects" && name == "checker_profile_ref" {
+			continue
+		}
+		sourceIndexes = append(sourceIndexes, i)
 		names = append(names, name)
 	}
 	if table == "knowledge_items" && !slices.Contains(names, "source_type") {
@@ -159,6 +192,9 @@ func migrateSQLiteTable(ctx context.Context, source *sql.Tx, target pgx.Tx, tabl
 		operator := " IS NOT DISTINCT FROM "
 		if name == "id" || name == "key" {
 			operator = " = "
+		} else if table == "runs" && name == "last_event_seq" {
+			// Local events and cursor repair can advance this derived column after import.
+			operator = " >= "
 		}
 		predicates[i] = quoted[i] + operator + placeholders[i]
 	}
@@ -210,15 +246,14 @@ func migrateSQLiteTable(ctx context.Context, source *sql.Tx, target pgx.Tx, tabl
 			return count, err
 		}
 		values := make([]any, 0, len(names))
-		legacyRepo := ""
-		for i, name := range sourceNames {
-			if table == "knowledge_items" && name == "repo" {
-				legacyRepo = fmt.Sprint(sourceValues[i])
-				continue
-			}
+		for _, i := range sourceIndexes {
 			values = append(values, sourceValues[i])
 		}
 		if table == "knowledge_items" {
+			legacyRepo := ""
+			if legacyRepoIndex >= 0 {
+				legacyRepo = fmt.Sprint(sourceValues[legacyRepoIndex])
+			}
 			if !slices.Contains(sourceNames, "source_type") {
 				values = append(values, "human")
 			}

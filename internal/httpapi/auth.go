@@ -22,6 +22,7 @@ import (
 
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
 
 const sessionCookieName = "ap_session"
@@ -148,9 +149,26 @@ func (s *Server) serveAuthenticated(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if u != nil {
-		r = r.WithContext(context.WithValue(r.Context(), currentUserKey{}, u))
+		ctx := context.WithValue(r.Context(), currentUserKey{}, u)
+		ctx = workflow.WithPreferredMemberID(ctx, u.ID)
+		r = r.WithContext(ctx)
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) hasUsers(ctx context.Context) (bool, error) {
+	count, err := s.store.CountUsers(ctx)
+	return count > 0, err
+}
+
+func auditActorLabel(r *http.Request, fallback string) string {
+	if u := currentUserFromContext(r.Context()); u != nil {
+		return u.Label()
+	}
+	if v := strings.TrimSpace(fallback); v != "" {
+		return v
+	}
+	return "human"
 }
 
 func (s *Server) registerAuthRoutes() {

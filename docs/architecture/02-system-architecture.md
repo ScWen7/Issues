@@ -28,11 +28,11 @@
 - **L2 · 浏览器 Portal（`web/`，必选，全员统一零安装主入口）**：React + TypeScript + Vite，构建产物通过 `go:embed` 嵌入同一个 Go 二进制，开箱即用。覆盖需求方对话澄清、任务看板、实时过程观测、`implement` 中途纠偏、一等「我来接手 / 交还并重新送审」、平台配置/资产/统计管理与业务验收，不要求访问者本机安装 daemon。**明确不在 Web Portal 重造重型 IDE**（不造内嵌 PTY 终端、内嵌浏览器或手机模拟器）。
 - **L3 · 可插拔执行宿主（受控 Push 主干，`AgentBackend`）**：所有执行阶段内部 AI 步骤（`agent` / `review`）统一经由 `internal/runtime/backend.go` 的极薄接口受控调度（平台统一组装 SOP、Skill/Rule、Gate 门禁与可观测轨迹）：
   - **单机起步（已落地）**：由自研轻量化 `LocalCLIBackend`（分层原生协议族：Stream-JSON / Codex App-Server / ACP v1）原生驱动本地多 CLI，零外部 runtime 模块依赖；
-  - **团队内网零公共 API Key 预算过渡期**：中心 Go 服务 + 成员本机极轻单文件 `agentplatform runner`（出站长连中心，复用成员本机已登录 CLI，零 Node / Docker / Electron 依赖）；
-  - **云端/公共预算期与扩展**：批下云端或公共 API Key 预算后，平级补充 `HTTP LLM API Backend`（承接无代码澄清/蒸馏/审查）或内网共享公共 `runner` / Docker 执行池；外部桌面壳宿主（如 Paseo Host）移出默认路线，仅在真实试点数据证明“离开开发机后跨机/手机实时接管同一运行中会话”为强卡点时再按需平级接入。
+  - **成员执行机（已打通）**：使用同一二进制的 `agentplatform runner`。Client 主动长轮询中心 `runner.Hub`，领取调用并回传事件和结果；Hub 校验登录成员与 `RunnerToken` 归属，按 `callID` 原子接收一次最终结果；
+  - **HTTP 模型（已支持）**：`HTTPLLMBackend`（`http-llm`）通过 Go 标准库 `net/http` 调用兼容 Chat Completions 的服务，工具调用在进程内复用 `GateMCPServer`；外部桌面壳宿主移出默认路线，仅在确有强痛点时按需平级扩展。
 - **L4 · 可选外部壳与开发工具（零侵入，仅经 3 个开放契约接入）**：
   - **契约 1 · Worktree + Git 快照**：任何个人习惯的外部工具（IDE / Cursor / T3 Code / Paseo / 终端）均可直接在平台管理的同一 worktree 目录中修改代码，交还后由 Go 统一扫描含未提交改动并触发 `stale` 防漂移；
-  - **契约 2 · 开放任务上下文 MCP（严格定位为人工接手辅助）**：供研发在外部工具深改时查阅冻结 AC、方案与自主检索知识，**绝不以纯 Pull MCP 替代平台主 Workflow 编排与门禁**；
+  - **契约 2 · 只读任务上下文 MCP（严格定位为人工接手辅助）**：研发接手后，外部工具可用 Run 专属可撤销 `context-mcp` 凭据查阅冻结 AC、方案、反馈与自主检索知识，**绝不以纯 Pull MCP 替代平台主 Workflow 编排与门禁**；
   - **契约 3 · 任务链接与本地工具快捷打开**：在任务步骤旁提供 worktree 路径、任务回跳链接与一键打开本地工具入口。
 
 ## 2. 代码与机制复用策略（不从零造轮子，也不做过重抽象）
@@ -41,21 +41,22 @@
 |---|---|---|
 | **可插拔执行宿主层** | **薄接口 + 分层原生协议族** | 以极薄 `AgentBackend` 隔离执行宿主：当前由自研 `LocalCLIBackend` 采用三层分层原生协议族（Codex / Claude Code 保留官方原生 `app-server` / 双向 `stream-json`；CodeBuddy / Antigravity / Devin / OpenCode / Qoder 等提供官方原生 ACP 的 CLI 收口到共享 `ACP v1` 驱动；无官方 ACP 的 CLI 保留薄 `stream-json` 适配）直接驱动本地 CLI（零宿主机配置污染、临时 MCP 注入、流式事件与 `ResumeSessionID`，零外部 Go 模块依赖）；团队期优先复用同二进制 `agentplatform runner`、`HTTP LLM API Backend` 与 Docker 池，外部宿主仅按真实卡点按需扩展。 |
 | **Git Worktree 与工作目录** | **复用成熟保护模式** | 直接操作开发者本机目录或 `git worktree`，复用成熟保护逻辑（冲突留现场、含未提交改动快照与漂移检测），支持人工随时切到任意本地工具接手修改再交还重查，不从零踩 Git 边缘坑。 |
-| **项目检查与多子 SOP 编排（收口进阶段 SOP）** | **按 `(projectId, stageKey, sopKey)` 分层管理与声明式 DAG** | **取消独立的 `CheckerProfile` / `.agentplatform/checker.yaml` 与硬编码正则，也不将检查步伪装成宏观阶段**。`implement` 阶段支持维护多个「开发模板（子 SOP）」与可选终检门禁 `_final_gate`；`plan` 阶段基于只读源码研判与模板目录输出声明式 JSON `ExecutionPlan`（经过静态准入校验并在批准时冻结全部模板快照），由纯 Go `DAGStageExecutor` 协调调度每个工作包的 `DefaultSOPExecutor` 执行；不同工作包的同名步骤通过 `(activationId, planNodeId, stepKey)` 彻底隔离。 |
-| **内置 Gate MCP** | **吸收实测最稳原语 + 方案实时准入** | 沿用「内置 stdio MCP + 漏调同 Session 续跑追讨」机制，替代不稳定的纯 Prompt JSON 协议。`submit_plan_result` 支持加载 `--plan-catalog` 清单对 `execution_plan` 做实时静态准入校验（未知 `sopKey`、非法仓库、环依赖或越界循环直接退回让模型同会话自修）。单机阶段走本机临时文件回传；跨机接入内网 `agentplatform runner` 时演进为一次性 Token HTTP 回调，并同步承载 Agent 自主知识检索工具。 |
+| **项目检查与多子 SOP 编排（收口进阶段 SOP）** | **按 `(projectId, stageKey, sopKey)` 分层管理与声明式 DAG** | **取消独立的 `CheckerProfile` / `.agentplatform/checker.yaml` 与硬编码正则**：`checker.Run` 按 `checker.Spec` 执行 SOP 检查命令并记录退出码，`checker.CollectDiff` 仅采集变更快照，`agentplatform check --cmd ...` 可手动运行（历史回执继续只读展示）。`implement` 阶段支持维护多个「开发模板（子 SOP）」与 `_final_gate`，由 `DAGStageExecutor` 按工作包调度隔离执行。 |
+| **内置 Gate MCP** | **吸收实测最稳原语 + 方案实时准入** | 沿用「内置 stdio MCP + 漏调同 Session 续跑追讨」机制；`submit_plan_result` 支持加载 `--plan-catalog` 校验工作包、仓库、依赖和循环，`http-llm` 在进程内直接复用 `GateMCPServer` 逻辑，并同步承载自主知识检索工具。 |
 | **任务 / 流程 / 知识核心域** | **轻量化自主拥有** | 自研极薄的核心领域与编排内核（`domain / repo / workflow / knowledge`），解决单节点独立重试、口径版本防漂移（`stale`）、人工拍板与验收收口、Agent 自主渐进知识检索与消费留痕——不把核心状态绑死在外部工具私有表结构上。 |
-| **外部系统对接（飞书 / Git 等）** | **可插拔标准接口** | 核心系统可完全独立运行。外部工单与文档通过 `internal/adapter/` 隔离，长期直接对接标准 HTTP API / Webhook，严禁把外部 CLI 协议渗入核心领域。 |
+| **外部系统对接（飞书 / Git 等）** | **`internal/adapter/{github,gitlab,markdown,webhook}`** | 核心系统可完全独立运行。GitHub/GitLab 适配工单、Markdown 读取本地文档、Webhook 推送签名回执（4 组适配器骨架已实现；已移除旧 `adapter/multica` 占位实现），严禁把外部 CLI 协议渗入核心领域。 |
 
 ## 3. 代码目录结构（与当前骨架一致）
 
 ```text
 AgentPlatform/
-├── cmd/agentplatform/        # 单二进制入口：serve（核心服务+Web）、run（CLI）、gate-mcp、copilot-mcp、check（团队期扩展 runner 子命令）
+├── cmd/agentplatform/        # 单二进制入口：serve、runner、run、gate-mcp、copilot-mcp、context-mcp、check、migrate-from-sqlite
 ├── internal/
-│   ├── domain/               # 核心模型：Project, Task, DeliveryFlow, StageSOP, WorkflowTemplate(兼容), Run, StageActivation, StepAttempt, DeliveryReceipt
+│   ├── domain/               # 核心模型：User, RunnerToken, Project, Task, DeliveryFlow, StageSOP, Run, StageActivation, StepAttempt, DeliveryReceipt
 │   ├── repo/                 # 仓储接口与 PostgreSQL 实现（postgres/）
 │   ├── workflow/             # 两层编排引擎：L1 阶段推进/HumanGate/回执 + StageExecutor 契约 + L2 StageSOP 步骤循环/单步重试
-│   ├── runtime/              # 模型别名解析、可插拔 AgentBackend（LocalCLIBackend / 未来同二进制 runner·HTTP LLM API·按需外部宿主）、内置 MCP、worktree 管理
+│   ├── runtime/              # 模型别名解析、本机 CLI（LocalCLIBackend）与 HTTP LLM Backend、内置 MCP、worktree 与沙箱管理
+│   ├── runner/               # 中心 Hub、长轮询 Client、RoutingExecutor 和本机 / 远端 Workspace 接口
 │   ├── checker/              # 阶段 SOP 内 `check` 步骤的命令执行器与增量 git diff 快照采集
 │   ├── knowledge/            # Agent 自主渐进检索服务、知识消费回执（ContextReceipt）、交付后轻量蒸馏、TTL 与过期反馈
 │   ├── chat/                 # 平台 Copilot 对话服务与流式事件总线
@@ -105,7 +106,7 @@ Task（唯一业务主线）
 ### 4.2 模型别名、运行时与知识飞轮原则
 
 - **模型别名 4 级解析**：`单次重试覆盖 > 节点配置 > 项目别名 > 全局默认`，支持按节点一键切换强/快/异构审查模型。
-- **零公共 API Key 预算起步与团队化演进**：`clarify` 节点通过 `NoCodeAccess` 在空沙箱隔离运行，不绑定代码仓也能完成多轮需求细化与冻结。单机阶段直接复用本机 CLI；团队内网部署且前期没有公共 API Key 预算时，由内网中心 Go 服务承载唯一事实源与 Web Portal，PM/业务验收人纯浏览器零安装使用（初期无代码澄清可借用在线试点 `runner` 算力），参与执行的研发通过 1 条命令接入单文件 `agentplatform runner` 复用个人已登录 CLI，由平台受控推送执行；待试点证明价值、批下云端或公共 API Key 预算后，在第 3 层平级增补 `HTTP LLM API Backend`（直连澄清/蒸馏/审查）或内网共享公共 `runner` / Docker 执行池，核心领域与编排层零重写。
+- **成员认证、执行机与工作区归属**：首次启动通过 `/api/auth/setup` 初始化管理员 `User` 账号（支持 PBKDF2 密码登录、`ap_session` HttpOnly Cookie 与多成员协同）；零账号初始化前允许本机 loopback 无认证操作。已登录成员在个人设置「我的执行机」签发/撤销 `RunnerToken`，并通过 `agentplatform runner` 接入执行机；`Project.WithRunnerPaths` 将仓库路径映射到成员执行机，带 `runnerId` 的 Run 通过 `runner.Workspace` 代理检查与 diff，仅执行机所属成员可远程打开本地工具目录（离线返回 503）。无代码 `clarify` / `distill` 支持按可用性借用在线共享执行机（`PreferRemoteNoCode`）。
 - **会话与用量诚实边界**：口径或关键约束更新时，在当轮指令中显式带入变更或新开会话（不依赖旧会话热重载磁盘文件）；人工中途纠偏或跨工具接手不依赖脆弱的跨工具 CLI Session 续跑，统一以「同一 worktree + 结构化任务上下文」为交接单元；蒸馏在独立会话运行，不污染编码会话；缺失的 Token/Credits 如实显示「未知」，不伪造为 `$0`。
-- **知识检索与回执**。知识零前置注入。Agent 完全通过内置 MCP 按需检索（`search_knowledge`）、展开全文（`read_knowledge`）和标记问题（`flag_knowledge`）。步骤尝试的 `ContextReceipt` 记录检索词与命中数、展开版本和标记原因。`knowledge_access_logs` 汇集工作流和对话助手的调用，供知识中心展示最近活动与零命中检索词。
-- **知识与规范**。团队和项目的生效知识供 Agent 自主参考。交付蒸馏或对话产生的候选经采纳后生效。需要强制执行时，由人显式提升为 Harness Rule 草稿，再到「规范与技能」审查、绑定与发布。原知识默认保持生效。
+- **知识检索与回执**。知识零前置注入。Agent 完全通过内置 MCP 按需检索（`search_knowledge`）、展开全文（`read_knowledge`）和标记问题（`flag_knowledge`）。步骤尝试的 `ContextReceipt` 记录检索词与命中数、展开版本和标记原因。`knowledge_access_logs` 汇集工作流、对话助手和只读 `context-mcp` 的调用，供知识中心展示最近活动与零命中检索词。
+- **知识与规范**。团队和项目的生效知识供 Agent 自主参考。交付蒸馏或对话产生的候选经采纳后生效。需要强制执行时，由人显式提升为 Harness Rule 草稿，再到「规范与技能」审查、绑定与发布（已移除冗余同步表 `harness_sync_files`）。原知识默认保持生效。

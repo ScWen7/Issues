@@ -119,7 +119,12 @@ func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request)
 	if !s.requireChat(w) {
 		return
 	}
-	err := s.chat.DeleteSession(r.Context(), r.PathValue("id"))
+	session, err := s.store.GetChatSession(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	err = s.chat.DeleteSession(r.Context(), session.ID)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
 		return
@@ -128,6 +133,7 @@ func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.emitEntityChanged("chat_session", session.ID, session.ProjectID, "deleted")
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -186,8 +192,8 @@ func (s *Server) handleRegenerateChatMessage(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var in chat.RegenerateInput
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.SessionID = r.PathValue("id")
 	msg, err := s.chat.RegenerateLastAssistant(r.Context(), in)
@@ -229,18 +235,19 @@ func (s *Server) handleChatEventsSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := r.PathValue("id")
+	ch, unsub := s.chat.Hub().Subscribe(sessionID)
+	defer unsub()
+	snap, err := s.chat.GetSessionDetail(r.Context(), sessionID)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-
-	// Subscribe BEFORE sending snapshot so slow subscribers never drop an intermediate event.
-	ch, unsub := s.chat.Hub().Subscribe(sessionID)
-	defer unsub()
-
-	if snap, err := s.chat.GetSessionDetail(r.Context(), sessionID); err == nil {
-		b, _ := json.Marshal(snap)
-		_, _ = fmt.Fprintf(w, "event: chat_snapshot\ndata: %s\n\n", b)
-	}
+	w.Header().Set("X-Accel-Buffering", "no")
+	b, _ := json.Marshal(snap)
+	_, _ = fmt.Fprintf(w, "event: chat_snapshot\ndata: %s\n\n", b)
 	flusher.Flush()
 
 	ticker := time.NewTicker(15 * time.Second)
@@ -251,6 +258,9 @@ func (s *Server) handleChatEventsSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case ev := <-ch:
+			if ev.Seq <= snap.SnapshotSeq {
+				continue
+			}
 			b, _ := json.Marshal(ev)
 			_, _ = fmt.Fprintf(w, "event: chat_event\ndata: %s\n\n", b)
 			flusher.Flush()
@@ -270,8 +280,8 @@ func (s *Server) handlePromoteChatSession(w http.ResponseWriter, r *http.Request
 		WorkflowTemplateID string `json:"workflowTemplateId,omitempty"`
 		AutoStart          *bool  `json:"autoStart,omitempty"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&in)
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	autoStart := true
 	if in.AutoStart != nil {

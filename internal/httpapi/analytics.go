@@ -2,10 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,11 +110,10 @@ func finalizeAnalyticsBreakdowns(m map[string]*analyticsBreakdownAcc) []domain.A
 }
 
 type analyticsFailureAcc struct {
-	code    string
-	nodes   map[string]bool
-	count   int
-	latest  time.Time
-	latestT time.Time
+	code   string
+	nodes  map[string]bool
+	count  int
+	latest time.Time
 }
 
 type analyticsRunAggregate struct {
@@ -155,12 +158,7 @@ func analyticsTrendPoint(points map[string]*domain.AnalyticsTrendPoint, key stri
 }
 
 func percentileInt64(values []int64, pct float64) int64 {
-	list := make([]int64, 0, len(values))
-	for _, v := range values {
-		if v > 0 {
-			list = append(list, v)
-		}
-	}
+	list := slices.Clone(values)
 	if len(list) == 0 {
 		return 0
 	}
@@ -176,18 +174,14 @@ func percentileInt64(values []int64, pct float64) int64 {
 }
 
 func averageInt64(values []int64) int64 {
-	var sum int64
-	var n int64
-	for _, v := range values {
-		if v > 0 {
-			sum += v
-			n++
-		}
-	}
-	if n == 0 {
+	if len(values) == 0 {
 		return 0
 	}
-	return sum / n
+	var sum int64
+	for _, value := range values {
+		sum += value
+	}
+	return sum / int64(len(values))
 }
 
 var analyticsNonzeroExitRe = regexp.MustCompile(`(?i)exit code:\s*[1-9][0-9]*`)
@@ -241,7 +235,16 @@ func copyAnalyticsTime(t *time.Time) *time.Time {
 func (s *Server) handleGetAnalytics(w http.ResponseWriter, r *http.Request) {
 	projectID := strings.TrimSpace(r.URL.Query().Get("projectId"))
 	grain := normalizeAnalyticsGrain(r.URL.Query().Get("grain"))
-	resp, err := s.buildAnalytics(r.Context(), projectID, grain)
+	var days int
+	if raw := r.URL.Query().Get("days"); raw != "" {
+		var err error
+		days, err = strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("days 须为正整数"))
+			return
+		}
+	}
+	resp, err := s.buildAnalytics(r.Context(), projectID, grain, days)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -249,8 +252,13 @@ func (s *Server) handleGetAnalytics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (domain.AnalyticsResponse, error) {
-	now := time.Now()
+func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string, days ...int) (domain.AnalyticsResponse, error) {
+	now := time.Now().UTC()
+	var cutoff time.Time
+	if len(days) > 0 && days[0] > 0 {
+		// MaxInt32 days already covers the full PostgreSQL timestamp range.
+		cutoff = now.AddDate(0, 0, -min(days[0], math.MaxInt32))
+	}
 	tasks, err := s.store.ListTasks(ctx, projectID)
 	if err != nil {
 		return domain.AnalyticsResponse{}, err
@@ -284,11 +292,20 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 	execDurations := []int64{}
 	endToEndDurations := []int64{}
 	deliveryExecDurations := []int64{}
+	var readyDurations, acceptanceWaits []int64
+	resp.Delivery.BreakpointBreakdown = make(map[domain.BreakpointKind]int)
 
 	for _, task := range tasks {
 		runs, err := s.store.ListRunsByTask(ctx, task.ID)
 		if err != nil {
 			return resp, err
+		}
+		taskInWindow := cutoff.IsZero() || !task.CreatedAt.Before(cutoff)
+		if !cutoff.IsZero() {
+			runs = slices.DeleteFunc(runs, func(run domain.Run) bool { return run.CreatedAt.Before(cutoff) })
+			if !taskInWindow && len(runs) == 0 {
+				continue
+			}
 		}
 		receipts, err := s.store.ListDeliveryReceiptsByTask(ctx, task.ID)
 		if err != nil {
@@ -301,6 +318,11 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 		breakpoints, err := s.store.ListBreakpointEvents(ctx, task.ID)
 		if err != nil {
 			return resp, err
+		}
+		if !cutoff.IsZero() {
+			receipts = slices.DeleteFunc(receipts, func(r domain.DeliveryReceipt) bool { return r.CreatedAt.Before(cutoff) })
+			decisions = slices.DeleteFunc(decisions, func(d domain.AcceptanceDecision) bool { return d.CreatedAt.Before(cutoff) })
+			breakpoints = slices.DeleteFunc(breakpoints, func(b domain.BreakpointEvent) bool { return b.CreatedAt.Before(cutoff) })
 		}
 
 		sort.Slice(runs, func(i, j int) bool { return runs[i].CreatedAt.Before(runs[j].CreatedAt) })
@@ -318,14 +340,32 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			Accepted:         task.Status == domain.TaskStatusAccepted || task.AcceptedAt != nil,
 		}
 
-		breakpointCountByRun := map[string]int{}
+		if ready := task.ReadyForAcceptAt; taskInWindow && ready != nil && !ready.IsZero() {
+			if !task.CreatedAt.IsZero() && !ready.Before(task.CreatedAt) {
+				item.TimeToReadyForAcceptMS = ready.Sub(task.CreatedAt).Milliseconds()
+				readyDurations = append(readyDurations, item.TimeToReadyForAcceptMS)
+			}
+			if accepted := task.AcceptedAt; accepted != nil && !accepted.Before(*ready) {
+				item.AcceptanceWaitMS = accepted.Sub(*ready).Milliseconds()
+				acceptanceWaits = append(acceptanceWaits, item.AcceptanceWaitMS)
+			}
+		}
+		reworkByRun := map[string]int{}
+		waiversByRun := map[string]int{}
+		handoffsByRun := map[string]int{}
+		decisionsByRun := map[string]int{}
 		reworkBreakpoints := 0
 		for _, bp := range breakpoints {
+			resp.Delivery.BreakpointBreakdown[bp.Kind]++
 			switch bp.Kind {
+			case domain.BreakpointReviewWaived:
+				waiversByRun[bp.RunID]++
+			case domain.BreakpointManualHandoff:
+				handoffsByRun[bp.RunID]++
 			case domain.BreakpointRework, domain.BreakpointStaleEvidence, domain.BreakpointGateRetry, domain.BreakpointCheckerFail, domain.BreakpointAcceptanceReject:
 				reworkBreakpoints++
 				if bp.RunID != "" {
-					breakpointCountByRun[bp.RunID]++
+					reworkByRun[bp.RunID]++
 				}
 			}
 		}
@@ -342,6 +382,7 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 		for idx := range decisions {
 			decision := &decisions[idx]
 			resp.Delivery.AcceptanceDecisions++
+			decisionsByRun[decision.RunID]++
 			if decision.Outcome == domain.AcceptanceOutcomeAccepted {
 				resp.Delivery.AcceptedDecisions++
 			} else if decision.Outcome == domain.AcceptanceOutcomeRejected {
@@ -356,6 +397,8 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			item.LastDecisionAt = copyAnalyticsTime(&lastDecision.CreatedAt)
 			item.LastDecisionReason = lastDecision.Reason
 		}
+
+		resp.Summary.HumanInterventions += waiversByRun[""] + handoffsByRun[""] + decisionsByRun[""]
 
 		var latestRun *domain.Run
 		var firstRunAt time.Time
@@ -391,6 +434,7 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			staleAttempts := 0
 			errorNode := ""
 			errorMessage := ""
+			var failureAt time.Time
 			for _, attempt := range attempts {
 				resp.Coverage.AttemptsTotal++
 				attemptUsage := analyticsUsageTotals{}
@@ -403,27 +447,15 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 				if attempt.Stale {
 					staleAttempts++
 				}
-				if errorMessage == "" && (attempt.Status == domain.NodeStatusFailed || strings.TrimSpace(attempt.ErrorMessage) != "") {
-					errorNode = attempt.NodeKey
-					errorMessage = analyticsFailureCode(attempt.ErrorMessage)
-				}
-				if strings.TrimSpace(attempt.ErrorMessage) != "" || attempt.Status == domain.NodeStatusFailed {
-					code := analyticsFailureCode(attempt.ErrorMessage)
-					fa := failureAccs[code]
-					if fa == nil {
-						fa = &analyticsFailureAcc{code: code, nodes: map[string]bool{}}
-						failureAccs[code] = fa
-					}
-					fa.count++
-					if attempt.NodeKey != "" {
-						fa.nodes[attempt.NodeKey] = true
-					}
+				if run.Status == domain.RunStatusFailed && !attempt.Stale && (attempt.Status == domain.NodeStatusFailed || strings.TrimSpace(attempt.ErrorMessage) != "") {
 					at := attempt.StartedAt
 					if attempt.FinishedAt != nil {
 						at = *attempt.FinishedAt
 					}
-					if at.After(fa.latest) {
-						fa.latest = at
+					if !at.Before(failureAt) {
+						failureAt = at
+						errorNode = attempt.NodeKey
+						errorMessage = analyticsFailureCode(attempt.ErrorMessage)
 					}
 				}
 
@@ -460,7 +492,22 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 				}
 			}
 
-			humanInterventions := 0
+			if errorMessage != "" {
+				fa := failureAccs[errorMessage]
+				if fa == nil {
+					fa = &analyticsFailureAcc{code: errorMessage, nodes: map[string]bool{}}
+					failureAccs[errorMessage] = fa
+				}
+				fa.count++
+				if errorNode != "" {
+					fa.nodes[errorNode] = true
+				}
+				if failureAt.After(fa.latest) {
+					fa.latest = failureAt
+				}
+			}
+
+			humanInterventions := decisionsByRun[run.ID]
 			for _, gate := range gates {
 				resp.Coverage.HumanGates++
 				if gate.Status == domain.HumanGateResolved {
@@ -470,7 +517,21 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 
 			toolOK := 0
 			toolFailed := 0
+			var waiverEvents, takeoverEvents, checkpointSignals int
 			for _, ev := range events {
+				if ev.Type == domain.EventTypeSystem {
+					var signal struct{ Event string }
+					if json.Unmarshal([]byte(ev.PayloadJSON), &signal) == nil {
+						switch signal.Event {
+						case "review_waived":
+							waiverEvents++
+						case "human_takeover_started":
+							takeoverEvents++
+						case "plan_checkpoint_signaled":
+							checkpointSignals++
+						}
+					}
+				}
 				if ev.Type != domain.EventTypeToolResult {
 					continue
 				}
@@ -481,6 +542,33 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 					toolOK++
 				}
 			}
+
+			// A waiver can have both a breakpoint and a system event. A takeover
+			// currently emits a system event. Count each action once per run.
+			waivers := max(waiversByRun[run.ID], waiverEvents)
+			if run.IsHumanTakeoverActive() {
+				takeoverEvents = max(1, takeoverEvents)
+			}
+			takeovers := max(handoffsByRun[run.ID], takeoverEvents)
+			if extra := waivers - waiversByRun[run.ID]; extra > 0 {
+				resp.Delivery.BreakpointBreakdown[domain.BreakpointReviewWaived] += extra
+			}
+			if extra := takeovers - handoffsByRun[run.ID]; extra > 0 {
+				resp.Delivery.BreakpointBreakdown[domain.BreakpointManualHandoff] += extra
+			}
+			planNodes, err := s.store.ListStagePlanNodesByRun(ctx, run.ID)
+			if err != nil {
+				return resp, err
+			}
+			// Checkpoint notifications may be live-only. Each persisted checkpoint
+			// pass records a human decision, including signals from previous rounds.
+			passes := 0
+			for _, pn := range planNodes {
+				if pn.Spec.EffectiveKind() == domain.PlanNodeKindCheckpoint {
+					passes += pn.PassCount
+				}
+			}
+			humanInterventions += waivers + takeovers + max(checkpointSignals, passes)
 
 			durationMS := int64(0)
 			if run.CompletedAt != nil && run.CompletedAt.After(run.CreatedAt) {
@@ -515,7 +603,7 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 				CostKnown:           usage.costTicks > 0,
 				AttemptCount:        len(attempts),
 				StaleAttempts:       staleAttempts,
-				ReworkCount:         breakpointCountByRun[run.ID],
+				ReworkCount:         reworkByRun[run.ID],
 				HumanInterventions:  humanInterventions,
 				ToolCallsSucceeded:  toolOK,
 				ToolCallsFailed:     toolFailed,
@@ -566,7 +654,7 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			resp.Summary.ToolCallsSucceeded += toolOK
 			resp.Summary.ToolCallsFailed += toolFailed
 			resp.Summary.HumanInterventions += humanInterventions
-			if len(events) > 0 || len(attempts) > 0 {
+			if len(events) > 0 || len(attempts) > 0 || humanInterventions > 0 {
 				resp.Summary.CoveredRuns++
 				if succeeded {
 					resp.Summary.CoveredSucceededRuns++
@@ -620,6 +708,9 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			}
 		}
 
+		if !taskInWindow {
+			continue // Recent runs on older tasks still contribute to run statistics.
+		}
 		if latestRun != nil {
 			item.LatestRunID = latestRun.ID
 			item.LatestRunStatus = string(latestRun.Status)
@@ -653,6 +744,9 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 	chatModelAccs := map[string]*analyticsBreakdownAcc{}
 	chatDurations := []int64{}
 	for _, session := range sessions {
+		if !cutoff.IsZero() && session.CreatedAt.Before(cutoff) {
+			continue
+		}
 		chatStats.Sessions++
 		if strings.TrimSpace(session.PromotedTaskID) != "" {
 			chatStats.PromotedTasks++
@@ -697,8 +791,9 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 			modelName := strings.TrimSpace(msg.Model)
 			if modelName == "" {
 				for key := range msg.Usage {
-					modelName = key
-					break
+					if name := strings.TrimSpace(key); name != "" && (modelName == "" || name < modelName) {
+						modelName = name
+					}
 				}
 			}
 			if modelName == "" {
@@ -856,16 +951,27 @@ func (s *Server) buildAnalytics(ctx context.Context, projectID, grain string) (d
 		if item.Accepted {
 			delivery.AcceptedTasks++
 		}
-		if item.ReadyForAcceptAt != nil || item.Status == string(domain.TaskStatusAccept) {
-			delivery.ReadyForAcceptTasks++
-		}
 		if item.Status == string(domain.TaskStatusRejected) || item.LastDecisionOutcome == string(domain.AcceptanceOutcomeRejected) {
 			delivery.RejectedTasks++
 		}
 		if analyticsIsActiveTask(domain.TaskStatus(item.Status)) {
 			delivery.ActiveTasks++
+			if item.ReadyForAcceptAt != nil || item.Status == string(domain.TaskStatusAccept) {
+				delivery.ReadyForAcceptTasks++
+			}
 		}
 	}
+	delivery.WaiverCount = delivery.BreakpointBreakdown[domain.BreakpointReviewWaived]
+	delivery.TakeoverCount = delivery.BreakpointBreakdown[domain.BreakpointManualHandoff]
+	for _, count := range delivery.BreakpointBreakdown {
+		delivery.BreakpointCount += count
+	}
+	delivery.AvgTimeToReadyForAcceptMS = averageInt64(readyDurations)
+	delivery.P50TimeToReadyForAcceptMS = percentileInt64(readyDurations, 0.50)
+	delivery.P95TimeToReadyForAcceptMS = percentileInt64(readyDurations, 0.95)
+	delivery.AvgAcceptanceWaitMS = averageInt64(acceptanceWaits)
+	delivery.P50AcceptanceWaitMS = percentileInt64(acceptanceWaits, 0.50)
+	delivery.P95AcceptanceWaitMS = percentileInt64(acceptanceWaits, 0.95)
 	delivery.AverageEndToEndMS = averageInt64(endToEndDurations)
 	delivery.P50EndToEndMS = percentileInt64(endToEndDurations, 0.50)
 	delivery.P95EndToEndMS = percentileInt64(endToEndDurations, 0.95)

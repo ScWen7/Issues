@@ -7,15 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -24,12 +22,15 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 	"github.com/ScWen7/AgentPlatform/internal/knowledge"
 	"github.com/ScWen7/AgentPlatform/internal/repo"
+	"github.com/ScWen7/AgentPlatform/internal/runner"
+	"github.com/ScWen7/AgentPlatform/internal/runtime"
 	"github.com/ScWen7/AgentPlatform/internal/workflow"
 )
 
 const contextTokenTTL = 8 * time.Hour
 
 type contextTokenScope struct {
+	UserID    string
 	RunID     string
 	TaskID    string
 	ProjectID string
@@ -46,12 +47,15 @@ func newContextTokenStore() *contextTokenStore {
 	return &contextTokenStore{tokens: make(map[string]contextTokenScope)}
 }
 
-func (c *contextTokenStore) Mint(run domain.Run) (string, contextTokenScope) {
+func (c *contextTokenStore) Mint(run domain.Run, userID string) (string, contextTokenScope, error) {
 	var raw [32]byte
-	_, _ = rand.Read(raw[:])
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", contextTokenScope{}, err
+	}
 	tok := "apctx_" + hex.EncodeToString(raw[:])
 	now := time.Now().UTC()
 	sc := contextTokenScope{
+		UserID:    userID,
 		RunID:     run.ID,
 		TaskID:    run.TaskID,
 		ProjectID: run.ProjectID,
@@ -64,9 +68,9 @@ func (c *contextTokenStore) Mint(run domain.Run) (string, contextTokenScope) {
 			delete(c.tokens, k)
 		}
 	}
-	c.tokens[tok] = sc
+	c.tokens[domain.RunnerTokenDigest(tok)] = sc
 	c.mu.Unlock()
-	return tok, sc
+	return tok, sc, nil
 }
 
 func (c *contextTokenStore) Validate(tok string) (contextTokenScope, bool) {
@@ -75,15 +79,16 @@ func (c *contextTokenStore) Validate(tok string) (contextTokenScope, bool) {
 		return contextTokenScope{}, false
 	}
 	now := time.Now().UTC()
+	digest := domain.RunnerTokenDigest(tok)
 	c.mu.RLock()
-	sc, ok := c.tokens[tok]
+	sc, ok := c.tokens[digest]
 	c.mu.RUnlock()
 	if !ok {
 		return contextTokenScope{}, false
 	}
 	if now.After(sc.ExpiresAt) {
 		c.mu.Lock()
-		delete(c.tokens, tok)
+		delete(c.tokens, digest)
 		c.mu.Unlock()
 		return contextTokenScope{}, false
 	}
@@ -132,65 +137,78 @@ func isLoopbackRequest(r *http.Request) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	host = strings.Trim(host, "[]")
+	return isLoopbackHost(strings.Trim(host, "[]"))
+}
+
+func isLoopbackHost(host string) bool {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return addr.IsLoopback()
+		return addr.Unmap().IsLoopback()
 	}
 	return strings.EqualFold(host, "localhost")
 }
 
-// isSameOriginOrNonBrowser rejects cross-origin browser requests while allowing same-origin UI
-// requests and non-browser loopback CLI callers (which send no Origin header).
 func isSameOriginOrNonBrowser(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
+	return matchesOrigin(r, nil, true)
+}
+
+func (s *Server) allowOrigin(r *http.Request) bool {
+	hasUsers, err := s.hasUsers(r.Context())
+	return matchesOrigin(r, s.publicBaseURL, err == nil && !hasUsers)
+}
+
+func matchesOrigin(r *http.Request, publicURL *url.URL, allowLoopbackPorts bool) bool {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if len(origins) != 1 {
 		return false
 	}
-	reqHost := strings.TrimSpace(r.Host)
-	if reqHost == "" {
+	u, err := url.Parse(origins[0])
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 		return false
 	}
-	if strings.EqualFold(u.Host, reqHost) {
-		return true
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
 	}
-	// Allow Vite dev proxy loopback origins (localhost <-> 127.0.0.1) only when Origin is also loopback.
-	oh := u.Hostname()
-	if addr, err := netip.ParseAddr(oh); err == nil && addr.IsLoopback() {
-		return true
+	target := &url.URL{Scheme: scheme, Host: r.Host}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
 	}
-	return strings.EqualFold(oh, "localhost")
+	same := func(target *url.URL) bool {
+		return target != nil && u.Scheme == target.Scheme && strings.EqualFold(u.Hostname(), target.Hostname()) && port(u) == port(target)
+	}
+	return same(target) || same(publicURL) || (allowLoopbackPorts && isLoopbackRequest(r) && isLoopbackHost(target.Hostname()) && isLoopbackHost(u.Hostname()))
 }
 
 // openWorkspaceCmdFn is swappable in tests so unit tests never launch real GUI apps.
-var openWorkspaceCmdFn = execOpenWorkspaceTool
+var openWorkspaceCmdFn = runtime.OpenWorkspaceInTool
 
 func (s *Server) handleTakeoverRun(w http.ResponseWriter, r *http.Request) {
 	var in workflow.TakeoverRunInput
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
+	if !readOptionalJSON(w, r, &in) {
+		return
 	}
 	in.RunID = r.PathValue("id")
-	if u := currentUserFromContext(r.Context()); u != nil && in.TakenOverBy == "" {
-		in.TakenOverBy = u.Label()
-	}
+	in.TakenOverBy = auditActorLabel(r, in.TakenOverBy)
 	res, err := s.engine.TakeoverRun(r.Context(), in)
 	if errors.Is(err, repo.ErrNotFound) {
 		writeErr(w, http.StatusNotFound, err)
 		return
 	}
-	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) {
+	if errors.Is(err, workflow.ErrRunBusy) || errors.Is(err, workflow.ErrWorkspaceBusy) || errors.Is(err, workflow.ErrInvalidAdvance) || errors.Is(err, workflow.ErrHumanTakeoverActive) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeMutationErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -202,13 +220,15 @@ func (s *Server) handleHandbackRun(w http.ResponseWriter, r *http.Request) {
 		Mode        string `json:"mode"`
 		Note        string `json:"note"`
 		PlanNodeKey string `json:"planNodeKey"`
+		ModelAlias  string `json:"modelAlias"`
 		Async       *bool  `json:"async"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+	if !readOptionalJSON(w, r, &body) {
+		return
 	}
 	in := workflow.HandbackRunInput{
 		RunID:       runID,
+		ModelAlias:  strings.TrimSpace(body.ModelAlias),
 		Mode:        workflow.HandbackMode(strings.TrimSpace(body.Mode)),
 		Note:        body.Note,
 		PlanNodeKey: strings.TrimSpace(body.PlanNodeKey),
@@ -260,6 +280,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 		Instruction string `json:"instruction"`
 		PlanNodeKey string `json:"planNodeKey"`
 		StepKey     string `json:"stepKey"`
+		ModelAlias  string `json:"modelAlias"`
 		Async       *bool  `json:"async"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -268,6 +289,7 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 	}
 	in := workflow.SteerRunInput{
 		RunID:       runID,
+		ModelAlias:  strings.TrimSpace(body.ModelAlias),
 		Instruction: body.Instruction,
 		PlanNodeKey: strings.TrimSpace(body.PlanNodeKey),
 		StepKey:     strings.TrimSpace(body.StepKey),
@@ -310,11 +332,17 @@ func (s *Server) handleSteerRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
+	hasUsers, err := s.hasUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	loopback := isLoopbackRequest(r)
+	if !loopback && !hasUsers {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("仅允许本机 loopback 访问触发打开本地工作区"))
 		return
 	}
-	if !isSameOriginOrNonBrowser(r) {
+	if !s.allowOrigin(r) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("拒绝跨源打开本地工作区请求"))
 		return
 	}
@@ -323,8 +351,8 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 		Tool    string `json:"tool"`
 		RepoKey string `json:"repoKey"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+	if !readOptionalJSON(w, r, &body) {
+		return
 	}
 	tool := strings.ToLower(strings.TrimSpace(body.Tool))
 	if tool == "" {
@@ -347,6 +375,13 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if run.RunnerID == "" && !loopback {
+		writeErr(w, http.StatusForbidden, fmt.Errorf("请接入在线 Runner 后打开工作区，或复制路径手动打开"))
+		return
+	}
+	if run.RunnerID != "" && !s.authorizeRemoteOpen(w, r, run.RunnerID) {
+		return
+	}
 	targetDir := ""
 	repoKey := strings.TrimSpace(body.RepoKey)
 	if repoKey != "" {
@@ -371,6 +406,19 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("当前 Run 尚未分配本地工作区目录"))
 		return
 	}
+	if run.RunnerID != "" {
+		err := runner.NewRemoteWorkspace(s.runnerHub, run.RunnerID).Open(r.Context(), tool, targetDir)
+		if errors.Is(err, runner.ErrRunnerOffline) || errors.Is(err, runner.ErrRunnerLost) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": runnerOfflineOpen})
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"opened": true, "tool": tool, "path": targetDir})
+		return
+	}
 	cleanDir, err := filepath.Abs(targetDir)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("解析工作区路径失败: %w", err))
@@ -382,7 +430,7 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := openWorkspaceCmdFn(tool, cleanDir); err != nil {
+	if err := openWorkspaceCmdFn(r.Context(), tool, cleanDir); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -393,62 +441,72 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func execOpenWorkspaceTool(tool, dir string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		switch tool {
-		case "finder":
-			cmd = exec.Command("open", dir)
-		case "vscode":
-			if _, err := exec.LookPath("code"); err == nil {
-				cmd = exec.Command("code", dir)
-			} else {
-				cmd = exec.Command("open", "-a", "Visual Studio Code", dir)
+const runnerOfflineOpen = "执行机离线，请在执行机上线后打开目录"
+
+func (s *Server) authorizeRemoteOpen(w http.ResponseWriter, r *http.Request, runnerID string) bool {
+	if s.runnerHub != nil {
+		actorID := currentUserID(r.Context())
+		if actorID == "" {
+			if !isLoopbackRequest(r) {
+				writeErr(w, http.StatusForbidden, errors.New("仅执行机本人可远程打开目录，请复制路径在本地打开"))
+				return false
 			}
-		case "cursor":
-			if _, err := exec.LookPath("cursor"); err == nil {
-				cmd = exec.Command("cursor", dir)
-			} else {
-				cmd = exec.Command("open", "-a", "Cursor", dir)
-			}
-		case "terminal":
-			cmd = exec.Command("open", "-a", "Terminal", dir)
+			actorID = "local-operator"
 		}
-	case "linux":
-		switch tool {
-		case "finder":
-			cmd = exec.Command("xdg-open", dir)
-		case "vscode":
-			cmd = exec.Command("code", dir)
-		case "cursor":
-			cmd = exec.Command("cursor", dir)
-		case "terminal":
-			if _, err := exec.LookPath("x-terminal-emulator"); err == nil {
-				cmd = exec.Command("x-terminal-emulator", "--working-directory", dir)
-			} else {
-				cmd = exec.Command("xdg-open", dir)
+		for _, online := range s.runnerHub.ListOnlineRunners() {
+			if online.RunnerID != runnerID {
+				continue
 			}
+			if actorID == online.MemberID {
+				return true
+			}
+			writeErr(w, http.StatusForbidden, errors.New("仅执行机本人可远程打开目录，请复制路径在本地打开"))
+			return false
 		}
-	default:
-		return fmt.Errorf("当前操作系统 %s 暂不支持自动唤起本地工具，请复制路径手动打开", runtime.GOOS)
 	}
-	if cmd == nil {
-		return fmt.Errorf("未能构造本地打开命令")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": runnerOfflineOpen})
+	return false
+}
+
+var commandHost = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`)
+
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+func (s *Server) clientBaseURL(r *http.Request) (string, error) {
+	if s.publicBaseURL != nil {
+		return s.publicBaseURL.String(), nil
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("唤起 %s 失败: %w", tool, err)
+	if !isLoopbackRequest(r) {
+		return "", errors.New("请先配置成员可访问的 public URL")
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	if r.Host == "" {
+		return "http://127.0.0.1:8080", nil
+	}
+	if !commandHost.MatchString(r.Host) {
+		return "", errors.New("无效的 Host")
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	u := &url.URL{Scheme: scheme, Host: r.Host}
+	if hasUsers, _ := s.hasUsers(r.Context()); hasUsers && !isLoopbackHost(u.Hostname()) {
+		return "", errors.New("请先配置成员可访问的 public URL")
+	}
+	return u.String(), nil
 }
 
 func (s *Server) handleMintContextToken(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
+	hasUsers, err := s.hasUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !hasUsers && !isLoopbackRequest(r) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("仅允许本机 loopback 客户端签发只读上下文 MCP 凭证"))
 		return
 	}
-	if !isSameOriginOrNonBrowser(r) {
+	if !s.allowOrigin(r) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("拒绝跨源签发上下文 MCP 凭证"))
 		return
 	}
@@ -463,18 +521,21 @@ func (s *Server) handleMintContextToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	tok, scope := s.contextTokens.Mint(run)
-	binPath, _ := os.Executable()
-	if strings.TrimSpace(binPath) == "" {
-		binPath = "agentplatform"
+	apiBaseURL, err := s.clientBaseURL(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	apiBaseURL := "http://127.0.0.1:8090"
-	if h := strings.TrimSpace(r.Host); h != "" {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
+	tok, scope, err := s.contextTokens.Mint(run, currentUserID(r.Context()))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	binPath := "agentplatform"
+	if isLoopbackRequest(r) && (s.publicBaseURL == nil || isLoopbackHost(s.publicBaseURL.Hostname())) {
+		if executable, err := os.Executable(); err == nil && executable != "" {
+			binPath = executable
 		}
-		apiBaseURL = scheme + "://" + h
 	}
 	mcpArgs := []string{"context-mcp", "--api", apiBaseURL, "--token", tok}
 	mcpSnippet := map[string]any{
@@ -486,8 +547,9 @@ func (s *Server) handleMintContextToken(w http.ResponseWriter, r *http.Request) 
 		},
 	}
 	snippetBytes, _ := json.MarshalIndent(mcpSnippet, "", "  ")
-	claudeCmd := fmt.Sprintf("claude mcp add agentplatform-context -- %s context-mcp --api %s --token %s", binPath, apiBaseURL, tok)
+	claudeCmd := fmt.Sprintf("claude mcp add agentplatform-context -- %s context-mcp --api %s --token %s", shellQuote(binPath), shellQuote(apiBaseURL), tok)
 
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"runId":         run.ID,
 		"taskId":        run.TaskID,
@@ -504,7 +566,12 @@ func (s *Server) handleMintContextToken(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleContextMCPTool(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRequest(r) {
+	hasUsers, err := s.hasUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !hasUsers && !isLoopbackRequest(r) {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("只读上下文 MCP 仅允许本机 loopback 连接"))
 		return
 	}
@@ -518,6 +585,17 @@ func (s *Server) handleContextMCPTool(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeErr(w, http.StatusUnauthorized, fmt.Errorf("上下文 MCP Token 无效或已过期/撤销"))
 		return
+	}
+	if scope.UserID != "" {
+		u, err := s.store.GetUser(r.Context(), scope.UserID)
+		if errors.Is(err, repo.ErrNotFound) || (err == nil && u.Disabled) {
+			writeErr(w, http.StatusUnauthorized, fmt.Errorf("上下文 MCP 签发账号已失效或禁用"))
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err)
+			return
+		}
 	}
 
 	var req struct {
@@ -534,7 +612,7 @@ func (s *Server) handleContextMCPTool(w http.ResponseWriter, r *http.Request) {
 
 	text, err := s.dispatchReadOnlyContextTool(r.Context(), scope, strings.TrimSpace(req.Tool), req.Args)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeMutationErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"text": text})
@@ -715,6 +793,12 @@ func (s *Server) dispatchReadOnlyContextTool(ctx context.Context, scope contextT
 		if err != nil {
 			return "", err
 		}
+		if err := recordKnowledgeAccess(ctx, s.store, domain.KnowledgeAccessLog{
+			Actor: "context-mcp", ProjectID: scope.ProjectID, TaskID: scope.TaskID, RunID: scope.RunID,
+			Action: "search", Query: query, HitCount: len(items),
+		}); err != nil {
+			return "", err
+		}
 		if len(items) == 0 {
 			return "未找到匹配的生效知识条目。", nil
 		}
@@ -742,6 +826,12 @@ func (s *Server) dispatchReadOnlyContextTool(ctx context.Context, scope contextT
 			return "", fmt.Errorf("知识条目 %q 不存在或当前项目无权访问", id)
 		}
 		if err != nil {
+			return "", err
+		}
+		if err := recordKnowledgeAccess(ctx, s.store, domain.KnowledgeAccessLog{
+			Actor: "context-mcp", ProjectID: scope.ProjectID, TaskID: scope.TaskID, RunID: scope.RunID,
+			Action: "read", KnowledgeItemID: item.ID, KnowledgeVersion: item.Version,
+		}); err != nil {
 			return "", err
 		}
 		var b strings.Builder
