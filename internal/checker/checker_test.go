@@ -1,10 +1,11 @@
 package checker_test
 
 import (
-	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,143 +13,101 @@ import (
 	"github.com/ScWen7/AgentPlatform/internal/domain"
 )
 
-func TestReportHubIncrementalDiffRedlines(t *testing.T) {
-	profile := checker.ReportHubDefaultProfile("proj-reporthub")
-
-	// Simulate unified diff containing:
-	// - untouched context line with RuntimeException (MUST NOT be flagged)
-	// - added line violating R1 (Service throws RuntimeException) -> BLOCK
-	// - added line violating R8 (Mapper XML uses ${}) -> BLOCK
-	// - added line violating R9 (hardcoded app-secret) -> BLOCK
-	// - added line matching R4 (.sql ALTER TABLE) -> MANUAL_CONFIRM
-	// - added line matching R7 (Controller @PostMapping) -> MANUAL_CONFIRM
-	sampleDiff := `diff --git a/src/main/java/com/rh/OrderServiceImpl.java b/src/main/java/com/rh/OrderServiceImpl.java
---- a/src/main/java/com/rh/OrderServiceImpl.java
-+++ b/src/main/java/com/rh/OrderServiceImpl.java
-@@ -10,3 +10,4 @@ public class OrderServiceImpl {
--    throw new RuntimeException("old removed line");
-     throw new RuntimeException("untouched legacy context line");
-+    throw new RuntimeException("newly added violation");
- }
-diff --git a/src/main/resources/mapper/OrderMapper.xml b/src/main/resources/mapper/OrderMapper.xml
---- a/src/main/resources/mapper/OrderMapper.xml
-+++ b/src/main/resources/mapper/OrderMapper.xml
-@@ -20,1 +20,2 @@
-+    ORDER BY ${sortColumn}
-diff --git a/src/main/resources/application.yml b/src/main/resources/application.yml
---- a/src/main/resources/application.yml
-+++ b/src/main/resources/application.yml
-@@ -5,1 +5,2 @@
-+app-secret: superSecretValue12345
-diff --git a/db/migration/V2__add_col.sql b/db/migration/V2__add_col.sql
---- a/db/migration/V2__add_col.sql
-+++ b/db/migration/V2__add_col.sql
-@@ -1,0 +1,1 @@
-+ALTER TABLE orders ADD COLUMN trace_id VARCHAR(64);
-diff --git a/src/main/java/com/rh/OrderController.java b/src/main/java/com/rh/OrderController.java
---- a/src/main/java/com/rh/OrderController.java
-+++ b/src/main/java/com/rh/OrderController.java
-@@ -30,1 +30,2 @@
-+    @PostMapping("/api/orders/export")
-`
-
-	findings, manualItems, err := checker.EvaluateUnifiedDiff(sampleDiff, profile.DiffRules)
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.com"}, args...)...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("evaluate diff: %v", err)
+		t.Fatalf("git %v: %s %v", args, out, err)
 	}
+	return strings.TrimSpace(string(out))
+}
 
-	gotRules := make(map[string]domain.DiffRuleSeverity)
-	for _, f := range findings {
-		gotRules[f.RuleID] = f.Severity
-	}
-
-	for _, wantBlock := range []string{"R1", "R8", "R9"} {
-		if gotRules[wantBlock] != domain.DiffSeverityBlock {
-			t.Fatalf("expected rule %s to trigger block, got findings=%+v", wantBlock, findings)
-		}
-	}
-	// Ensure R1 only triggered ONCE (on added line, not on legacy context or removed line).
-	r1Count := 0
-	for _, f := range findings {
-		if f.RuleID == "R1" {
-			r1Count++
-		}
-	}
-	if r1Count != 1 {
-		t.Fatalf("expected R1 to trigger exactly once on added line, got %d", r1Count)
-	}
-
-	if len(manualItems) != 2 {
-		t.Fatalf("expected 2 manual confirm items (R4 & R7), got %d: %+v", len(manualItems), manualItems)
+func writeFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestRunProfileFailClosedOnDiffError(t *testing.T) {
-	ctx := context.Background()
-	profile := checker.ReportHubDefaultProfile("p1")
-	profile.BaseRef = "nonexistent-ref-xyz"
-
-	report, err := checker.RunProfile(ctx, t.TempDir(), profile)
-	if err != nil {
-		t.Fatalf("RunProfile returned unexpected error: %v", err)
-	}
-	if report.Passed || report.DiffScanned || report.DiffError == "" || len(report.SkippedChecks) == 0 {
-		t.Fatalf("expected fail-closed report on diff error, got %+v", report)
-	}
-}
-
-func TestRunProfileMultiCommitRangeCatchesEarlierCommitRedline(t *testing.T) {
-	ctx := context.Background()
+func TestRunUsesResolvedBaseAndCollectDiffCapturesSameSnapshot(t *testing.T) {
 	dir := t.TempDir()
-
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
+	git(t, dir, "init", "-b", "main")
+	git(t, dir, "commit", "--allow-empty", "-m", "base")
+	base := git(t, dir, "rev-parse", "HEAD")
+	git(t, dir, "checkout", "-b", "feature")
+	for _, name := range []string{"first", "second"} {
+		writeFile(t, dir, name, name)
+		git(t, dir, "add", name)
+		git(t, dir, "commit", "-m", name)
+	}
+	writeFile(t, dir, "变更 文件", "untracked")
+	t.Setenv("AGENTPLATFORM_BASE_COMMIT", "inherited-wrong-base")
+	spec := checker.Spec{ID: "step:build", Name: "构建", Commands: []domain.CheckerCommand{
+		{Name: "base", Command: "echo \"$AGENTPLATFORM_BASE_COMMIT\"", Required: true},
+		{Name: "optional", Command: "exit 7"},
+	}}
+	report, diff, err := checker.Run(t.Context(), dir, spec, "", 2)
+	if err != nil || !report.Passed || report.ProfileID != spec.ID || report.Name != spec.Name || report.FixRound != 2 ||
+		report.BaseCommit != base || len(report.CommandResults) != 2 || strings.TrimSpace(report.CommandResults[0].Stdout) != base ||
+		report.CommandResults[1].ExitCode != 7 {
+		t.Fatalf("commands: %+v %v", report, err)
+	}
+	snapshot, patch, err := checker.CollectDiff(t.Context(), dir, "main")
+	if err != nil || !snapshot.Passed || !snapshot.DiffScanned || snapshot.HeadCommit != report.HeadCommit ||
+		snapshot.BaseCommit != base || len(snapshot.CommandResults)+len(snapshot.SkippedChecks) != 0 ||
+		!slices.Equal(snapshot.ChangedFiles, []string{"first", "second", "变更 文件"}) || patch != diff || !strings.Contains(patch, "+untracked") {
+		t.Fatalf("snapshot: %+v %v", snapshot, err)
 	}
 
-	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "OrderServiceImpl.java"), []byte("class OrderServiceImpl {}\n"), 0o600); err != nil {
-		t.Fatal(err)
+	writeFile(t, dir, "变更 文件", "updated")
+	spec.Commands = []domain.CheckerCommand{{Command: "git show \"$AGENTPLATFORM_BASE_COMMIT:变更 文件\"", Required: true}}
+	report, diff, err = checker.Run(t.Context(), dir, spec, snapshot.HeadCommit, 0)
+	if err != nil || !report.Passed || report.BaseCommit != snapshot.HeadCommit || len(report.CommandResults) != 1 ||
+		report.CommandResults[0].Stdout != "untracked" || !strings.Contains(diff, "+updated") {
+		t.Fatalf("dirty baseline: %+v %v", report, err)
 	}
-	runGit("add", ".")
-	runGit("commit", "-m", "init")
+}
 
-	runGit("checkout", "-b", "feat/multi-commit")
-	// Commit 1 introduces R1 violation.
-	if err := os.WriteFile(filepath.Join(dir, "OrderServiceImpl.java"), []byte("class OrderServiceImpl {\n  void f(){ throw new RuntimeException(\"bad\"); }\n}\n"), 0o600); err != nil {
-		t.Fatal(err)
+func TestRunOutsideGitAndRequiredExit(t *testing.T) {
+	dir := t.TempDir()
+	spec := checker.Spec{Commands: []domain.CheckerCommand{{Command: "exit 3", Required: true}}}
+	report, _, err := checker.Run(t.Context(), dir, spec, "", 0)
+	if err != nil || report.Passed || report.DiffError != "" || report.DiffScanned || len(report.CommandResults) != 1 || report.CommandResults[0].ExitCode != 3 {
+		t.Fatalf("required command: %+v, %v", report, err)
 	}
-	runGit("add", ".")
-	runGit("commit", "-m", "commit 1 with R1 violation")
-
-	// Commit 2 touches an unrelated file (HEAD~1 alone would MISS commit 1!).
-	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("notes\n"), 0o600); err != nil {
-		t.Fatal(err)
+	spec.Commands[0].Command = "true"
+	report, _, err = checker.Run(t.Context(), dir, spec, "HEAD", 0)
+	if err != nil || report.Passed || report.DiffScanned || report.DiffError == "" {
+		t.Fatalf("explicit base needs a Git diff: %+v, %v", report, err)
 	}
-	runGit("add", ".")
-	runGit("commit", "-m", "commit 2 unrelated doc")
+}
 
-	profile := checker.ReportHubDefaultProfile("p1")
-	report, err := checker.RunProfile(ctx, dir, profile)
+func TestCollectDiffBoundsPatchAndKeepsFileList(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init")
+	git(t, dir, "commit", "--allow-empty", "-m", "base")
+	writeFile(t, dir, "large", strings.Repeat("a", 1<<20))
+	writeFile(t, dir, "small", "small")
+	report, diff, err := checker.CollectDiff(t.Context(), dir, "")
+	if err != nil || !report.Passed || !slices.Equal(report.ChangedFiles, []string{"large", "small"}) ||
+		len(diff) > (512<<10)+100 || !strings.Contains(diff, "已截断") {
+		t.Fatalf("bounded diff: %+v %d bytes, %v", report, len(diff), err)
+	}
+}
+
+func TestHistoricalReportMarkdown(t *testing.T) {
+	var report domain.CheckerReport
+	err := json.Unmarshal([]byte(`{"profileId":"legacy","passed":false,"diffFindings":[{"ruleId":"old-rule","file":"a.go","line":42}],"manualConfirmItems":["核对迁移"]}`), &report)
 	if err != nil {
-		t.Fatalf("RunProfile failed: %v", err)
-	}
-	if !report.DiffScanned || report.Passed {
-		t.Fatalf("expected multi-commit auto merge-base scan to block on commit 1 R1 violation, got %+v", report)
+		t.Fatal(err)
 	}
 	md := checker.FormatReceiptMarkdown(report)
-	if !strings.Contains(md, "R1") || !strings.Contains(md, "未通过") {
-		t.Fatalf("expected receipt markdown to include R1 blocker, got:\n%s", md)
+	for _, want := range []string{"legacy", "old-rule", "a.go:42", "核对迁移"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("missing %q in receipt: %s", want, md)
+		}
 	}
 }
 
@@ -195,5 +154,24 @@ func TestExtractFailureExcerptPrioritizesMavenErrorOverSpringNoise(t *testing.T)
 	}
 	if strings.Contains(excerpt, "Mockito is currently self-attaching") || strings.Contains(excerpt, "re-run Maven with the -e switch") {
 		t.Fatalf("expected JVM/Maven footer noise stripped, got:\n%s", excerpt)
+	}
+}
+
+func TestCheckerChildEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "commit", "--allow-empty", "-qm", "base")
+	base := git(t, dir, "rev-parse", "HEAD")
+	command := `test "$AGENTPLATFORM_BASE_COMMIT" = "` + base + `" && test "$BUILD_MARKER" = preserved`
+	t.Setenv("BUILD_MARKER", "preserved")
+	for _, key := range []string{"AGENTPLATFORM_RUNNER_TOKEN", "AGENTPLATFORM_DATABASE_URL", "AGENTPLATFORM_LLM_API_KEY",
+		"AGENTPLATFORM_COPILOT_TOKEN", "AGENTPLATFORM_CONTEXT_TOKEN", "MULTICA_INSTALL_TOKEN", "MULTICA_SIGNING_SECRET"} {
+		t.Setenv(key, "fixture")
+		command += ` && test -z "${` + key + `+x}"`
+	}
+	spec := checker.Spec{Commands: []domain.CheckerCommand{{Required: true, Command: command}}}
+	report, _, err := checker.Run(t.Context(), dir, spec, base, 0)
+	if err != nil || !report.Passed {
+		t.Fatalf("child environment check failed: %v", err)
 	}
 }
