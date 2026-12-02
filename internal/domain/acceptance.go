@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -123,9 +124,33 @@ type DeliveryReceipt struct {
 	CreatedAt          time.Time              `json:"createdAt"`
 }
 
+// SameSnapshotContent compares the tested Git trees. Bare legacy references
+// require exact equality until a workspace can resolve their tree.
+func SameSnapshotContent(a, b string) bool {
+	if a == b {
+		return true
+	}
+	_, aTree, _ := strings.Cut(a, ":")
+	_, bTree, _ := strings.Cut(b, ":")
+	return aTree != "" && aTree == bTree
+}
+
+func (r DeliveryReceipt) CommitChecks() []CommitCheck {
+	var report struct {
+		CommitChecks []CommitCheck `json:"commitChecks"`
+	}
+	_ = json.Unmarshal([]byte(r.CheckerResultsJSON), &report)
+	return report.CommitChecks
+}
+
 // EvaluateRepoSnapshotsStale compares all repository snapshots recorded in the receipt against live
 // repository snapshots and reports any primary or secondary repository drift.
 func (r DeliveryReceipt) EvaluateRepoSnapshotsStale(current map[string]string) (bool, string) {
+	for _, check := range r.CommitChecks() {
+		if check.RepoKey != "" && !check.Matches(current[check.RepoKey]) {
+			return true, check.DriftReason()
+		}
+	}
 	if len(r.RepoSnapshots) == 0 {
 		return false, ""
 	}
@@ -150,7 +175,7 @@ func (r DeliveryReceipt) EvaluateRepoSnapshotsStale(current map[string]string) (
 		if !ok || live == "" {
 			return true, fmt.Sprintf("仓库 %s 当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收", repoKey)
 		}
-		if live == recorded {
+		if SameSnapshotContent(live, recorded) {
 			continue
 		}
 		return true, fmt.Sprintf("仓库 %s 检测到代码变更（回执快照 %s，当前 %s），请重跑验证或刷新证据后再验收",
@@ -171,7 +196,12 @@ func (r DeliveryReceipt) EvaluateStale(currentAgreementVersion int, currentHeadC
 	if currentAgreementVersion > 0 && r.AgreementVersion < currentAgreementVersion {
 		return true, fmt.Sprintf("回执基于旧口径 v%d（当前 v%d），请补齐最新口径证据后再验收", r.AgreementVersion, currentAgreementVersion)
 	}
-	if currentHeadCommit != "" && r.HeadCommit != "" && r.HeadCommit != currentHeadCommit {
+	for _, check := range r.CommitChecks() {
+		if check.RepoKey == "" && !check.Matches(currentHeadCommit) {
+			return true, check.DriftReason()
+		}
+	}
+	if currentHeadCommit != "" && r.HeadCommit != "" && !SameSnapshotContent(r.HeadCommit, currentHeadCommit) {
 		return true, fmt.Sprintf("回执基于旧代码快照 %s（当前 %s），检测到代码变更，请重跑审查补齐证据后再验收",
 			formatCommitSnapshotShort(r.HeadCommit), formatCommitSnapshotShort(currentHeadCommit))
 	}

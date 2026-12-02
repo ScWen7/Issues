@@ -319,6 +319,7 @@ export type StepKind = 'agent' | 'check' | 'review'
 export type StepOnFail = 'block'
 
 export interface StepSpec {
+  bindToCommit?: boolean
   key: string
   name: string
   kind: StepKind

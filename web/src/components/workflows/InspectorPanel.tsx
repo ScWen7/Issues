@@ -498,6 +498,11 @@ export function InspectorPanel({
 
               {activeDraftStep.kind === 'check' ? (
                 <div className="sop-check-editor">
+                  <label className="field-label">
+                    <input type="checkbox" checked={!!activeDraftStep.bindToCommit}
+                      onChange={(e) => onUpdateStep(activeDraftStep._uid, { bindToCommit: e.target.checked })} />
+                    提交号变化时重新检查（适用于将提交号写入产物的构建）
+                  </label>
                   <div className="field-label-row">
                     <label className="field-label" style={{ margin: 0 }}>
                       工作区检查命令

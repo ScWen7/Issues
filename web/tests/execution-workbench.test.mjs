@@ -436,3 +436,11 @@ test('StepDetailCard respects compactHeader while keeping standalone default unc
   assert.match(defaultHtml, /5\.0s/)
   assert.doesNotMatch(defaultHtml, /class="step-compact-bar"/)
 })
+
+test('check step keeps its commit binding when saved and clears it on conversion to an agent', () => {
+  const spec = { key: 'build', name: '版本构建', kind: 'check', commands: ['make build'], bindToCommit: true }
+  const [draft] = workflows.toDraftSteps([spec])
+  assert.deepEqual(workflows.sanitizeStepsForSave([draft]), [spec])
+  const agent = workflows.convertStepKind(draft, 'agent', 'implement')
+  assert.equal(workflows.sanitizeStepsForSave([agent])[0].bindToCommit, undefined)
+})

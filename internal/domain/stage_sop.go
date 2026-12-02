@@ -401,6 +401,7 @@ const (
 
 // StepSpec defines one ordered step inside a Layer-2 StageSOP.
 type StepSpec struct {
+	BindToCommit   bool       `json:"bindToCommit,omitempty"`
 	TimeoutMinutes int        `json:"timeoutMinutes,omitempty"`
 	Key            string     `json:"key"`
 	Name           string     `json:"name"`

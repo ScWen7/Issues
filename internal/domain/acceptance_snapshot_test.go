@@ -24,3 +24,18 @@ func TestRepoSnapshotsFailClosed(t *testing.T) {
 		t.Fatalf("legacy empty snapshot: %s", reason)
 	}
 }
+
+func TestReceiptBindsOnlyConfiguredRepositoryToCommit(t *testing.T) {
+	receipt := DeliveryReceipt{
+		RepoSnapshots:      map[string]string{"web": "old:ui", "api": "old:backend"},
+		CheckerResultsJSON: `{"commitChecks":[{"step":"version build","repoKey":"api","commit":"old"}]}`,
+	}
+	live := map[string]string{"web": "new:ui", "api": "old:backend"}
+	if stale, reason := receipt.EvaluateRepoSnapshotsStale(live); stale {
+		t.Fatal(reason)
+	}
+	live["api"] = "new:backend"
+	if stale, reason := receipt.EvaluateRepoSnapshotsStale(live); !stale || !strings.Contains(reason, "version build") {
+		t.Fatal(reason)
+	}
+}

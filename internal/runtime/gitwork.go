@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -114,10 +115,7 @@ func SnapshotWorkspace(ctx context.Context, dir string) (WorkspaceSnapshot, erro
 	treeOID := strings.TrimSpace(treeOut)
 
 	dirty := treeOID != headTree
-	token := headCommit
-	if dirty && treeOID != "" {
-		token = headCommit + ":" + treeOID
-	}
+	token := headCommit + ":" + treeOID
 
 	return WorkspaceSnapshot{
 		IsGitRepo:  true,
@@ -128,6 +126,29 @@ func SnapshotWorkspace(ctx context.Context, dir string) (WorkspaceSnapshot, erro
 		Dirty:      dirty,
 		Token:      token,
 	}, nil
+}
+
+// WithSnapshotTree adds the content identity of a legacy clean commit. An
+// unavailable commit remains an exact-only reference, never a guessed tree.
+func WithSnapshotTree(ctx context.Context, dir, token string) string {
+	if dir == "" || strings.Contains(token, ":") || (len(token) != 40 && len(token) != 64) {
+		return token
+	}
+	if _, err := hex.DecodeString(token); err != nil {
+		return token
+	}
+	tree, err := ResolveExactTreeOID(ctx, dir, token)
+	if err != nil {
+		return token
+	}
+	return token + ":" + tree
+}
+
+func SameWorkspaceContent(ctx context.Context, dir, a, b string) bool {
+	if a == b {
+		return true
+	}
+	return domain.SameSnapshotContent(WithSnapshotTree(ctx, dir, a), WithSnapshotTree(ctx, dir, b))
 }
 
 // ResolveTreeOID resolves a snapshot token ("<head>:<tree>"), commit SHA, or ref name into a git tree OID.

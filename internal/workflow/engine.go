@@ -1691,12 +1691,17 @@ func (e *Engine) retryNodeLocked(ctx context.Context, in RetryNodeInput) (domain
 	flow := run.EffectiveFlow()
 	downstream := run.TemplateSnapshot.DownstreamKeys(in.NodeKey)
 
+	contentChanged := false
 	if in.NewHeadCommit != "" && in.NewHeadCommit != run.CurrentHeadCommit {
+		in.NewHeadCommit = runtime.WithSnapshotTree(ctx, run.WorkspacePath, in.NewHeadCommit)
+		contentChanged = !runtime.SameWorkspaceContent(ctx, run.WorkspacePath, in.NewHeadCommit, run.CurrentHeadCommit)
 		run.CurrentHeadCommit = in.NewHeadCommit
 		run.UpdatedAt = time.Now().UTC()
 		if err := e.store.UpdateRun(ctx, run); err != nil {
 			return domain.NodeAttempt{}, err
 		}
+	}
+	if contentChanged {
 		task, err := e.store.GetTask(ctx, run.TaskID)
 		if err == nil {
 			reason := fmt.Sprintf("代码提交已推进至 %s，旧证据需补齐后才可验收", shortCommit(in.NewHeadCommit))
@@ -2150,6 +2155,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 
 	now := time.Now().UTC()
 	if in.Outcome == domain.AcceptanceOutcomeAccepted {
+		receipt = receiptForComparison(ctx, run, receipt)
 		// Real-time git workspace snapshot check at the exact moment of clicking "Accept":
 		// detects manual edits in IDE or untracked files added after review!
 		effectiveHead := run.CurrentHeadCommit
@@ -2161,11 +2167,9 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 		}
 		if snapErr == nil && snap.IsGitRepo && snap.Token != "" {
 			effectiveHead = snap.Token
-			if receipt.HeadCommit != "" && snap.Token != receipt.HeadCommit && !receipt.Stale {
-				reason := fmt.Sprintf("检测到你在审查后修改了工作区代码（回执快照 %s，当前 %s），请重跑审查补齐证据后再验收",
-					runtime.FormatSnapshotShort(receipt.HeadCommit), runtime.FormatSnapshotShort(snap.Token))
+			if stale, staleReason := receipt.EvaluateStale(task.AgreementVersion, snap.Token); stale && !receipt.Stale {
 				receipt.Stale = true
-				receipt.StaleReason = reason
+				receipt.StaleReason = staleReason
 				_ = e.store.UpdateDeliveryReceipt(ctx, receipt)
 				run.CurrentHeadCommit = snap.Token
 				run.UpdatedAt = now
@@ -2231,7 +2235,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 			if err != nil {
 				return err
 			}
-			if ok, reason := currentReceipt.CanAcceptWithConfirmations(current, effectiveHead, acSet, manualSet); !ok {
+			if ok, reason := receiptForComparison(ctx, run, currentReceipt).CanAcceptWithConfirmations(current, effectiveHead, acSet, manualSet); !ok {
 				return fmt.Errorf("%w: %s", ErrStaleReceipt, reason)
 			}
 			task = current
@@ -2244,6 +2248,7 @@ func (e *Engine) DecideAcceptance(ctx context.Context, in DecideAcceptanceInput)
 				return err
 			}
 			run.Status, run.CompletedAt, run.UpdatedAt = domain.RunStatusCompleted, &now, now
+			run.CurrentHeadCommit = effectiveHead
 			return tx.UpdateRun(ctx, run)
 		}); err != nil {
 			return domain.AcceptanceDecision{}, err

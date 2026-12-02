@@ -182,7 +182,7 @@ func (s *DefaultSOPExecutor) ExecuteStage(ctx context.Context, inv StageInvocati
 					drifted := existing.AgreementVersion != inv.Task.AgreementVersion
 					if !drifted {
 						if curSnap, snapErr := runtime.SnapshotWorkspace(ctx, inv.WorkDir()); snapErr == nil && curSnap.IsGitRepo {
-							if curSnap.Token == "" || strings.TrimSpace(existing.HeadCommit) == "" || curSnap.Token != strings.TrimSpace(existing.HeadCommit) {
+							if curSnap.Token == "" || strings.TrimSpace(existing.HeadCommit) == "" || !runtime.SameWorkspaceContent(ctx, inv.WorkDir(), curSnap.Token, existing.HeadCommit) {
 								drifted = true
 							}
 						}
@@ -1385,13 +1385,25 @@ func (s *DefaultSOPExecutor) executeCheckStep(
 	attempt.FinishedAt = &finished
 
 	afterSnap, _ := runtime.SnapshotWorkspace(wCtx, inv.WorkDir())
-	snapshotToken := report.HeadCommit
+	checkedSnapshot := report.HeadCommit
+	snapshotToken := checkedSnapshot
 	if snapshotToken == "" && afterSnap.IsGitRepo {
 		snapshotToken = afterSnap.Token
 	}
 	if snapshotToken != "" {
 		attempt.HeadCommit = snapshotToken
 		report.HeadCommit = snapshotToken
+	}
+
+	if step.BindToCommit {
+		// report.HeadCommit was captured before running the commands.
+		commit, _ := runtime.ParseSnapshotToken(checkedSnapshot)
+		check := domain.CommitCheck{Step: step.Name, Commit: commit}
+		report.CommitChecks = []domain.CommitCheck{check}
+		if !check.Matches(afterSnap.Token) {
+			report.Passed = false
+			report.DiffError = check.DriftReason()
+		}
 	}
 
 	artBytes, _ := json.Marshal(map[string]any{
@@ -1496,6 +1508,7 @@ func mergeCheckerReports(prev *domain.CheckerReport, next domain.CheckerReport) 
 	}
 	merged := *prev
 	merged.Passed = prev.Passed && next.Passed
+	merged.CommitChecks = append(slices.Clone(prev.CommitChecks), next.CommitChecks...)
 	if next.HeadCommit != "" {
 		merged.HeadCommit = next.HeadCommit
 	}

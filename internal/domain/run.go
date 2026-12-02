@@ -222,7 +222,7 @@ func (a NodeAttempt) EvaluateStale(currentAgreementVersion int, currentHeadCommi
 	if currentAgreementVersion > 0 && a.AgreementVersion > 0 && a.AgreementVersion < currentAgreementVersion {
 		return true, fmt.Sprintf("基于旧口径 v%d（当前 v%d）", a.AgreementVersion, currentAgreementVersion)
 	}
-	if currentHeadCommit != "" && a.HeadCommit != "" && a.HeadCommit != currentHeadCommit {
+	if currentHeadCommit != "" && a.HeadCommit != "" && !SameSnapshotContent(a.HeadCommit, currentHeadCommit) {
 		oldShort := a.HeadCommit
 		if len(oldShort) > 8 {
 			oldShort = oldShort[:8]

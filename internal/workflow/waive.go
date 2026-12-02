@@ -280,7 +280,7 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 		return waivePrepResult{}, fmt.Errorf("%w: 获取工作区快照失败: %v", ErrWaiveConflict, snapErr)
 	}
 	if curSnap.IsGitRepo {
-		if curSnap.Token == "" || strings.TrimSpace(latest.HeadCommit) == "" || curSnap.Token != strings.TrimSpace(latest.HeadCommit) {
+		if curSnap.Token == "" || strings.TrimSpace(latest.HeadCommit) == "" || !runtime.SameWorkspaceContent(ctx, workDir, curSnap.Token, latest.HeadCommit) {
 			return waivePrepResult{}, fmt.Errorf("%w: 工作区代码相对被放行的审查快照已发生变化，请重新检查并审查", ErrWaiveConflict)
 		}
 	}
@@ -311,7 +311,12 @@ func (e *Engine) prepareWaiveStageStepLocked(ctx context.Context, in WaiveStageS
 				}
 			}
 		}
-		if curSnap.IsGitRepo && strings.TrimSpace(chkAtt.HeadCommit) != curSnap.Token {
+		for _, check := range art.CheckerReport.CommitChecks {
+			if !check.Matches(curSnap.Token) {
+				return waivePrepResult{}, fmt.Errorf("%w: %s", ErrWaiveConflict, check.DriftReason())
+			}
+		}
+		if curSnap.IsGitRepo && !runtime.SameWorkspaceContent(ctx, workDir, chkAtt.HeadCommit, curSnap.Token) {
 			return waivePrepResult{}, fmt.Errorf("%w: 前置检查步骤「%s」的代码快照与当前工作区不一致，请重新检查", ErrWaiveConflict, prevStep.Name)
 		}
 		checkAttemptIDs = append(checkAttemptIDs, chkAtt.ID)

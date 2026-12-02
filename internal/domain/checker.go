@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 // DiffRuleSeverity classifies the enforcement level of a diff redline rule.
 type DiffRuleSeverity string
@@ -67,8 +71,25 @@ type DiffFinding struct {
 	Message  string           `json:"message"`
 }
 
+// CommitCheck records the HEAD used by a check that explicitly depends on Git history.
+type CommitCheck struct {
+	Step    string `json:"step"`
+	RepoKey string `json:"repoKey,omitempty"`
+	Commit  string `json:"commit"`
+}
+
+func (c CommitCheck) Matches(token string) bool {
+	head, _, _ := strings.Cut(token, ":")
+	return c.Commit != "" && c.Commit == head
+}
+
+func (c CommitCheck) DriftReason() string {
+	return fmt.Sprintf("检查「%s」绑定的 Git 提交已变化或不可读取，请重跑该检查", c.Step)
+}
+
 // CheckerReport aggregates command and diff redline results for a commit range.
 type CheckerReport struct {
+	CommitChecks       []CommitCheck          `json:"commitChecks,omitempty"`
 	ProfileID          string                 `json:"profileId"`
 	BaseRef            string                 `json:"baseRef,omitempty"`
 	BaseCommit         string                 `json:"baseCommit,omitempty"`

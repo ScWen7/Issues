@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -409,5 +410,152 @@ func TestReturnedWorkPackagesKeepTemplatesAndEvidence(t *testing.T) {
 				t.Fatalf("published drifted evidence: %+v %v", rs, err)
 			}
 		})
+	}
+}
+
+func TestAcceptAfterWorkspaceCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		pinned, editAfter, legacy bool
+	}{
+		{name: "same tested files"},
+		{name: "different files", editAfter: true},
+		{name: "commit-bound build", pinned: true},
+		{name: "legacy clean commit", legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := pgtest.Open(t)
+			proj := seedProjectSubSOPs(t, ctx, store, initTempGitRepo(t))
+			fg, err := store.GetStageSOPByKey(ctx, proj.ID, domain.StageImplement, domain.SOPKeyFinalGate)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fg.Steps[0].BindToCommit = tc.pinned
+			if err = store.UpsertStageSOP(ctx, fg); err != nil {
+				t.Fatal(err)
+			}
+			ex := &runtime.MockExecutor{Handler: func(ctx context.Context, req runtime.ExecuteRequest) (runtime.ExecuteResult, error) {
+				if req.GateTool == "submit_implement_result" && !tc.legacy {
+					if err := os.WriteFile(filepath.Join(req.WorkspacePath, "feature.txt"), []byte("verified"), 0600); err != nil {
+						return runtime.ExecuteResult{}, err
+					}
+				}
+				return (&runtime.MockExecutor{}).Execute(ctx, req)
+			}}
+			e := workflow.NewEngine(store, ex, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+			e.WorktreeRoot = t.TempDir()
+			c, err := e.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "内容验证", BusinessSymptom: "按检查口径验收"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			flow := c.Run.EffectiveFlow()
+			flow.DistillAfterAccept = false
+			c.Run.FlowSnapshot = &flow
+			if err = store.UpdateRun(ctx, c.Run); err != nil {
+				t.Fatal(err)
+			}
+			driveClarifyAndPlan(t, ctx, e, c.Run.ID, &domain.ExecutionPlan{Version: 1, Nodes: []domain.PlanNodeSpec{{ID: "ui", Title: "实现", SOPKey: "frontend"}}})
+			run, err := store.GetRun(ctx, c.Run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipts, err := store.ListDeliveryReceiptsByTask(ctx, c.Task.ID)
+			if err != nil || len(receipts) != 1 {
+				t.Fatalf("receipts=%d err=%v", len(receipts), err)
+			}
+			rc := receipts[0]
+			if tc.legacy {
+				rc.ID += "-legacy"
+				rc.HeadCommit, _, _ = strings.Cut(rc.HeadCommit, ":")
+				for k, v := range rc.RepoSnapshots {
+					rc.RepoSnapshots[k], _, _ = strings.Cut(v, ":")
+				}
+				if err := store.CreateDeliveryReceipt(ctx, rc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.editAfter {
+				if err := os.WriteFile(filepath.Join(run.WorkspacePath, "feature.txt"), []byte("different"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, args := range [][]string{{"add", "-A"}, {"commit", "--allow-empty", "-m", "record work"}} {
+				cmd := exec.Command("git", args...)
+				cmd.Dir = run.WorkspacePath
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("git: %s %v", out, err)
+				}
+			}
+			wantFresh := !tc.editAfter && !tc.pinned
+			state := e.InspectWorkspaceState(ctx, run, []domain.DeliveryReceipt{rc})
+			if state.MatchesLatestReceipt != wantFresh {
+				t.Fatalf("workspace state %+v", state)
+			}
+			decision, err := e.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{TaskID: c.Task.ID, DeliveryReceiptID: rc.ID, Outcome: domain.AcceptanceOutcomeAccepted, ConfirmAllACs: true})
+			if wantFresh {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if decision.HeadCommit == rc.HeadCommit {
+					t.Fatal("acceptance did not capture the new HEAD")
+				}
+			} else if !errors.Is(err, workflow.ErrStaleReceipt) {
+				t.Fatalf("expected stale receipt, got %v", err)
+			}
+			original, err := store.GetDeliveryReceipt(ctx, rc.ID)
+			if err != nil || original.HeadCommit != rc.HeadCommit {
+				t.Fatalf("original evidence changed: %v %v", original.HeadCommit, err)
+			}
+			if tc.pinned {
+				if _, err = e.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: run.ID}); err != nil {
+					t.Fatal(err)
+				}
+				fresh, err := store.ListDeliveryReceiptsByTask(ctx, c.Task.ID)
+				if err != nil || len(fresh) != 2 {
+					t.Fatalf("verification receipts=%d: %v", len(fresh), err)
+				}
+				pins := fresh[0].CommitChecks()
+				if len(pins) != 1 || !pins[0].Matches(state.CurrentSnapshot) {
+					t.Fatalf("verification did not bind the new commit: %+v", pins)
+				}
+				if _, err = e.DecideAcceptance(ctx, workflow.DecideAcceptanceInput{TaskID: c.Task.ID, DeliveryReceiptID: fresh[0].ID, Outcome: domain.AcceptanceOutcomeAccepted, ConfirmAllACs: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanApprovalHonorsCommitBoundCheck(t *testing.T) {
+	ctx := t.Context()
+	store := pgtest.Open(t)
+	proj := seedProjectSubSOPs(t, ctx, store, initTempGitRepo(t))
+	sop := domain.DefaultStageSOP(domain.StagePlan)
+	sop.ID = domain.ProjectStageSOPID(proj.ID, domain.StagePlan)
+	sop.ProjectID = proj.ID
+	sop.Steps = append(sop.Steps, domain.StepSpec{Key: "version", Name: "版本检查", Kind: domain.StepKindCheck, Commands: []string{"git rev-parse HEAD"}, BindToCommit: true})
+	if err := store.UpsertStageSOP(ctx, sop); err != nil {
+		t.Fatal(err)
+	}
+	engine := workflow.NewEngine(store, &runtime.MockExecutor{}, knowledge.NewService(store), runtime.DefaultAliasConfig(), nil)
+	c, err := engine.CreateTaskAndRun(ctx, workflow.CreateTaskInput{ProjectID: proj.ID, Title: "方案版本", BusinessSymptom: "确认方案版本"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = engine.AdvanceRun(ctx, workflow.AdvanceRunInput{RunID: c.Run.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: c.Run.ID, NodeKey: "clarify", AutoAdvance: true}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "commit", "--allow-empty", "-m", "new release")
+	cmd.Dir = proj.RepoPath
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("commit: %s %v", out, err)
+	}
+	_, err = engine.ConfirmStage(ctx, workflow.ConfirmStageInput{RunID: c.Run.ID, NodeKey: "plan"})
+	if !errors.Is(err, workflow.ErrInvalidAdvance) || !strings.Contains(err.Error(), "绑定的 Git 提交") {
+		t.Fatalf("expected stale plan version: %v", err)
 	}
 }

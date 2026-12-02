@@ -161,7 +161,8 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 		if receipts[i].RunID != run.ID || receipts[i].Stale {
 			continue
 		}
-		latestReceipt = &receipts[i]
+		r := receiptForComparison(ctx, run, receipts[i])
+		latestReceipt = &r
 		break
 	}
 
@@ -174,13 +175,10 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 			ws.CurrentSnapshot = snap.Token
 			ws.CurrentSnapshotShort = runtime.FormatSnapshotShort(snap.Token)
 			ws.Dirty = snap.Dirty
-			if latestReceipt != nil && latestReceipt.HeadCommit != "" && snap.Token != "" && latestReceipt.HeadCommit != snap.Token {
-				ws.MatchesLatestReceipt = false
-				ws.DriftReason = fmt.Sprintf(
-					"检测到工作区代码已变更（检查回执快照 %s，当前工作区 %s），请重新执行检查补齐最新证据后再验收",
-					runtime.FormatSnapshotShort(latestReceipt.HeadCommit),
-					runtime.FormatSnapshotShort(snap.Token),
-				)
+			if latestReceipt != nil {
+				if stale, reason := latestReceipt.EvaluateStale(0, snap.Token); stale {
+					ws.MatchesLatestReceipt, ws.DriftReason = false, reason
+				}
 			}
 		}
 	}
@@ -190,6 +188,10 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 		ws.DriftReason = "当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收"
 	}
 	liveByRepo := make(map[string]string)
+	var commitChecks []domain.CommitCheck
+	if latestReceipt != nil {
+		commitChecks = latestReceipt.CommitChecks()
+	}
 
 	if len(run.RepoWorkspaces) > 0 {
 		keys := make([]string, 0, len(run.RepoWorkspaces))
@@ -273,7 +275,7 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 				if expected == "" && isPrimary {
 					expected = latestReceipt.HeadCommit
 				}
-				if expected != "" && rs.CurrentSnapshot != expected {
+				if expected != "" && !domain.SameSnapshotContent(rs.CurrentSnapshot, expected) {
 					rs.MatchesLatestReceipt = false
 					rs.DriftReason = fmt.Sprintf(
 						"检测到仓库「%s」代码已变更（检查回执快照 %s，当前工作区 %s），请重新执行检查补齐最新证据后再验收",
@@ -284,6 +286,14 @@ func (e *Engine) InspectWorkspaceState(ctx context.Context, run domain.Run, rece
 					if rs.CurrentSnapshot == "" {
 						rs.DriftReason = fmt.Sprintf("仓库 %s 当前代码快照无法读取或工作区不可用，请检查工作区并重新验证后再验收", k)
 					}
+				}
+				for _, check := range commitChecks {
+					if (check.RepoKey == k || check.RepoKey == "" && isPrimary) && !check.Matches(rs.CurrentSnapshot) {
+						rs.MatchesLatestReceipt, rs.DriftReason = false, check.DriftReason()
+						break
+					}
+				}
+				if !rs.MatchesLatestReceipt {
 					ws.MatchesLatestReceipt = false
 					if ws.DriftReason == "" {
 						ws.DriftReason = rs.DriftReason
@@ -396,9 +406,10 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 				if implAct != nil && implAct.Status != domain.NodeStatusSkipped {
 					if implAct.ExecutionPlan != nil && len(implAct.ExecutionPlan.Nodes) > 0 {
 						defaultSOP := e.effectiveActivationSOP(ctx, run, domain.StageImplement, implAct)
-						if len(implAct.ExecutionPlan.Nodes) == 1 &&
+						single := len(implAct.ExecutionPlan.Nodes) == 1 &&
 							implAct.ExecutionPlan.Nodes[0].EffectiveKind() == domain.PlanNodeKindSubSOP &&
-							implAct.ExecutionPlan.Nodes[0].ForEach == nil {
+							implAct.ExecutionPlan.Nodes[0].ForEach == nil
+						if single {
 							nodeSpec := implAct.ExecutionPlan.Nodes[0]
 							nodeSOP := resolvePlanNodeSOP(*implAct, domain.StagePlanNode{Spec: nodeSpec}, defaultSOP)
 							if verifyKey := nodeSOP.FirstVerificationStepKey(); verifyKey != "" {
@@ -415,7 +426,8 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 									DisableWorktree:     disableWT,
 								}, run, nil
 							}
-						} else if fgSOP, hasFG := implAct.SubSOPSnapshots[domain.SOPKeyFinalGate]; hasFG && len(fgSOP.Steps) > 0 {
+						}
+						if fgSOP, hasFG := implAct.SubSOPSnapshots[domain.SOPKeyFinalGate]; hasFG && len(fgSOP.Steps) > 0 {
 							if verifyKey := fgSOP.FirstVerificationStepKey(); verifyKey != "" {
 								return AdvancePlan{
 									TargetStageKey:      domain.StageImplement,
@@ -430,7 +442,7 @@ func (e *Engine) planAdvanceLocked(ctx context.Context, in AdvanceRunInput) (Adv
 									DisableWorktree:     disableWT,
 								}, run, nil
 							}
-						} else {
+						} else if !single {
 							return AdvancePlan{}, run, fmt.Errorf("%w: 工作区在多工作包交付后发生变动，请进入对应工作包手动重跑验证步骤", ErrInvalidAdvance)
 						}
 					} else {
@@ -1177,6 +1189,14 @@ func (e *Engine) validateStageVerificationStepsLocked(
 		if latestStepAtt.Status != domain.NodeStatusSucceeded {
 			return fmt.Errorf("%w: %s检查/审查步骤「%s」未通过（状态：%s），不能批准进入下一阶段", ErrInvalidAdvance, stageLabel, st.Name, latestStepAtt.Status)
 		}
+		if st.Kind == domain.StepKindCheck && st.BindToCommit {
+			head, _ := runtime.ParseSnapshotToken(latestStepAtt.HeadCommit)
+			check := domain.CommitCheck{Step: st.Name, Commit: head}
+			live, err := runtime.SnapshotWorkspace(ctx, act.WorkspacePath)
+			if err != nil || !check.Matches(live.Token) {
+				return fmt.Errorf("%w: %s", ErrInvalidAdvance, check.DriftReason())
+			}
+		}
 	}
 	return nil
 }
@@ -1602,8 +1622,20 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 	default: // StageOutcomeCompleted
 		if in.StageKey == domain.StageImplement {
 			if execRes.HeadCommit != "" {
-				if verifySnap, vErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath); vErr == nil && verifySnap.IsGitRepo && verifySnap.Token != "" && verifySnap.Token != execRes.HeadCommit {
-					driftMsg := "验证期间检测到工作区代码发生变化，为防止旧证据假绿已中止发布回执，请重新执行验证"
+				verifySnap, vErr := runtime.SnapshotWorkspace(ctx, run.WorkspacePath)
+				driftMsg := ""
+				if vErr != nil || !verifySnap.IsGitRepo || !runtime.SameWorkspaceContent(ctx, run.WorkspacePath, verifySnap.Token, execRes.HeadCommit) {
+					driftMsg = "验证期间工作区内容变化或快照不可读，请重新执行验证"
+				}
+				if report := execRes.LatestCheckerReport; report != nil {
+					for _, check := range report.CommitChecks {
+						if !check.Matches(verifySnap.Token) {
+							driftMsg = check.DriftReason()
+							break
+						}
+					}
+				}
+				if driftMsg != "" {
 					act.Status = domain.NodeStatusBlocked
 					act.UpdatedAt = finished
 					run.Status = domain.RunStatusFailed
@@ -1615,7 +1647,7 @@ func (e *Engine) runStageLocked(ctx context.Context, in RunStageInput) (domain.N
 						"stageKey": in.StageKey,
 						"message":  driftMsg,
 					})
-					return execRes.FinalAttempt, fmt.Errorf("workspace drifted during verification")
+					return execRes.FinalAttempt, errors.New(driftMsg)
 				}
 			}
 			report := execRes.LatestCheckerReport
@@ -1971,6 +2003,18 @@ func (e *Engine) refreshDeliveryReceiptLocked(ctx context.Context, runID string)
 	proj, err := e.store.GetProject(ctx, run.ProjectID)
 	if err != nil {
 		return domain.NodeAttempt{}, err
+	}
+
+	// On handback, a snapshot-only refresh would discard the checked commit of
+	// a reused package. Rebuild that receipt from its frozen step evidence.
+	if act, ok := e.latestStageActivation(ctx, runID, domain.StageImplement); ok && act.ExecutionPlan != nil {
+		for _, sop := range act.SubSOPSnapshots {
+			for _, step := range sop.Steps {
+				if step.Kind == domain.StepKindCheck && step.BindToCommit {
+					return e.finalizeImplementDAGReceiptLocked(ctx, proj, task, run, act, domain.NodeAttempt{})
+				}
+			}
+		}
 	}
 
 	report := e.collectWorkspaceSnapshotReport(ctx, run, proj)

@@ -1144,7 +1144,7 @@ func TestResolveExactTreeOID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cleanSnap.Dirty || cleanSnap.Token != cleanSnap.HeadCommit {
+	if cleanSnap.Dirty || cleanSnap.Token != cleanSnap.HeadCommit+":"+cleanSnap.TreeOID {
 		t.Fatalf("expected clean snapshot token, got %+v", cleanSnap)
 	}
 	gotCleanTree, err := runtime.ResolveExactTreeOID(ctx, dir, cleanSnap.Token)

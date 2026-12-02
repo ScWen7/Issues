@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -212,7 +213,7 @@ func (e *Engine) captureStrictRepoSnapshots(ctx context.Context, proj domain.Pro
 	return snaps, nil
 }
 
-func diffRepoSnapshots(before, after map[string]string) []string {
+func diffRepoSnapshots(ctx context.Context, run domain.Run, before, after map[string]string) []string {
 	keysSet := make(map[string]struct{}, len(before)+len(after))
 	for k := range before {
 		keysSet[k] = struct{}{}
@@ -222,7 +223,11 @@ func diffRepoSnapshots(before, after map[string]string) []string {
 	}
 	var changed []string
 	for k := range keysSet {
-		if before[k] != after[k] {
+		dir := run.WorkspacePath
+		if rw, ok := run.RepoWorkspaces[k]; ok {
+			dir = rw.WorkspacePath
+		}
+		if !runtime.SameWorkspaceContent(ctx, dir, before[k], after[k]) {
 			changed = append(changed, k)
 		}
 	}
@@ -571,25 +576,34 @@ func (e *Engine) prepareHandbackLocked(ctx context.Context, in HandbackRunInput)
 		return handbackPlan{}, err
 	}
 	takeover := *run.HumanTakeover
-	changedRepos := diffRepoSnapshots(takeover.PreSnapshots, liveSnaps)
+	changedRepos := diffRepoSnapshots(ctx, run, takeover.PreSnapshots, liveSnaps)
 
 	// Also detect drift against the latest non-stale DeliveryReceipt if any.
 	receipts, _ := e.store.ListDeliveryReceiptsByTask(ctx, task.ID)
 	var latestFreshReceipt *domain.DeliveryReceipt
 	for i := range receipts {
 		if receipts[i].RunID == run.ID && !receipts[i].Stale {
-			latestFreshReceipt = &receipts[i]
+			r := receiptForComparison(ctx, run, receipts[i])
+			latestFreshReceipt = &r
 			break
 		}
 	}
 	primaryKey := primaryRepoKeyForRun(proj, run)
 	primarySnap := liveSnaps[primaryKey]
+	// A HEAD-only change affects just the repositories with commit-bound checks.
+	verifyRepos := slices.Clone(changedRepos)
 	receiptDrifted := false
 	if latestFreshReceipt != nil {
-		if latestFreshReceipt.AgreementVersion != task.AgreementVersion {
-			receiptDrifted = true
+		for _, check := range latestFreshReceipt.CommitChecks() {
+			key := check.RepoKey
+			if key == "" {
+				key = primaryKey
+			}
+			if !check.Matches(liveSnaps[key]) && !slices.Contains(verifyRepos, key) {
+				verifyRepos = append(verifyRepos, key)
+			}
 		}
-		if latestFreshReceipt.HeadCommit != "" && primarySnap != "" && latestFreshReceipt.HeadCommit != primarySnap {
+		if stale, _ := latestFreshReceipt.EvaluateStale(task.AgreementVersion, primarySnap); stale {
 			receiptDrifted = true
 		}
 		if stale, _ := latestFreshReceipt.EvaluateRepoSnapshotsStale(liveSnaps); stale {
@@ -626,7 +640,7 @@ func (e *Engine) prepareHandbackLocked(ctx context.Context, in HandbackRunInput)
 			return handbackPlan{}, err
 		}
 	} else {
-		if err := e.planDAGHandback(ctx, proj, run, implAct, defaultSOP, allPNs, takeover, mode, strings.TrimSpace(in.PlanNodeKey), promptOverride, strings.TrimSpace(in.ModelAlias), changedRepos, receiptDrifted, &plan); err != nil {
+		if err := e.planDAGHandback(ctx, proj, run, implAct, defaultSOP, allPNs, takeover, mode, strings.TrimSpace(in.PlanNodeKey), promptOverride, strings.TrimSpace(in.ModelAlias), verifyRepos, receiptDrifted, &plan); err != nil {
 			return handbackPlan{}, err
 		}
 	}

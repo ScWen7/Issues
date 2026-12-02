@@ -595,7 +595,14 @@ func evaluateReviewWaiveEligibility(
 			if json.Unmarshal([]byte(chkAtt.ArtifactsJSON), &art) != nil || art.CheckerReport == nil || !art.CheckerReport.Passed {
 				return false, fmt.Sprintf("前置确定性检查「%s」缺少有效通过报告", prev.Name)
 			}
-			if strings.TrimSpace(chkAtt.HeadCommit) != "" && strings.TrimSpace(latest.HeadCommit) != "" && strings.TrimSpace(chkAtt.HeadCommit) != strings.TrimSpace(latest.HeadCommit) {
+			for _, check := range art.CheckerReport.CommitChecks {
+				if !check.Matches(latest.HeadCommit) {
+					return false, check.DriftReason()
+				}
+			}
+			// Legacy bare commits need the repository to resolve their tree;
+			// the waiver action checks them against the live workspace.
+			if strings.Contains(chkAtt.HeadCommit, ":") && strings.Contains(latest.HeadCommit, ":") && !domain.SameSnapshotContent(chkAtt.HeadCommit, latest.HeadCommit) {
 				return false, fmt.Sprintf("前置确定性检查「%s」与审查快照不一致，请重新检查", prev.Name)
 			}
 		}

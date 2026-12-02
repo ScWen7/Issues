@@ -2,7 +2,9 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -16,11 +18,26 @@ type receiptVerifiedSnapshots struct {
 	RepoSnapshots map[string]string
 }
 
+// Resolve legacy clean receipts on a copy. Keep the original evidence for storage and display.
+func receiptForComparison(ctx context.Context, run domain.Run, r domain.DeliveryReceipt) domain.DeliveryReceipt {
+	r.HeadCommit = runtime.WithSnapshotTree(ctx, run.WorkspacePath, r.HeadCommit)
+	r.RepoSnapshots = maps.Clone(r.RepoSnapshots)
+	for key, token := range r.RepoSnapshots {
+		dir := run.WorkspacePath
+		if rw, ok := run.RepoWorkspaces[key]; ok {
+			dir = rw.WorkspacePath
+		}
+		r.RepoSnapshots[key] = runtime.WithSnapshotTree(ctx, dir, token)
+	}
+	return r
+}
+
 // verifyReceiptSnapshots preserves the snapshots taken when validation completed.
 func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project, task domain.Task, run domain.Run, act domain.NodeActivation, planNodes []domain.StagePlanNode, attempts []domain.NodeAttempt, workDir func(domain.NodeAttempt) string) (*receiptVerifiedSnapshots, error) {
 	// Check carried evidence independently even when a rerun shares its workspace.
 	type verificationGroup struct{ dir, sourceNode string }
 	verifiedGroups := make(map[verificationGroup]domain.NodeAttempt)
+	commitChecks := make(map[verificationGroup][]domain.CommitCheck)
 	for _, a := range attempts {
 		if a.Status != domain.NodeStatusSucceeded {
 			continue
@@ -29,6 +46,17 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 		group := verificationGroup{dir: wd}
 		if a.ActivationID != act.ID {
 			group.sourceNode = a.PlanNodeID
+		}
+		if a.StepKind == domain.StepKindCheck && a.ArtifactsJSON != "" {
+			var art struct {
+				CheckerReport struct {
+					CommitChecks []domain.CommitCheck `json:"commitChecks"`
+				} `json:"checkerReport"`
+			}
+			if err := json.Unmarshal([]byte(a.ArtifactsJSON), &art); err != nil {
+				return nil, fmt.Errorf("读取检查证据: %w", err)
+			}
+			commitChecks[group] = append(commitChecks[group], art.CheckerReport.CommitChecks...)
 		}
 		prev, exists := verifiedGroups[group]
 		validation := a.StepKind == domain.StepKindCheck || a.StepKind == domain.StepKindReview
@@ -60,16 +88,23 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 				waiverChanged = true
 			}
 		}
+		commitDrift := ""
+		for _, check := range commitChecks[group] {
+			if !check.Matches(live.Token) {
+				commitDrift = check.DriftReason()
+				break
+			}
+		}
 		hasGitBinding := wd == run.WorkspacePath && (run.CurrentHeadCommit != "" || run.BaseCommit != "")
 		for _, rw := range run.RepoWorkspaces {
 			if rw.WorkspacePath == wd && (rw.HeadCommit != "" || rw.BaseCommit != "") {
 				hasGitBinding = true
 			}
 		}
-		if strings.TrimSpace(wd) != "" && snapErr == nil && !live.IsGitRepo && verified.HeadCommit == "" && !hasGitBinding && !waiverChanged {
+		if strings.TrimSpace(wd) != "" && snapErr == nil && !live.IsGitRepo && verified.HeadCommit == "" && !hasGitBinding && !waiverChanged && commitDrift == "" {
 			continue
 		}
-		if strings.TrimSpace(wd) == "" || snapErr != nil || !live.IsGitRepo || live.Token == "" || verified.HeadCommit == "" || live.Token != verified.HeadCommit || waiverChanged {
+		if strings.TrimSpace(wd) == "" || snapErr != nil || !live.IsGitRepo || live.Token == "" || verified.HeadCommit == "" || !runtime.SameWorkspaceContent(ctx, wd, live.Token, verified.HeadCommit) || waiverChanged || commitDrift != "" {
 			repoKey := primaryRepoKeyForRun(proj, run)
 			for key, rw := range run.RepoWorkspaces {
 				if rw.WorkspacePath == wd {
@@ -78,6 +113,9 @@ func (e *Engine) verifyReceiptSnapshots(ctx context.Context, proj domain.Project
 				}
 			}
 			reason := fmt.Sprintf("仓库 %s 发布交付回执前代码快照变更、读取失败或放行口径失效，请对该仓库工作包重新验证", repoKey)
+			if commitDrift != "" {
+				reason = fmt.Sprintf("仓库 %s：%s", repoKey, commitDrift)
+			}
 			driftReasons = append(driftReasons, reason)
 			now := time.Now().UTC()
 			for _, pn := range planNodes {

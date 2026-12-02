@@ -26,6 +26,12 @@ AgentPlatform 是一个面向研发团队的 **本地优先、可平滑演进为
 - 实证与避坑：[试点项目盘点（ReportHub）](docs/research/s0-channel-and-pilot-baseline.md) · [上游底座实测与实践吸收](docs/research/upstream-runtime-and-e2e-findings.md) · [78 份历史调研实证精华（编码按需查）](docs/research/empirical-evidence-digest.md)
 - 历史归档：[docs/archive/](docs/archive/README.md)（仅供查阅历史脉络，不再约束当前实现）
 
+## Git 工作区与验收证据
+
+交付回执按参与仓库记录 Git 提交号和已验证的文件内容树，包含未提交的修改与未忽略的新文件。将已验证的内容原样提交后，普通检查与审查证据可继续用于验收。文件内容变化时，回到相应仓库重新验证。历史回执中的纯提交号通过原仓库解析内容树。
+
+如果检查命令会把 Git 提交号写入产物，或以提交号判断结果，在阶段 SOP 的检查步骤勾选「提交号变化时重新检查」（`bindToCommit`）。该检查只对执行时的提交号有效。
+
 ## 成员账号与任务交接
 
 首次打开工作台时创建管理员账号。在侧边栏底部的账号菜单中可以修改密码、退出登录，管理员可从「成员管理」进入「成员与账号」增改或停用成员。团队成员均可在平台设置中查看名单。

@@ -2,6 +2,7 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -186,5 +187,43 @@ func TestReceiptSnapshotsRequireCompletedGitEvidence(t *testing.T) {
 				t.Fatalf("snapshots=%+v err=%v want reject=%v", snapshots, err, tc.reject)
 			}
 		})
+	}
+}
+
+func TestReceiptPublicationAfterCommit(t *testing.T) {
+	dir, _ := snapshotTestRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("tested"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tested, err := runtime.SnapshotWorkspace(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "feature.txt"}, {"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "record tested code"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v", out, err)
+		}
+	}
+	live, err := runtime.SnapshotWorkspace(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd := func(domain.NodeAttempt) string { return dir }
+	run := domain.Run{WorkspacePath: dir}
+	now := time.Now()
+	attempts := []domain.NodeAttempt{{StepKind: domain.StepKindCheck, Status: domain.NodeStatusSucceeded, HeadCommit: tested.Token, StartedAt: now}}
+	engine := &Engine{store: &snapshotStore{}, hub: NewEventHub()}
+	verified, err := engine.verifyReceiptSnapshots(t.Context(), domain.Project{}, domain.Task{}, run, domain.NodeActivation{}, nil, attempts, wd)
+	if err != nil || verified.HeadCommit != tested.Token {
+		t.Fatalf("lost original evidence: %+v %v", verified, err)
+	}
+	// A newer ordinary review at HEAD cannot replace a build tied to the older commit.
+	evidence, _ := json.Marshal(map[string]any{"checkerReport": domain.CheckerReport{CommitChecks: []domain.CommitCheck{{Step: "version build", Commit: tested.HeadCommit}}}})
+	attempts[0].ArtifactsJSON = string(evidence)
+	attempts = append(attempts, domain.NodeAttempt{StepKind: domain.StepKindReview, Status: domain.NodeStatusSucceeded, HeadCommit: live.Token, StartedAt: now.Add(time.Second)})
+	if _, err := engine.verifyReceiptSnapshots(t.Context(), domain.Project{}, domain.Task{}, run, domain.NodeActivation{}, nil, attempts, wd); err == nil {
+		t.Fatal("superseded commit-bound build accepted")
 	}
 }

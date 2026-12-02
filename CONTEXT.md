@@ -16,7 +16,7 @@
 - **ModelAlias（模型别名）**：类似 `aliases.yaml` 的模型抽象层（如 `strong`、`fast`、`reviewer`），映射到具体 CLI Provider（如 `codebuddy` / `codex` / `claude` / `qoder` / `cursor` 等）与模型名，支持项目默认与节点级临时覆盖。
 - **Gate（内置门禁 / Built-in Gate MCP）**：由内核内嵌的 MCP 校验工具，要求 Agent 提交结构化裁决（如 `pass / rework / fail`、待确认问题 JSON、Review 阻塞项清单）；若模型漏调 Gate，内核在原 CLI Session 自动续跑追讨。单机走本机临时文件，跨机/内网 `runner` 演进为一次性 Token HTTP 回调；同一内置 MCP 同时提供知识自主检索、展开和标记工具（`search_knowledge` / `read_knowledge` / `flag_knowledge`）。
 - **HumanGate / DecisionCard（人工决策卡）**：节点暂停等待人拍板的结构化交互（选择题 + 开放题），人提交决定后立即唤醒流程并固化到 Task 工作约定（变更口径时递增 `agreementVersion`）。
-- **DeliveryReceipt（结构化交付回执）**：绑定具体 `(agreementVersion, headCommit)` 与可验版本/体验入口的不可变交付摘要，在开发实现阶段的 SOP 全部必需步骤完成后由 L1 统一汇总并发布（含真实变更范围、阶段内检查/审查结果与逐条 AC 覆盖）；若工作约定或代码版本更新，旧回执仍可查阅但标记为 `stale`，不得替代最新验收依据。
+- **DeliveryReceipt（结构化交付回执）**：绑定具体 `(agreementVersion, headCommit)` 与可验版本/体验入口的不可变交付摘要，在开发实现阶段的 SOP 全部必需步骤完成后由 L1 统一汇总并发布（含真实变更范围、阶段内检查/审查结果与逐条 AC 覆盖）；工作约定升级或参与仓库的文件内容树变化时，旧回执标记为 `stale`。原样提交已验证的内容可沿用普通检查证据，显式绑定提交号的检查（`bindToCommit`）须在新提交上重跑。
 - **AcceptanceDecision（业务验收决定）**：验收人对照可体验版本与当前 `agreementVersion` 的 AC 列表，在同一 Task 上作出的明确「通过」或「带理由退回」决定；退回理由自动带入返工。
 - **KnowledgeItem（知识条目）** 保存团队共享或项目专属的经验，分为产品知识、解决方案、技术相关、工程约定、踩坑经验和参考资料。条目记录来源证据、版本和有效期，状态为待采纳、生效中、待复核、已停用或已拒绝。生效条目可由人显式提升为 Harness Rule 草稿。
 - **ContextReceipt（知识使用回执）** 按步骤尝试记录 Agent 通过 MCP 发起的检索词与命中数、展开的条目与版本、标记待复核的条目与原因。历史回执保留旧版注入记录。

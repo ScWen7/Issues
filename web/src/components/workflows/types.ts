@@ -104,6 +104,7 @@ export function normalizeStepForCompare(step: StepSpec) {
     timeoutMinutes: step.timeoutMinutes ?? 0,
     onFail: step.onFail || '',
     commands: step.commands ?? [],
+    bindToCommit: step.bindToCommit ?? false,
   }
 }
 
@@ -118,6 +119,7 @@ export function sanitizeStepsForSave(steps: DraftStep[]): StepSpec[] {
         name,
         kind: 'check',
         commands,
+        ...(step.bindToCommit ? { bindToCommit: true } : {}),
         ...(step.onFail ? { onFail: step.onFail } : {}),
       }
     }
@@ -182,6 +184,7 @@ export function convertStepKind(
   return {
     ...step,
     kind: nextKind,
+    bindToCommit: undefined,
     commands: undefined,
     modelAlias: step.agentId ? step.modelAlias : nextAlias,
   }

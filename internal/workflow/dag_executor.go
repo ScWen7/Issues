@@ -2142,6 +2142,11 @@ func (e *Engine) finalizeImplementDAGReceiptLocked(
 				CheckerReport *domain.CheckerReport `json:"checkerReport"`
 			}
 			if json.Unmarshal([]byte(a.ArtifactsJSON), &parsed) == nil && parsed.CheckerReport != nil {
+				if _, bound := run.RepoWorkspaces[repoKey]; bound {
+					for i := range parsed.CheckerReport.CommitChecks {
+						parsed.CheckerReport.CommitChecks[i].RepoKey = repoKey
+					}
+				}
 				repoReports[repoKey] = mergeCheckerReports(repoReports[repoKey], *parsed.CheckerReport)
 			}
 		}
